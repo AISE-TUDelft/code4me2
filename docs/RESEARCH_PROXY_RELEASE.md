@@ -16,7 +16,7 @@ staging/verification path as CI.
 
 | Proxy platform | Build runner | Notes |
 | --- | --- | --- |
-| `macos-aarch64` | `macos-14` | Apple silicon |
+| `macos-aarch64` | `macos-15` | Apple silicon |
 | `macos-x64` | `macos-15-intel` | Intel (`macos-13` is retired) |
 | `linux-x64` | `ubuntu-24.04` | |
 | `windows-x64` | `windows-2022` | |

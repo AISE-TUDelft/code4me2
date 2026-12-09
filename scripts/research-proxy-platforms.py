@@ -11,7 +11,7 @@ PyInstaller-capable GitHub runner labels.
 Output (stdout and, when requested, ``$GITHUB_OUTPUT``):
 
     platforms=macos-aarch64,macos-x64,linux-x64,windows-x64
-    matrix=[{"platform": "macos-aarch64", "runner": "macos-14", "python": "3.12", ...}, ...]
+    matrix=[{"platform": "macos-aarch64", "runner": "macos-15", "python": "3.12", ...}, ...]
 
 The ``matrix`` value feeds ``strategy.matrix.include``; ``platforms`` feeds the
 strict staging flag ``-PresearchProxyPlatforms=``. ``python`` is the CPython
@@ -32,7 +32,7 @@ from pathlib import Path
 # so every entry names a runner whose CPU architecture matches the bundle.
 # (`macos-13` is retired; Intel macOS runners are labeled `macos-15-intel`.)
 SUPPORTED_PLATFORMS = (
-    ("macos-aarch64", "macos-14"),
+    ("macos-aarch64", "macos-15"),
     ("macos-x64", "macos-15-intel"),
     ("linux-x64", "ubuntu-24.04"),
     ("windows-x64", "windows-2022"),
