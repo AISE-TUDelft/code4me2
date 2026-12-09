@@ -4,13 +4,10 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import sys
 from pathlib import Path
 
-import pytest
-
-from conftest import fixture_path, python_digest  # type: ignore[import-not-found]
+from conftest import ProcessWatch, fixture_path, python_digest  # type: ignore[import-not-found]
 
 from telemetry_acp_proxy import main as proxy_main
 from telemetry_acp_proxy.framing import encode_message
@@ -141,13 +138,14 @@ def test_agent_process_tree_torn_down_on_revocation():
     process.start()
     pid = process.pid
     assert pid is not None
+    with ProcessWatch(pid) as child:
+        assert child.alive()
 
-    process.terminate(timeout=5)
+        process.terminate(timeout=5)
 
-    assert process.state == ProxyState.STOPPED
-    assert process.returncode is not None
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+        assert process.state == ProxyState.STOPPED
+        assert process.returncode is not None
+        assert not child.alive()
 
 
 def test_capability_rejection_is_reported_and_event_dropped():

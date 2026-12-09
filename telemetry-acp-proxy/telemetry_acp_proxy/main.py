@@ -49,12 +49,19 @@ exit code, and with no path configured nothing is written.
 When the proxy stops it reports how its chat's process ended: one
 ``interaction.completed`` with lifecycle ``completed`` whose ``end_reason`` says
 whether the host closed the proxy's stdin, the agent exited, the research
-session went stale, or a SIGTERM/SIGINT stopped the proxy (handled by ``main``).
+session went stale, or a SIGTERM/SIGINT (on Windows also SIGBREAK, a
+Ctrl+Break) stopped the proxy (handled by ``main``).
 When the host closes stdin or signals the proxy, that report goes to the spool
 first, directly and in one attempt, because the host kills the proxy moments
 later (IntelliJ closes stdin, then SIGTERM, then SIGKILL within ~70 ms); only
-then is the agent stopped and the queued telemetry flushed. A SIGTERM or SIGINT
-that arrives while the report is in flight is held until it is sent.
+then is the agent stopped and the queued telemetry flushed. A termination signal
+that arrives while the report is in flight is held until it is sent. On Windows
+the IDE ends the proxy with ``TerminateProcess``, which no handler sees; the
+agent's Job Object (``win_job``) then ends the agent and its tools. Once the
+proxy has closed the agent's stdin (the host ended the chat, or the proxy is
+stopping it), the job is handed to the agent, so, as on POSIX where the agent
+leads its own session, a killed proxy no longer cuts the agent's own shutdown
+(its chat-memory save) short; whatever the agent leaves running ends with it.
 
 ``--compat-idempotent-initialize`` opts into one host compatibility behavior for
 which the default is deliberately off: a repeated ``initialize`` request on the
@@ -85,7 +92,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import pathlib
 from dataclasses import dataclass
 import re
 import os
@@ -96,7 +102,6 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ._bootstrap import ensure_research_on_path
@@ -122,6 +127,7 @@ from .delivery import (  # noqa: E402
 )
 from .forwarder import AcpForwarder, ForwardResult, InterceptCallback  # noqa: E402
 from .initialize_replay import InitializeReplay  # noqa: E402
+from . import shared_files  # noqa: E402
 from .session_mode_guard import SessionModeGuard  # noqa: E402
 from .stale_session_guard import StaleSessionGuard  # noqa: E402
 from .lifecycle import (  # noqa: E402
@@ -367,7 +373,7 @@ def _agent_environment(values: Optional[Sequence[str]]) -> tuple[dict[str, str],
 def _load_policy(path: Optional[str]) -> PrivacyPolicy:
     if path is None:
         return PrivacyPolicy.default()
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    data = json.loads(shared_files.read_text(path))
     return PrivacyPolicy.model_validate(data)
 
 
@@ -507,7 +513,7 @@ def load_inference_credential(
     would fall back to the participant's own provider configuration.
     """
     try:
-        raw = pathlib.Path(path).read_bytes()
+        raw = shared_files.read_bytes(path)
     except OSError as error:
         return None, f"proxy: cannot read inference credential file {path}: {error}"
     if len(raw) > INFERENCE_CREDENTIAL_MAX_BYTES:
@@ -562,7 +568,7 @@ def _carried_drop_counters(status_file: Optional[str]) -> dict[str, int]:
     if status_file is None:
         return {}
     try:
-        data = json.loads(Path(status_file).read_text(encoding="utf-8"))
+        data = json.loads(shared_files.read_text(status_file))
     except Exception:
         return {}
     if not isinstance(data, Mapping):
@@ -623,7 +629,9 @@ def write_status_document(
     the destination directory and replaced into place, so a reader never observes
     a partial document and concurrent proxies sharing one ``--status-file`` never
     stage through — and delete — each other's temporary file. The temporary file
-    is always removed. Any write failure is logged and swallowed so it can never
+    is always removed. On Windows a replace that collides with another proxy
+    reading or replacing the same file (a sharing violation) is retried briefly
+    (``shared_files``). Any write failure is logged and swallowed so it can never
     change the proxy's exit code.
     """
     target = os.path.abspath(path)
@@ -641,7 +649,7 @@ def write_status_document(
         ) as stream:
             temporary = stream.name
             stream.write(document)
-        os.replace(temporary, target)
+        shared_files.replace(temporary, target)
         temporary = None
     except Exception as error:
         diagnostics(f"proxy: cannot write status file {path}: {error}")
@@ -691,7 +699,7 @@ def resolve_capability(
     if capability_file is None:
         return _capability_from_environment(environment), None
     try:
-        token = Path(capability_file).read_text(encoding="utf-8").strip()
+        token = shared_files.read_text(capability_file).strip()
     except OSError as error:
         file_error = f"proxy: cannot read capability file {capability_file}: {error}"
     else:
@@ -832,8 +840,12 @@ def _log_delivery(snapshot: Mapping[str, Any], diagnostics) -> None:
     )
 
 
+#: The signals that stop the proxy. SIGBREAK (Ctrl+Break) exists on Windows only.
+TERMINATION_SIGNAL_NAMES = ("SIGTERM", "SIGINT", "SIGBREAK")
+
+
 class ProxyTerminated(Exception):
-    """SIGTERM/SIGINT reached the proxy (raised by the handlers ``main`` installs)."""
+    """A termination signal reached the proxy (raised by the handlers ``main`` installs)."""
 
 
 class _MainThreadFlag:
@@ -856,13 +868,13 @@ class _MainThreadFlag:
         return self._value
 
 
-#: Set once the proxy's bounded shutdown has begun. From then on a SIGTERM or
-#: SIGINT is ignored, so it cannot cut short the chat's end report or the final
+#: Set once the proxy's bounded shutdown has begun. From then on a termination
+#: signal is ignored, so it cannot cut short the chat's end report or the final
 #: flush. ``main`` clears it when it installs its handlers.
 _SHUTDOWN_STARTED = _MainThreadFlag()
 
 #: Set while the end report the host's stdin close triggered is in flight. A
-#: SIGTERM or SIGINT arriving meanwhile is held in ``_HELD_SIGNAL`` and raised
+#: termination signal arriving meanwhile is held in ``_HELD_SIGNAL`` and raised
 #: once the report is sent: IntelliJ signals tens of milliseconds after closing
 #: stdin, often before its spool has acknowledged the report.
 _SIGNALS_HELD = _MainThreadFlag()
@@ -871,7 +883,7 @@ _HELD_SIGNAL: list[int] = []
 
 @contextmanager
 def _holding_termination_signals():
-    """Hold SIGTERM/SIGINT for the block, then raise one that arrived meanwhile."""
+    """Hold termination signals for the block, then raise one that arrived meanwhile."""
     _HELD_SIGNAL.clear()
     _SIGNALS_HELD.set()
     try:
@@ -884,7 +896,7 @@ def _holding_termination_signals():
 
 
 def _install_termination_handlers() -> dict[int, Any]:
-    """Raise :class:`ProxyTerminated` in the main thread on SIGTERM/SIGINT.
+    """Raise :class:`ProxyTerminated` in the main thread on SIGTERM/SIGINT/SIGBREAK.
 
     Only the first signal raises; a later one, or one arriving once the
     shutdown has begun, is ignored. Returns the handlers it replaced. Handlers
@@ -906,7 +918,7 @@ def _install_termination_handlers() -> dict[int, Any]:
         raise ProxyTerminated(signum)
 
     previous: dict[int, Any] = {}
-    for name in ("SIGTERM", "SIGINT"):
+    for name in TERMINATION_SIGNAL_NAMES:
         signum = getattr(signal, name, None)
         if signum is None:
             continue
@@ -1276,6 +1288,9 @@ def run_proxy(
             process.stdin,
             terminate_agent=process.terminate,
             on_host_closed=report_host_closed,
+            # Windows: from the agent's stdin EOF on, a killed proxy must not
+            # kill the agent mid-save (POSIX: its own session outlives the proxy).
+            before_agent_stdin_close=process.hand_tree_to_agent,
         )
     except ProxyTerminated:
         # The host follows SIGTERM with SIGKILL within milliseconds, while the
@@ -1345,9 +1360,10 @@ def run_proxy(
 def main(argv: Optional[Sequence[str]] = None) -> int:
     """Parse ``argv`` and run the proxy.
 
-    For the run, SIGTERM and SIGINT raise :class:`ProxyTerminated`: during
-    forwarding ``run_proxy`` reports how the chat ended, then stops the agent
-    and flushes telemetry. The previous handlers are restored afterwards.
+    For the run, SIGTERM and SIGINT (and SIGBREAK on Windows) raise
+    :class:`ProxyTerminated`: during forwarding ``run_proxy`` reports how the
+    chat ended, then stops the agent and flushes telemetry. The previous handlers
+    are restored afterwards.
     """
     previous = _install_termination_handlers()
     try:

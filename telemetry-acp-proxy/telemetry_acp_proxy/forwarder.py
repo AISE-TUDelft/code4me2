@@ -19,11 +19,13 @@ interceptor configured the pump is exactly the original byte-preserving forward.
 Closing semantics:
 
 * when the child closes its stdout, the host side is closed (EOF);
-* when the host closes its stdin, the caller's ``on_host_closed`` callback runs
-  first (the host may kill the proxy moments later, before the agent has
-  exited), then the child's stdin is closed, and if the child does not exit on
-  its own the caller's ``terminate_agent`` callback is invoked so the child
-  (and its process tree) is torn down.
+* when the host closes its stdin, the child's stdin is closed (after the
+  caller's ``before_agent_stdin_close`` callback, which lets the child finish
+  its own shutdown even if the proxy is killed), then the caller's
+  ``on_host_closed`` callback runs (the host may kill the proxy moments later,
+  before the agent has exited), and if the child does not exit on its own the
+  caller's ``terminate_agent`` callback is invoked so the child (and its
+  process tree) is torn down.
 
 Which side's stream ended first is recorded (``ForwardResult.closed_first``), so
 the caller can tell a host that closed the chat from an agent that exited.
@@ -32,6 +34,7 @@ the caller can tell a host that closed the chat from an agent that exited.
 from __future__ import annotations
 
 import contextlib
+import os
 import sys
 import threading
 from typing import Any, BinaryIO, Callable, Optional
@@ -46,6 +49,9 @@ SELF_EXIT_GRACE_SECONDS = 5.0
 #: How long a replayed response waits for the agent to finish a frame it has
 #: partly written before it is written regardless.
 REPLAY_BOUNDARY_TIMEOUT_SECONDS = 5.0
+#: Windows: how often the main thread wakes while it waits for the host to close,
+#: so a Ctrl+Break/Ctrl+C handler runs promptly (see ``_join_interruptibly``).
+WINDOWS_SIGNAL_POLL_SECONDS = 0.2
 
 FrameCallback = Callable[[AcpDirection, bytes, list[Frame]], None]
 #: Handoff for one observed chunk. Must not block: production wires it to
@@ -79,6 +85,20 @@ def read_available(stream: BinaryIO, size: int) -> bytes:
     if callable(read1):
         return read1(size)
     return stream.read(size)
+
+
+def _join_interruptibly(thread: threading.Thread) -> None:
+    """Wait for ``thread``; on Windows wake periodically so signal handlers run.
+
+    Python runs a signal handler only between bytecodes of the main thread. On
+    POSIX a signal interrupts ``join``; on Windows only Ctrl+C may wake it, so a
+    SIGBREAK handler would wait until the host closed the chat. POSIX is unchanged.
+    """
+    if os.name != "nt":
+        thread.join()
+        return
+    while thread.is_alive():
+        thread.join(WINDOWS_SIGNAL_POLL_SECONDS)
 
 
 class ForwardResult:
@@ -147,8 +167,13 @@ class AcpForwarder:
         terminate_agent: Optional[Callable[[], None]] = None,
         on_host_closed: Optional[Callable[[], None]] = None,
         grace_seconds: float = SELF_EXIT_GRACE_SECONDS,
+        before_agent_stdin_close: Optional[Callable[[], None]] = None,
     ) -> ForwardResult:
-        """Forward until either side closes; then apply closing semantics."""
+        """Forward until either side closes; then apply closing semantics.
+
+        ``before_agent_stdin_close`` runs on the host pump right before it closes
+        the agent's stdin, however the host side ended; it must not block.
+        """
         counters = {"host_to_agent": 0, "agent_to_host": 0}
         host_eof = threading.Event()
         agent_eof = threading.Event()
@@ -272,6 +297,11 @@ class AcpForwarder:
                     with agent_boundary:
                         agent_mid_frame[0] = False
                         agent_boundary.notify_all()
+                elif before_agent_stdin_close is not None:
+                    try:
+                        before_agent_stdin_close()
+                    except Exception as error:  # noqa: BLE001 - never stop the close
+                        self._emit(f"proxy: preparing the agent's stdin close failed: {error}")
                 try:
                     writer_stream.close()
                 except OSError:
@@ -294,7 +324,7 @@ class AcpForwarder:
         agent_thread.start()
         host_thread.start()
 
-        host_thread.join()
+        _join_interruptibly(host_thread)
         if on_host_closed is not None and closed_first and closed_first[0] is AcpDirection.HOST_TO_AGENT:
             # The host ended the chat: tell the caller before waiting for the agent.
             on_host_closed()

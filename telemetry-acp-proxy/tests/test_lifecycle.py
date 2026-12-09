@@ -3,20 +3,31 @@
 from __future__ import annotations
 
 import io
+import json
 import os
 import sys
 
 import pytest
 
-from conftest import fixture_path, sha256_digest  # type: ignore[import-not-found]
+from conftest import (  # type: ignore[import-not-found]
+    IS_WINDOWS,
+    ProcessWatch,
+    fixture_path,
+    read_line,
+    sha256_digest,
+)
 
 from telemetry_acp_proxy import main as proxy_main
 from telemetry_acp_proxy.lifecycle import (
+    DEFAULT_ENV_ALLOWLIST,
+    WINDOWS_ENV_ADDITIONS,
+    WINDOWS_ENV_ALLOWLIST,
     ArtifactVerificationError,
     ProxyProcess,
     ProxyState,
     UnsafeAgentPathError,
     build_environment,
+    default_env_allowlist,
     verify_artifact,
 )
 from telemetry_acp_proxy.spool_client import (
@@ -90,13 +101,133 @@ def test_proxy_process_terminates_child_process_group():
     assert process.state == ProxyState.RUNNING
     pid = process.pid
     assert pid is not None
+    with ProcessWatch(pid) as child:
+        assert child.alive()
 
-    process.terminate(timeout=5)
+        process.terminate(timeout=5)
 
-    assert process.state == ProxyState.STOPPED
-    assert process.returncode is not None
-    with pytest.raises(ProcessLookupError):
-        os.kill(pid, 0)
+        assert process.state == ProxyState.STOPPED
+        assert process.returncode is not None
+        assert not child.alive()
+
+
+def test_terminate_ends_the_agent_and_every_process_it_started():
+    # POSIX: the agent leads its own process group; Windows: it runs in the
+    # proxy's kill-on-close Job Object. Either way its own child goes too. The
+    # agent never reads stdin, so on Windows it ignores the polite stop and the
+    # job is terminated after the grace period.
+    process = ProxyProcess([sys.executable, str(fixture_path("tree_agent.py"))])
+    process.start()
+    try:
+        assert process.in_job is IS_WINDOWS
+        tree = json.loads(read_line(process.stdout))["params"]
+        with ProcessWatch(tree["agent"]) as agent, ProcessWatch(tree["grandchild"]) as grandchild:
+            assert agent.alive() and grandchild.alive()
+
+            process.terminate(timeout=2)
+
+            assert process.state == ProxyState.STOPPED
+            assert process.returncode is not None
+            assert agent.wait_gone(10), "the agent outlived terminate()"
+            assert grandchild.wait_gone(10), "the agent's child outlived terminate()"
+        assert process.in_job is False
+    finally:
+        if process.returncode is None:
+            process.terminate(timeout=1)
+        for stream in (process.stdin, process.stdout):
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+
+
+def test_posix_allowlist_is_unchanged_and_ignores_windows_names():
+    assert DEFAULT_ENV_ALLOWLIST == (
+        "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "COMSPEC",
+        "PATHEXT", "USERPROFILE", "CODE4ME_BRIDGE_DIR", "CODE4ME_RESEARCH_ENROLLMENT_ID",
+        "CODE4ME_RESEARCH_SESSION_ID",
+    )
+    assert default_env_allowlist(windows=False) == DEFAULT_ENV_ALLOWLIST
+    source = {"PATH": "/bin", "APPDATA": "/x", "Path": "/other", "home": "/lower"}
+    # POSIX names are case-sensitive and the Windows additions are not inherited.
+    assert build_environment(source=source, windows=False) == {"PATH": "/bin"}
+
+
+def test_windows_allowlist_adds_the_windows_names_once_each():
+    allowlist = default_env_allowlist(windows=True)
+    assert allowlist == WINDOWS_ENV_ALLOWLIST
+    upper = [name.upper() for name in allowlist]
+    assert len(upper) == len(set(upper))
+    assert set(upper) == {name.upper() for name in DEFAULT_ENV_ALLOWLIST + WINDOWS_ENV_ADDITIONS}
+    for name in ("APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "SystemDrive", "PSModulePath",
+                 "ProgramFiles(x86)", "CommonProgramFiles(x86)", "NUMBER_OF_PROCESSORS", "OS"):
+        assert name.upper() in upper
+
+
+def test_windows_environment_matches_names_case_insensitively():
+    source = {
+        "Path": "C:\\Windows\\system32",
+        "SystemRoot": "C:\\Windows",
+        "windir": "C:\\Windows",
+        "ProgramFiles(x86)": "C:\\Program Files (x86)",
+        "APPDATA": "C:\\Users\\p\\AppData\\Roaming",
+        "localappdata": "C:\\Users\\p\\AppData\\Local",
+        "PSModulePath": "C:\\ps",
+        "OPENAI_API_KEY": "secret",
+        "Unrelated": "nope",
+    }
+    environment = build_environment(source=source, windows=True)
+    # Each name keeps the source's spelling (Windows does not care) and appears once.
+    assert environment == {
+        "Path": "C:\\Windows\\system32",
+        "SystemRoot": "C:\\Windows",
+        "windir": "C:\\Windows",
+        "ProgramFiles(x86)": "C:\\Program Files (x86)",
+        "APPDATA": "C:\\Users\\p\\AppData\\Roaming",
+        "localappdata": "C:\\Users\\p\\AppData\\Local",
+        "PSModulePath": "C:\\ps",
+    }
+
+
+def test_windows_override_replaces_an_inherited_name_spelled_differently():
+    source = {"Path": "C:\\inherited", "TEMP": "C:\\t"}
+    environment = build_environment(source=source, overrides={"PATH": "C:\\override"}, windows=True)
+    assert environment == {"PATH": "C:\\override", "TEMP": "C:\\t"}
+
+
+def test_windows_provider_opt_in_is_case_insensitive_and_still_allowlisted():
+    source = {
+        "Path": "C:\\w",
+        "code4me_agent_provider_env": "openai_api_key, SECRET_TOKEN",
+        "OpenAI_Api_Key": "local-key",
+        "SECRET_TOKEN": "hidden",
+    }
+    environment = build_environment(source=source, provider_env=True, windows=True)
+    assert environment == {"Path": "C:\\w", "OpenAI_Api_Key": "local-key"}
+    assert "OpenAI_Api_Key" not in build_environment(source=source, windows=True)
+
+
+@pytest.mark.skipif(not IS_WINDOWS, reason="needs a real Windows environment")
+def test_a_windows_agent_inherits_the_windows_environment_names():
+    script = (
+        "import json, os, sys; "
+        "names = ['APPDATA', 'LOCALAPPDATA', 'SystemRoot', 'WINDIR', 'USERNAME', 'ProgramFiles', 'PATH']; "
+        "sys.stdout.write(json.dumps({n: os.environ.get(n) for n in names}) + '\\n'); sys.stdout.flush()"
+    )
+    process = ProxyProcess([sys.executable, "-c", script], env_overrides={"CODE4ME_TEST": "1"})
+    process.start()
+    try:
+        seen = json.loads(read_line(process.stdout))
+        process.wait(timeout=30)
+    finally:
+        if process.returncode is None:
+            process.terminate(timeout=1)
+        process.stdin.close()
+        process.stdout.close()
+    assert seen["SystemRoot"] and seen["APPDATA"] and seen["USERNAME"], seen
+    for name, value in seen.items():
+        if os.environ.get(name) is not None:
+            assert value == os.environ[name], name
 
 
 def test_spool_client_consumes_capability_and_uses_it():

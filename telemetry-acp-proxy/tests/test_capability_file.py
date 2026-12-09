@@ -12,7 +12,7 @@ import sys
 
 import pytest
 
-from conftest import fixture_path, python_digest  # type: ignore[import-not-found]
+from conftest import fixture_path, python_digest, remove_shared_file  # type: ignore[import-not-found]
 
 from telemetry_acp_proxy import main as proxy_main
 
@@ -302,7 +302,7 @@ def test_a_session_torn_down_while_the_host_is_idle_stops_the_agent(tmp_path, mo
     thread.start()
     try:
         time.sleep(0.3)
-        capability_file.unlink()  # the plugin tore the session down; the host sent nothing
+        remove_shared_file(capability_file)  # the plugin tore the session down; the host sent nothing
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline and not host_output._closed:
             time.sleep(0.05)

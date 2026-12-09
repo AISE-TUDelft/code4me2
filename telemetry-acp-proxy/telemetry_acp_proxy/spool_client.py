@@ -11,10 +11,17 @@ status, or a malformed/missing acknowledgement is retryable and deletes nothing.
 
 The local capability is one-time: :class:`OneTimeCapability` can be consumed
 exactly once, so a replayed launch cannot reuse it.
+
+A loopback spool (the plugin's) is always reached directly, never through an
+HTTP proxy from the environment (``HTTP_PROXY``) or the system settings: on
+Windows a manual proxy whose bypass list is only ``<local>`` does not cover
+``127.0.0.1``, so the default opener would send the capability and the batch to
+a corporate proxy, which cannot reach the IDE anyway.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import random
 import secrets
@@ -135,6 +142,44 @@ def _file_transport(endpoint: str, capability: str, payload: dict) -> dict:
     return {"accepted": _event_ids(payload), "duplicate": [], "rejected": []}
 
 
+def is_loopback_host(host: Optional[str]) -> bool:
+    """Whether ``host`` (a URL hostname) names this machine's loopback interface."""
+    if not host:
+        return False
+    name = host.strip("[]").rstrip(".").lower()
+    if name == "localhost":
+        return True
+    try:
+        address = ipaddress.ip_address(name.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped.is_loopback
+    return address.is_loopback
+
+
+#: Opens loopback URLs without any HTTP proxy (an empty ``ProxyHandler``
+#: replaces the default one, which reads the environment and system settings).
+#: Built on first use, like ``urlopen``'s own opener (it creates a TLS context).
+_DIRECT_OPENER: Optional[urllib_request.OpenerDirector] = None
+_DIRECT_OPENER_LOCK = threading.Lock()
+
+
+def _direct_opener() -> urllib_request.OpenerDirector:
+    global _DIRECT_OPENER
+    with _DIRECT_OPENER_LOCK:
+        if _DIRECT_OPENER is None:
+            _DIRECT_OPENER = urllib_request.build_opener(urllib_request.ProxyHandler({}))
+        return _DIRECT_OPENER
+
+
+def _open_url(request: urllib_request.Request, *, timeout: float):
+    """``urlopen``, except that a loopback target never goes through a proxy."""
+    if is_loopback_host(urlparse(request.full_url).hostname):
+        return _direct_opener().open(request, timeout=timeout)
+    return urllib_request.urlopen(request, timeout=timeout)  # noqa: S310
+
+
 def _http_transport(endpoint: str, capability: str, payload: dict) -> dict:
     body = json.dumps(payload).encode("utf-8")
     request = urllib_request.Request(
@@ -146,7 +191,7 @@ def _http_transport(endpoint: str, capability: str, payload: dict) -> dict:
         },
         method="POST",
     )
-    with urllib_request.urlopen(request, timeout=5.0) as response:  # noqa: S310
+    with _open_url(request, timeout=5.0) as response:
         status = getattr(response, "status", 200)
         raw = response.read()
         if not 200 <= status < 300:
