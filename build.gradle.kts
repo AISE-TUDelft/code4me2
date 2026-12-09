@@ -726,6 +726,9 @@ val stageResearchProxy =
                 source: File,
                 destination: File,
                 skipDirectoryNames: Set<String> = emptySet(),
+                // Only the development source fallback drops bytecode. A prebuilt bundle is
+                // copied whole: the embedded Windows bundle ships its code as sourceless .pyc.
+                skipCompiledPython: Boolean = false,
             ) {
                 if (!source.exists()) return
                 source.walkTopDown().forEach { file ->
@@ -734,7 +737,7 @@ val stageResearchProxy =
                     val target = File(destination, relative)
                     if (file.isDirectory) {
                         target.mkdirs()
-                    } else if (!file.name.endsWith(".pyc")) {
+                    } else if (!(skipCompiledPython && file.name.endsWith(".pyc"))) {
                         target.parentFile?.mkdirs()
                         file.copyTo(target, overwrite = true)
                     }
@@ -862,6 +865,7 @@ val stageResearchProxy =
                         File(sourceRootFile, "telemetry_acp_proxy"),
                         File(staging, "py/telemetry_acp_proxy"),
                         skipDirectoryNames = setOf("__pycache__"),
+                        skipCompiledPython = true,
                     )
                     val launcher = File(staging, "run.py")
                     launcher

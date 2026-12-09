@@ -227,6 +227,21 @@ def verify_platform(
         findings.append(
             f"{label} ({platform_id}): entrypoint {entry_name!r} is not declared in files"
         )
+    if entry_name is not None and isinstance(entrypoint, list) and "-m" in entrypoint[1:-1]:
+        # An embedded-Python proxy runs `-m <module>`; the module must really be in
+        # the bundle (staging once dropped every sourceless .pyc of the package).
+        module = entrypoint[entrypoint.index("-m", 1) + 1]
+        base = str(PurePosixPath(entry_name).parent)
+        candidates = {
+            f"{base}/{folder}{module.replace('.', '/')}/__main__{suffix}"
+            for folder in ("lib/", "")
+            for suffix in (".pyc", ".py")
+        }
+        if not candidates & set(declared):
+            findings.append(
+                f"{label} ({platform_id}): entrypoint runs module {module!r} but the bundle "
+                f"declares no {module}/__main__.pyc or __main__.py beside the launcher"
+            )
     for legacy in ("agent", "agents"):
         if legacy in platform:
             findings.append(
