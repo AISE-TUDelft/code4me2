@@ -379,8 +379,9 @@ class ProxyProcess:
         if suspended:
             flags |= CREATE_SUSPENDED
         extra: dict[str, Any] = {"creationflags": flags} if flags else {}
+        process = None
         try:
-            self._process = self._popen_factory(
+            process = self._popen_factory(
                 self.argv,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -393,13 +394,20 @@ class ProxyProcess:
                 start_new_session=(os.name == "posix"),
                 **extra,
             )
-        except OSError:
+            self._process = process
             if job is not None:
-                job.close()
+                self._job = self._adopt(job, suspended)
+        except BaseException:
+            # Anything that stops the start between CreateProcess and the resume (a
+            # failed or interrupted adoption, a stop request) must not leave the
+            # agent behind: a suspended child has run no code, so it is stopped
+            # before the error propagates.
             self.state = ProxyState.FAILED
+            if job is not None and self._job is None:
+                if process is not None and suspended:
+                    self._stop_unstarted_child(job, process)
+                job.close()
             raise
-        if job is not None:
-            self._job = self._adopt(job, suspended)
         self.state = ProxyState.RUNNING
         return self._process
 
@@ -417,7 +425,11 @@ class ProxyProcess:
             return None
 
     def _adopt(self, job: AgentJob, suspended: bool) -> Optional[AgentJob]:
-        """Put the new child in ``job`` (and resume it); the job, or ``None`` without one."""
+        """Put the new child in ``job`` (and resume it); the job, or ``None`` without one.
+
+        A suspended child that cannot be resumed fails the start with ``OSError``
+        (it would leave the chat hanging); :meth:`start` then stops it.
+        """
         try:
             assigned = job.adopt(self._process.pid, resume=suspended)
         except Exception as error:  # noqa: BLE001 - see below
@@ -425,19 +437,25 @@ class ProxyProcess:
                 # The child runs; whatever the job holds keeps its kill-on-close duty.
                 self._diagnostics(f"proxy: cannot put the agent in a Job Object ({error})")
                 return job
-            # A suspended child that cannot run would leave the chat hanging.
-            job.terminate()
-            job.close()
-            self._discard_failed_child()
-            self.state = ProxyState.FAILED
             raise OSError(f"the agent could not be started in its Job Object: {error}") from error
         if not assigned:
             job.close()
             return None
         return job
 
-    def _discard_failed_child(self) -> None:
-        process = self._process
+    def _stop_unstarted_child(self, job: AgentJob, process: Any) -> None:
+        """Stop ``process``, created suspended and never resumed, and its job.
+
+        Never raises: it runs while another error propagates.
+        """
+        try:
+            job.terminate()
+        except Exception as error:  # noqa: BLE001 - the kill below still runs
+            self._diagnostics(f"proxy: cannot end the agent's Job Object ({error})")
+        self._discard_failed_child(process)
+
+    @staticmethod
+    def _discard_failed_child(process: Any) -> None:
         try:
             process.kill()
             process.wait(timeout=DEFAULT_TERMINATE_TIMEOUT_SECONDS)

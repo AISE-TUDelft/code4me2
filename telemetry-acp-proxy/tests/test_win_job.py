@@ -531,6 +531,103 @@ def test_a_child_that_cannot_be_resumed_is_killed_and_the_launch_fails():
     assert child.stdin.closed.is_set() and child.stdout.closed.is_set()
 
 
+class _StopRequest(BaseException):
+    """Stands in for anything that is not an ordinary error (a stop request, an
+    interrupt) arriving after CreateProcess and before the agent is resumed."""
+
+
+def _assert_suspended_child_was_stopped(process, child, job):
+    assert process.state == ProxyState.FAILED
+    assert job.terminated == 1 and job.closed
+    assert ("kill",) in child.log
+    assert child.stdin.closed.is_set() and child.stdout.closed.is_set()
+    assert not process.in_job
+
+
+def test_an_interrupted_resume_stops_the_suspended_child_and_propagates():
+    child = FakeChild()
+    job = FakeJob(child, resume_error=_StopRequest())
+    process = _windows_process(child, job)
+
+    # Not turned into a launch failure: the caller sees what really happened.
+    with pytest.raises(_StopRequest):
+        process.start()
+
+    _assert_suspended_child_was_stopped(process, child, job)
+
+
+def test_a_stop_before_the_job_assignment_stops_the_suspended_child():
+    class ChildInterruptedBeforeAssignment(FakeChild):
+        # The first thing after CreateProcess is reading the new child's pid.
+        @property
+        def pid(self):
+            raise _StopRequest()
+
+        @pid.setter
+        def pid(self, _value):
+            pass
+
+    child = ChildInterruptedBeforeAssignment()
+    job = FakeJob(child)
+    process = _windows_process(child, job)
+
+    with pytest.raises(_StopRequest):
+        process.start()
+
+    assert job.adopted is None, "it never reached the job"
+    _assert_suspended_child_was_stopped(process, child, job)
+
+
+def test_a_failing_job_terminate_still_kills_the_suspended_child():
+    class BrokenJob(FakeJob):
+        def terminate(self):
+            raise OSError("TerminateJobObject failed")
+
+    messages: list[str] = []
+    child = FakeChild()
+    job = BrokenJob(child, resume_error=OSError("frozen"))
+    process = _windows_process(child, job, diagnostics=messages.append)
+
+    with pytest.raises(OSError, match="could not be started in its Job Object: frozen"):
+        process.start()
+
+    assert ("kill",) in child.log and job.closed
+    assert any("TerminateJobObject failed" in message for message in messages)
+
+
+def test_the_proxy_holds_a_stop_signal_until_the_windows_agent_runs_in_its_job():
+    # A Ctrl+C or Ctrl+Break between CreateProcess and the resume must neither
+    # leave a suspended agent nor be reported as a failed launch.
+    import signal
+
+    from telemetry_acp_proxy import main as proxy_main
+
+    class SignalledDuringStart:
+        def __init__(self) -> None:
+            self.resumed = False
+
+        def start(self):
+            signal.raise_signal(signal.SIGTERM)  # arrives while the child is suspended
+            self.resumed = True
+
+    previous = proxy_main._install_termination_handlers()
+    try:
+        held = SignalledDuringStart()
+        with pytest.raises(proxy_main.ProxyTerminated):
+            proxy_main._start_agent(held, hold_signals=True)
+        assert held.resumed, "the start finished before the stop was honoured"
+
+        # Without the hold (POSIX) the signal stops the start where it lands, as before.
+        proxy_main._restore_signal_handlers(previous)
+        previous = proxy_main._install_termination_handlers()
+        unheld = SignalledDuringStart()
+        with pytest.raises(proxy_main.ProxyTerminated):
+            proxy_main._start_agent(unheld, hold_signals=False)
+        assert not unheld.resumed
+    finally:
+        proxy_main._restore_signal_handlers(previous)
+
+
 def test_a_failed_popen_closes_the_job():
     job = FakeJob(FakeChild())
 

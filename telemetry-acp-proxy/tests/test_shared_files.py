@@ -24,6 +24,7 @@ from conftest import IS_WINDOWS, windows_kernel32  # type: ignore[import-not-fou
 
 from telemetry_acp_proxy import main as proxy_main
 from telemetry_acp_proxy import shared_files
+from telemetry_acp_proxy import stale_session_guard
 from telemetry_acp_proxy.framing import FrameReader
 from telemetry_acp_proxy.observe import AcpDirection
 from telemetry_acp_proxy.stale_session_guard import StaleSessionGuard
@@ -300,6 +301,21 @@ def _hold_exclusively(path, release: threading.Event, opened: threading.Event) -
         kernel32.CloseHandle(handle)
 
 
+#: How long the Windows test below holds the capability file. Longer than the
+#: guard's own re-reads ride out without the shared-file retry (so the test fails
+#: when that retry is not on by default), well within what the two together ride
+#: out (so scheduling jitter on a busy runner cannot make it fail).
+_GUARD_ONLY_BUDGET = (stale_session_guard._UNCERTAIN_READ_ATTEMPTS - 1) * stale_session_guard._UNCERTAIN_READ_DELAY_SECONDS
+_WITH_RETRY_BUDGET = _GUARD_ONLY_BUDGET + stale_session_guard._UNCERTAIN_READ_ATTEMPTS * (ATTEMPTS - 1) * DELAY
+_HOLD_SECONDS = 0.25
+
+
+def test_the_windows_hold_separates_the_guard_alone_from_the_guard_with_the_retry():
+    # The real-lock test below only proves the default retry if these hold.
+    assert _HOLD_SECONDS >= _GUARD_ONLY_BUDGET + 0.1, (_HOLD_SECONDS, _GUARD_ONLY_BUDGET)
+    assert _HOLD_SECONDS <= _WITH_RETRY_BUDGET - 0.25, (_HOLD_SECONDS, _WITH_RETRY_BUDGET)
+
+
 @windows_only
 def test_a_capability_file_held_exclusively_for_a_moment_does_not_end_the_chat(tmp_path):
     path = tmp_path / "capability"
@@ -312,11 +328,20 @@ def test_a_capability_file_held_exclusively_for_a_moment_does_not_end_the_chat(t
         # The control: while it is held, a plain read fails with a sharing violation.
         with pytest.raises(PermissionError):
             shared_files.read_text(path, retry_sharing_violations=False)
-        threading.Timer(0.05, release.set).start()
-        guard = StaleSessionGuard(str(path), "live-token")
+        slept: list[float] = []
+
+        def sleep(seconds: float) -> None:
+            slept.append(seconds)
+            time.sleep(seconds)
+
+        # Held longer than the guard's own re-reads last: only the shared-file
+        # retry, on by default on Windows, keeps the chat alive.
+        threading.Timer(_HOLD_SECONDS, release.set).start()
+        guard = StaleSessionGuard(str(path), "live-token", sleep=sleep)
 
         assert guard.check_now() is False
         assert guard.stale is False
+        assert DELAY in slept, f"the shared-file retry did not run by default: {slept}"
     finally:
         release.set()
         holder.join(5)

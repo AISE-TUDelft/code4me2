@@ -895,6 +895,25 @@ def _holding_termination_signals():
         raise ProxyTerminated(_HELD_SIGNAL.pop())
 
 
+def _start_agent(process: Any, *, hold_signals: bool) -> None:
+    """``process.start()``; with ``hold_signals``, a termination signal waits until it returns.
+
+    On Windows the agent is created suspended and resumed once it is in its Job
+    Object. A Ctrl+C or Ctrl+Break handled in between would raise
+    :class:`ProxyTerminated` in the middle of that (``ProxyProcess.start`` then
+    stops the suspended agent, and a stop inside the adoption would be reported
+    as a failed launch). Held, the signal is raised once the agent runs in its
+    job, and stops the proxy as before. A hard kill of the proxy in that
+    window (TerminateProcess) cannot be caught; it remains a residual. On POSIX
+    nothing is held, so the start behaves exactly as before.
+    """
+    if not hold_signals:
+        process.start()
+        return
+    with _holding_termination_signals():
+        process.start()
+
+
 def _install_termination_handlers() -> dict[int, Any]:
     """Raise :class:`ProxyTerminated` in the main thread on SIGTERM/SIGINT/SIGBREAK.
 
@@ -1182,7 +1201,7 @@ def run_proxy(
         provider_env=inference_credential is None,
     )
     try:
-        process.start()
+        _start_agent(process, hold_signals=os.name == "nt")
     except OSError as error:
         diag(f"proxy: failed to launch agent: {error}")
         return EXIT_ARTIFACT
