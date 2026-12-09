@@ -603,35 +603,19 @@ class ManagedRuntimeInstaller(
             "Windows blocked the Code4Me agent: Smart App Control or an application control policy on this " +
                 "computer does not allow it to run. Repairing or reinstalling will not help; contact the research team."
 
-        // ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION and the ERROR_SYSTEM_INTEGRITY_REPUTATION_* codes.
-        private val APPLICATION_CONTROL_ERRORS = setOf(4551, 4556, 4557, 4558, 4559)
-        private val CREATE_PROCESS_ERROR = Regex("""CreateProcess error=(\d+)""")
+        /** Whether starting a process failed because Application Control refused it ([ApplicationControl]). */
+        internal fun isApplicationControlBlock(error: Throwable): Boolean = ApplicationControl.isStartRefusal(error)
+
+        /** Whether the Win32 [code] is an Application Control (code integrity) refusal ([ApplicationControl]). */
+        internal fun isApplicationControlError(code: Int?): Boolean = ApplicationControl.isError(code)
 
         /**
-         * What a blocked module looks like from inside Python on an English Windows:
-         * `DLL load failed while importing _rust: An Application Control policy has blocked this
-         * file.`, `[WinError 4551] ...`, or CPython's `DLL load failed with error code 4551 while
-         * importing ...` when the system has no text for the code. Other display languages
-         * translate the system text, so callers re-probe for the code ([WindowsLoadProbe]).
+         * Whether process output reports an Application Control block ([ApplicationControl]), for
+         * example `DLL load failed while importing _rust: An Application Control policy has blocked
+         * this file.`, `[WinError 4551] ...`, or CPython's `DLL load failed with error code 4551
+         * while importing ...` when the system has no text for the code.
          */
-        private val APPLICATION_CONTROL_TEXT =
-            Regex(
-                """Application Control policy|Smart App Control|WinError (?:4551|4556|4557|4558|4559)\b|""" +
-                    """DLL load failed with error code (?:4551|4556|4557|4558|4559)\b""",
-                RegexOption.IGNORE_CASE,
-            )
-
-        internal fun isApplicationControlBlock(error: Throwable): Boolean =
-            generateSequence(error) { it.cause }.take(8).any { cause ->
-                CREATE_PROCESS_ERROR.find(cause.message.orEmpty())
-                    ?.groupValues?.get(1)?.toIntOrNull() in APPLICATION_CONTROL_ERRORS
-            }
-
-        /** Whether the Win32 [code] is an Application Control (code integrity) refusal. */
-        internal fun isApplicationControlError(code: Int?): Boolean = code in APPLICATION_CONTROL_ERRORS
-
-        /** Whether process output reports an Application Control block. */
-        internal fun isApplicationControlText(text: String): Boolean = APPLICATION_CONTROL_TEXT.containsMatchIn(text)
+        internal fun isApplicationControlText(text: String): Boolean = ApplicationControl.isText(text)
 
         private const val SUPPORTED_MANIFEST_VERSION = "1"
         private const val SUPPORTED_MANAGED_PROTOCOL = "1"

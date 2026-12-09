@@ -972,6 +972,45 @@ class ResearchSessionRuntimeWiringTest {
     }
 
     @Test
+    fun `cancelling Prepare reaches a running proxy preflight and ends activation as cancelled`() {
+        val registry = root.resolve("acp.json")
+        lateinit var manager: ResearchSessionManager
+        var currentBeforeCancel: Boolean? = null
+        var currentAfterCancel: Boolean? = null
+        val preflight =
+            object : ProxyPreflight {
+                override fun check(runtime: ResolvedProxyRuntime): ProxyPreflightResult = error("the activation's cancellation check must be passed")
+
+                override fun check(
+                    runtime: ResolvedProxyRuntime,
+                    isCurrent: () -> Boolean,
+                ): ProxyPreflightResult {
+                    currentBeforeCancel = isCurrent()
+                    // The participant clicks Cancel on the progress while the proxy starts.
+                    manager.cancelPreparation()
+                    currentAfterCancel = isCurrent()
+                    return ProxyPreflightResult.Cancelled
+                }
+            }
+        manager =
+            manager(
+                resolver = ProxyRuntimeResolver { ProxyRuntimeResolution.Resolved(runtimeWithoutAgent()) },
+                registration = AcpHostRegistration(registry),
+                preflight = preflight,
+            )
+
+        val result = manager.activate("enrollment-1") as ResearchActivationResult.Blocked
+
+        assertEquals(true, currentBeforeCancel)
+        assertEquals(false, currentAfterCancel, "the preflight sees the cancellation while it runs")
+        assertEquals(StudyBlockReason.PREPARATION_CANCELLED, result.reason)
+        assertFalse(ResearchReconciliationResult.StudyOwned(result).shouldRetry)
+        assertFalse(Files.exists(registry))
+        assertFalse(manager.isActive)
+        manager.stop()
+    }
+
+    @Test
     fun `a passing proxy preflight lets activation register the entry`() {
         val registry = root.resolve("acp.json")
         val registration = AcpHostRegistration(registry)
@@ -1042,6 +1081,27 @@ class ResearchSessionRuntimeWiringTest {
 
         assertEquals(StudyBlockReason.PREPARATION_FAILED, result.reason)
         assertEquals("Windows cannot start the Code4Me research proxy from this folder", result.detail)
+        assertFalse(Files.exists(registry))
+    }
+
+    @Test
+    fun `a proxy cache at its repair limit blocks preparation without an automatic retry`() {
+        val registry = root.resolve("acp.json")
+        val detail = "Code4Me could not keep a working copy of its research proxy. Code4Me does not retry this on its own."
+        val manager =
+            manager(
+                resolver =
+                    ProxyRuntimeResolver {
+                        ProxyRuntimeResolution.Failed(ProxyRuntimeError(ProxyRuntimeErrorCode.REPAIR_LIMIT_REACHED, detail))
+                    },
+                registration = AcpHostRegistration(registry),
+            )
+
+        val result = manager.activate("enrollment-1") as ResearchActivationResult.Blocked
+
+        assertEquals(StudyBlockReason.PREPARATION_FAILED, result.reason)
+        assertEquals(detail, result.detail)
+        assertFalse(ResearchReconciliationResult.StudyOwned(result).shouldRetry, "the reconciler must not extract again every few minutes")
         assertFalse(Files.exists(registry))
     }
 

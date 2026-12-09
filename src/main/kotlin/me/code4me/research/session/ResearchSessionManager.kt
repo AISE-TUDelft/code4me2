@@ -740,14 +740,18 @@ class ResearchSessionManager(
                         // and outside the lock: a cold Windows start can take a minute
                         // and stop() must never wait for it. Registration reuses this
                         // resolution, so nothing is resolved or started under the lock.
+                        // A cancelled Prepare (or sign-out, or stop()) ends the preflight
+                        // promptly instead of after its timeout.
                         val preResolvedProxy =
-                            when (val preflight = preflightProxy()) {
+                            when (val preflight = preflightProxy(current)) {
                                 is ProxyPreflightOutcome.Blocked -> {
                                     markBlocked(preflight.failure.reason, preflight.failure.detail)
                                     return ResearchActivationResult.Blocked(preflight.failure.reason, preflight.failure.detail)
                                 }
                                 is ProxyPreflightOutcome.Prepared -> preflight.proxy
                                 ProxyPreflightOutcome.NotChecked -> null
+                                ProxyPreflightOutcome.Cancelled ->
+                                    return ResearchActivationResult.Blocked(StudyBlockReason.PREPARATION_CANCELLED, "Agent preparation cancelled.")
                             }
                         if (!current()) return ResearchActivationResult.Blocked(StudyBlockReason.PREPARATION_CANCELLED, "Agent preparation cancelled.")
                         // Serialize the resource-producing half of activation
@@ -2697,10 +2701,13 @@ class ResearchSessionManager(
                     }
             }
         return when (resolution) {
-            // Windows cannot load the proxy from a folder that deep; retrying cannot
-            // help, so the participant gets the instruction instead of a retry loop.
+            // Windows cannot load the proxy from a folder that deep, and a cache whose
+            // every copy keeps getting damaged has reached its repair limit; retrying
+            // cannot help, so the participant gets the instruction instead of a retry loop.
             is ProxyRuntimeResolution.Failed ->
-                if (resolution.error.code == ProxyRuntimeErrorCode.PATH_TOO_LONG) {
+                if (resolution.error.code == ProxyRuntimeErrorCode.PATH_TOO_LONG ||
+                    resolution.error.code == ProxyRuntimeErrorCode.REPAIR_LIMIT_REACHED
+                ) {
                     runtimeSetupFailure(resolution.error.message, StudyBlockReason.PREPARATION_FAILED)
                 } else {
                     runtimeSetupFailure("${resolution.error.code}: ${resolution.error.message}")
@@ -2848,6 +2855,9 @@ class ResearchSessionManager(
         data class Prepared(val proxy: PreResolvedProxy) : ProxyPreflightOutcome
 
         data class Blocked(val failure: RuntimeSetup.Failed) : ProxyPreflightOutcome
+
+        /** The preparation was cancelled (or the session stopped) while the preflight ran. */
+        data object Cancelled : ProxyPreflightOutcome
     }
 
     /**
@@ -2857,7 +2867,7 @@ class ResearchSessionManager(
      * again, so a second resolution that succeeds can never start an unchecked proxy, or
      * a preflight, under the lock.
      */
-    private fun preflightProxy(): ProxyPreflightOutcome {
+    private fun preflightProxy(isCurrent: () -> Boolean): ProxyPreflightOutcome {
         if (proxyPreflight == null || acpHostRegistration == null) return ProxyPreflightOutcome.NotChecked
         val resolver = proxyRuntimeResolver ?: return ProxyPreflightOutcome.NotChecked
         val resolution =
@@ -2867,29 +2877,30 @@ class ResearchSessionManager(
                 return ProxyPreflightOutcome.Prepared(PreResolvedProxy.Error(exception))
             }
         if (resolution is ProxyRuntimeResolution.Resolved) {
-            proxyPreflightFailure(resolution.runtime)?.let { return ProxyPreflightOutcome.Blocked(it) }
+            val preflight = proxyPreflight
+            val verdict =
+                try {
+                    preflight.check(resolution.runtime, isCurrent)
+                } catch (exception: Exception) {
+                    ProxyPreflightResult.Failed(
+                        "The Code4Me research proxy could not be checked: ${exception.message ?: "unexpected error"}",
+                    )
+                }
+            if (verdict == ProxyPreflightResult.Cancelled) return ProxyPreflightOutcome.Cancelled
+            proxyPreflightFailure(verdict)?.let { return ProxyPreflightOutcome.Blocked(it) }
         }
         return ProxyPreflightOutcome.Prepared(PreResolvedProxy.Resolution(resolution))
     }
 
     /**
-     * Runs the [proxyPreflight] for [runtime]; `null` when it passed or no check is
-     * configured. An Application Control block and a deterministic start failure need
+     * Maps the [proxyPreflight]'s [verdict]; `null` when it passed (or was cancelled, which
+     * the caller reports). An Application Control block and a deterministic start failure need
      * the participant ([StudyBlockReason.PREPARATION_FAILED]); a timeout may be a slow
      * first start and stays retryable.
      */
-    private fun proxyPreflightFailure(runtime: ResolvedProxyRuntime): RuntimeSetup.Failed? {
-        val preflight = proxyPreflight ?: return null
-        val verdict =
-            try {
-                preflight.check(runtime)
-            } catch (exception: Exception) {
-                ProxyPreflightResult.Failed(
-                    "The Code4Me research proxy could not be checked: ${exception.message ?: "unexpected error"}",
-                )
-            }
+    private fun proxyPreflightFailure(verdict: ProxyPreflightResult): RuntimeSetup.Failed? {
         return when (verdict) {
-            ProxyPreflightResult.Passed -> null
+            ProxyPreflightResult.Passed, ProxyPreflightResult.Cancelled -> null
             is ProxyPreflightResult.ApplicationControlBlocked ->
                 runtimeSetupFailure(verdict.detail, StudyBlockReason.PREPARATION_FAILED)
             is ProxyPreflightResult.Failed ->

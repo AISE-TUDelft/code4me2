@@ -1291,6 +1291,65 @@ class ProxyRuntimeResolverTest {
     }
 
     @Test
+    fun `a copy this resolution extracted that then fails verification is removed, so retries do not grow the cache`() {
+        val cache = Files.createTempDirectory("proxy-cache-quarantine")
+        val resources = ResourceMap()
+        resources.manifest(
+            files = listOf(Fixture("bin/telemetry-acp-proxy", "proxy-binary", executable = true)),
+            entrypoint = "bin/telemetry-acp-proxy",
+        )
+        // Stands in for antivirus that changes every file right after it is written: the
+        // extraction itself verifies, the check before use does not.
+        val resolver =
+            PackagedProxyRuntimeResolver(
+                explodedRoot = null, os = os, arch = arch, hasher = { "0".repeat(64) }, cacheRoot = cache, resources = resources.source,
+            )
+
+        repeat(5) {
+            resources.openedPayloads.clear()
+            val failure = resolver.resolve() as ProxyRuntimeResolution.Failed
+            // Still the retryable failure it was before; only the disk use changed.
+            assertEquals(ProxyRuntimeErrorCode.DIGEST_MISMATCH, failure.error.code)
+            assertTrue(resources.openedPayloads.isNotEmpty(), "each resolution extracts fresh copies")
+            assertEquals(emptyList<String>(), Files.list(cache).use { entries -> entries.map { it.fileName.toString() }.toList() })
+        }
+    }
+
+    @Test
+    fun `repair copies stop at the limit and the resolution then fails with a reason that is not retried`() {
+        val cache = Files.createTempDirectory("proxy-cache-repair-limit")
+        val resources = ResourceMap()
+        resources.manifest(
+            files = listOf(Fixture("bin/telemetry-acp-proxy", "proxy-binary", executable = true)),
+            entrypoint = "bin/telemetry-acp-proxy",
+        )
+        val resolver = packaged(cache, resources)
+        // Something changes every copy after it was verified and used, so each resolution
+        // needs a new one: the original, then MAX_REPAIR_COPIES repair copies.
+        val damaged = mutableListOf<Path>()
+        repeat(1 + PackagedProxyRuntimeResolver.MAX_REPAIR_COPIES) {
+            val resolved = resolver.resolve() as ProxyRuntimeResolution.Resolved
+            assertFalse(resolved.runtime.runtimeRoot in damaged, "a damaged copy is never used again")
+            Files.writeString(Path.of(resolved.runtime.proxyArgv.first()), "PROXY-BINARY")
+            damaged.add(resolved.runtime.runtimeRoot)
+        }
+        assertEquals(1 + PackagedProxyRuntimeResolver.MAX_REPAIR_COPIES, Files.list(cache).use { it.count() }.toInt())
+
+        repeat(2) {
+            resources.openedPayloads.clear()
+            val failure = resolver.resolve() as ProxyRuntimeResolution.Failed
+
+            assertEquals(ProxyRuntimeErrorCode.REPAIR_LIMIT_REACHED, failure.error.code)
+            assertTrue(failure.error.message.contains(cache.toAbsolutePath().normalize().toString()), failure.error.message)
+            assertTrue(failure.error.message.contains("Prepare agent") && failure.error.message.contains("does not retry"), failure.error.message)
+            assertTrue(resources.openedPayloads.isEmpty(), "no further copy is extracted")
+            assertEquals(damaged.toSet(), Files.list(cache).use { entries -> entries.toList() }.toSet())
+            // The damaged copies are left for any proxy still running from them.
+            damaged.forEach { assertEquals("PROXY-BINARY", Files.readString(it.resolve("bin/telemetry-acp-proxy"))) }
+        }
+    }
+
+    @Test
     fun `a Windows repair copy keeps the short cache name and the path guard applies to it`() {
         val resources = ResourceMap()
         resources.manifest(
@@ -1362,6 +1421,8 @@ class ProxyRuntimeResolverTest {
         assertEquals(ProxyRuntimeErrorCode.PATH_TOO_LONG, failure.error.code)
         assertTrue(failure.error.message.contains("generic_acp.pyc"), failure.error.message)
         assertTrue(failure.error.message.contains("IDE system directory is too deep"), failure.error.message)
+        assertTrue(failure.error.message.contains("idea.system.path=\${user.home}/.jb/"), failure.error.message)
+        assertFalse(failure.error.message.contains("C:/JetBrains"), failure.error.message)
 
         // The same deep folder is fine for a macOS or Linux bundle.
         val posix = ResourceMap()

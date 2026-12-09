@@ -752,6 +752,9 @@ class ManagedRuntimeInstallerTest {
         assertFalse(failure.repairable, "Repair cannot shorten the install path")
         assertFalse(failure.retryable)
         assertTrue(failure.message.contains("IDE system directory is too deep"), failure.message)
+        // A short folder inside the profile, never one at the root of a drive (other users can write there).
+        assertTrue(failure.message.contains("idea.system.path=\${user.home}/.jb/"), failure.message)
+        assertFalse(Regex("""[A-Za-z]:[/\\]JetBrains""").containsMatchIn(failure.message), failure.message)
         assertTrue(failure.message.contains(root.resolve("code4me-agent").toAbsolutePath().toString()), failure.message)
         assertTrue(Regex("""path of \d{3,} characters""").containsMatchIn(failure.message), failure.message)
         assertFalse(Files.exists(root.resolve("code4me-agent/test-${sha256(zip).take(12)}")), "nothing may be installed")
@@ -777,6 +780,43 @@ class ManagedRuntimeInstallerTest {
         assertNull(WindowsPathLimit.problem(staged, "test", installedAt = installed, limit = longest.length + 1))
         val message = WindowsPathLimit.problem(staged, "test", installedAt = installed, limit = longest.length)!!
         assertTrue(message.contains(longest.path) && message.contains("${longest.length} characters"), message)
+    }
+
+    @Test
+    fun `the Windows path advice names a short folder in the profile, or says the profile folder itself is too long`() {
+        val staged = Files.createTempDirectory("staged-agent")
+        Files.createDirectories(staged.resolve("lib/pydantic_core"))
+        Files.writeString(staged.resolve("lib/pydantic_core/_pydantic_core.cp313-win_amd64.pyd"), "x")
+        val home = Files.createTempDirectory("profiles").resolve("a.very.long.participant.name.DOMAIN")
+        val system = home.resolve("AppData").resolve("Local").resolve("JetBrains").resolve("IntelliJIdea2026.2")
+        val installed = system.resolve("code4me").resolve("runtimes").resolve("code4me-agent").resolve("0.0.8-0123456789ab")
+        val longest = WindowsPathLimit.longest(staged, installed)!!
+        // `<home>/.jb/IntelliJIdea2026.2` instead of `<home>/AppData/Local/JetBrains/IntelliJIdea2026.2`.
+        val projected = longest.length - "AppData/Local/JetBrains".length + ".jb".length
+        fun advice(limit: Int) =
+            WindowsPathLimit.problem(
+                staged, "Code4Me agent", installedAt = installed, limit = limit,
+                systemDirectory = { system }, userHome = home.toString(),
+            )!!
+
+        val movable = advice(limit = projected + 1)
+        assertTrue(movable.contains("IDE system directory is too deep"), movable)
+        assertTrue(movable.contains("idea.system.path=\${user.home}/.jb/IntelliJIdea2026.2"), movable)
+        assertTrue(movable.contains("inside your user folder"), movable)
+
+        val profileTooLong = advice(limit = projected)
+        assertTrue(profileTooLong.contains("Your Windows user folder ($home) is itself too long"), profileTooLong)
+        assertTrue(profileTooLong.contains("would leave a path of $projected characters"), profileTooLong)
+        assertFalse(profileTooLong.contains("idea.system.path="), "no folder to move to: $profileTooLong")
+        assertTrue(profileTooLong.contains("Contact the research team"), profileTooLong)
+        for (message in listOf(movable, profileTooLong)) {
+            assertTrue(message.contains(longest.path) && message.contains("${longest.length} characters"), message)
+            assertFalse(Regex("""[A-Za-z]:[/\\]JetBrains""").containsMatchIn(message), message)
+        }
+
+        // Without a known system directory the advice is the profile folder, not a projection.
+        val unknown = WindowsPathLimit.problem(staged, "test", installedAt = installed, limit = 1, systemDirectory = { null })!!
+        assertTrue(unknown.contains("idea.system.path=\${user.home}/.jb/system"), unknown)
     }
 
     @Test

@@ -192,6 +192,36 @@ class RuntimeHostSafetyTest {
         )
     }
 
+    /** The agent's self-check (code4me2-server src/code4me2_agent/self_check.py) uses the same codes and phrases. */
+    @Test
+    fun `Application Control codes and texts match the agent's in installer, preflight and load probe`() {
+        assertEquals(setOf(4551, 4556, 4557, 4558, 4559, 4580, 4581, 4582), ApplicationControl.ERRORS)
+        for (code in listOf(4580, 4581, 4582)) {
+            // A load probe's code (reputation unattainable offline, unfriendly file, explicit deny).
+            assertTrue(ManagedRuntimeInstaller.isApplicationControlError(code), "$code")
+            assertTrue(ManagedRuntimeInstaller.isApplicationControlText("OSError: [WinError $code] localized text"), "$code")
+            assertTrue(ManagedRuntimeInstaller.isApplicationControlText("DLL load failed with error code $code while importing _rust"))
+            assertTrue(ManagedRuntimeInstaller.isApplicationControlBlock(java.io.IOException("CreateProcess error=$code, localized")))
+            assertEquals(code, WindowsLoadProbe.probedCode("OSError: [WinError $code] Dit bestand is geblokkeerd"))
+        }
+        for (text in listOf(
+            "Your organization used Device Guard to block this app.",
+            "An Application Control policy has blocked this file.",
+            "This app was blocked by application control.",
+            "Smart App Control blocked an app that may be unsafe.",
+            "OSError(22, 'blocked', None, 4551) winerror=4551",
+            "WinError: 4557",
+            "error: 4558",
+        )) {
+            assertTrue(ManagedRuntimeInstaller.isApplicationControlText(text), text)
+        }
+        for (text in listOf("error 4551 in a log line", "[WinError 4560] other", "[WinError 45510] other", "exit code 4581")) {
+            assertFalse(ManagedRuntimeInstaller.isApplicationControlText(text), text)
+        }
+        assertFalse(ManagedRuntimeInstaller.isApplicationControlError(4560))
+        assertFalse(ManagedRuntimeInstaller.isApplicationControlError(4579))
+    }
+
     @Test
     fun `the load probe finds the module's extension files and nothing else`() {
         val root = Files.createTempDirectory("load-probe-candidates")

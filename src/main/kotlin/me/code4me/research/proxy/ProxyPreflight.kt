@@ -1,6 +1,7 @@
 package me.code4me.research.proxy
 
 import com.intellij.openapi.diagnostic.Logger
+import me.code4me.services.agent.ApplicationControl
 import me.code4me.services.agent.BoundedOutput
 import me.code4me.services.agent.ManagedRuntimeInstaller
 import me.code4me.services.agent.WindowsLoadProbe
@@ -30,6 +31,9 @@ sealed interface ProxyPreflightResult {
         val output: String = "",
         val timedOut: Boolean = false,
     ) : ProxyPreflightResult
+
+    /** The preparation was cancelled (or the session stopped) while the check ran; nothing was decided. */
+    data object Cancelled : ProxyPreflightResult
 }
 
 /**
@@ -40,17 +44,31 @@ sealed interface ProxyPreflightResult {
 fun interface ProxyPreflight {
     fun check(runtime: ResolvedProxyRuntime): ProxyPreflightResult
 
+    /**
+     * [check], stopping early with [ProxyPreflightResult.Cancelled] once [isCurrent] turns false
+     * (Prepare cancelled, sign-out, the session stopped). By default the check runs to the end.
+     */
+    fun check(
+        runtime: ResolvedProxyRuntime,
+        isCurrent: () -> Boolean,
+    ): ProxyPreflightResult = check(runtime)
+
     companion object {
-        /** One instance per IDE process, so a passing bundle is started only once per session. */
-        val PRODUCTION: ProxyPreflight = ProcessProxyPreflight()
+        /**
+         * One instance per IDE process, so a passing bundle is started only once per session.
+         * Lazy: initializing [ProcessProxyPreflight] initializes this interface (it has a default
+         * method), which must not construct a [ProcessProxyPreflight] while that is in progress.
+         */
+        val PRODUCTION: ProxyPreflight by lazy { ProcessProxyPreflight() }
     }
 }
 
 /**
  * Runs `proxyArgv + --help` with stdin closed and stdout/stderr drained.
  *
- * - A CreateProcess error 4551 or 4556–4559, or output that reports an Application Control block,
- *   gives [ProxyPreflightResult.ApplicationControlBlocked] with the existing clear message.
+ * - A CreateProcess Application Control error ([ApplicationControl.ERRORS]), or output that reports
+ *   an Application Control block, gives [ProxyPreflightResult.ApplicationControlBlocked] with the
+ *   existing clear message.
  * - On Windows, a `DLL load failed while importing <module>` whose (localized) system text names
  *   no code is re-probed: the proxy's own interpreter loads that module file through `ctypes`
  *   ([WindowsLoadProbe]) and an Application Control code gives the same clear message. When the
@@ -61,6 +79,9 @@ fun interface ProxyPreflight {
  * - A passing verdict is cached per bundle digest and runtime root; failures are not cached, so
  *   Prepare agent re-checks after the participant or their IT changed something.
  * - A development (source) runtime is not checked: it has no packaged bundle.
+ * - With an `isCurrent` check, the waits poll it every [CANCEL_POLL_MS]: once it turns false the
+ *   proxy (or load probe) and its children are stopped and the verdict is
+ *   [ProxyPreflightResult.Cancelled], which is not cached.
  *
  * @param timeoutMs how long a cold start may take: 60 s on Windows (Defender and the Smart App
  * Control cloud lookup on first run), 30 s elsewhere.
@@ -76,13 +97,20 @@ class ProcessProxyPreflight internal constructor(
 
     private val passed = ConcurrentHashMap.newKeySet<String>()
 
-    override fun check(runtime: ResolvedProxyRuntime): ProxyPreflightResult {
+    override fun check(runtime: ResolvedProxyRuntime): ProxyPreflightResult = check(runtime) { true }
+
+    override fun check(
+        runtime: ResolvedProxyRuntime,
+        isCurrent: () -> Boolean,
+    ): ProxyPreflightResult {
         if (runtime.development || runtime.proxyArgv.isEmpty()) return ProxyPreflightResult.Passed
         val key = cacheKey(runtime)
         if (key in passed) return ProxyPreflightResult.Passed
-        val verdict = run(runtime)
+        val verdict = run(runtime, isCurrent)
         when (verdict) {
             ProxyPreflightResult.Passed -> passed += key
+            ProxyPreflightResult.Cancelled ->
+                log.info("Research proxy preflight cancelled for ${runtime.proxyArgv.first()}")
             is ProxyPreflightResult.ApplicationControlBlocked ->
                 log.warn("Windows Application Control blocked the research proxy at ${runtime.proxyArgv.first()}")
             is ProxyPreflightResult.Failed ->
@@ -94,13 +122,17 @@ class ProcessProxyPreflight internal constructor(
         return verdict
     }
 
-    private fun run(runtime: ResolvedProxyRuntime): ProxyPreflightResult {
+    private fun run(
+        runtime: ResolvedProxyRuntime,
+        isCurrent: () -> Boolean,
+    ): ProxyPreflightResult {
+        if (!isCurrent()) return ProxyPreflightResult.Cancelled
         val process =
             try {
                 start(runtime.proxyArgv + HELP_FLAG)
             } catch (exception: Exception) {
                 log.warn("The research proxy could not be started", exception)
-                return if (ManagedRuntimeInstaller.isApplicationControlBlock(exception)) {
+                return if (ApplicationControl.isStartRefusal(exception)) {
                     ProxyPreflightResult.ApplicationControlBlocked(ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED)
                 } else {
                     ProxyPreflightResult.Failed(
@@ -110,32 +142,29 @@ class ProcessProxyPreflight internal constructor(
             }
         runCatching { process.outputStream.close() }
         val output = BoundedOutput(process.inputStream, name = "code4me-proxy-preflight")
-        val finished =
-            try {
-                process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {
-                destroyProcessTree(process)
-                Thread.currentThread().interrupt()
-                return ProxyPreflightResult.Failed("$COULD_NOT_START (interrupted). $NEXT_STEP")
-            }
-        if (!finished) {
-            destroyProcessTree(process)
-            return ProxyPreflightResult.Failed(
-                "$COULD_NOT_START: it did not answer within ${timeoutMs / 1000} seconds. $NEXT_STEP",
-                firstLines(output.text(waitMs = 500)),
-                timedOut = true,
-            )
+        when (awaitExit(process, timeoutMs, isCurrent)) {
+            Wait.EXITED -> Unit
+            Wait.CANCELLED -> return ProxyPreflightResult.Cancelled
+            Wait.INTERRUPTED -> return ProxyPreflightResult.Failed("$COULD_NOT_START (interrupted). $NEXT_STEP")
+            Wait.TIMED_OUT ->
+                return ProxyPreflightResult.Failed(
+                    "$COULD_NOT_START: it did not answer within ${timeoutMs / 1000} seconds. $NEXT_STEP",
+                    firstLines(output.text(waitMs = 500)),
+                    timedOut = true,
+                )
         }
         val text = output.text()
         val exitCode = process.exitValue()
         if (exitCode == 0) return ProxyPreflightResult.Passed
-        if (ManagedRuntimeInstaller.isApplicationControlText(text)) {
+        if (ApplicationControl.isText(text)) {
             return ProxyPreflightResult.ApplicationControlBlocked(ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED)
         }
         val module = if (windows) WindowsLoadProbe.failedModule(text) else null
         if (module != null) {
-            if (isBlockedModule(runtime, module, text)) {
-                return ProxyPreflightResult.ApplicationControlBlocked(ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED)
+            when (isBlockedModule(runtime, module, text, isCurrent)) {
+                true -> return ProxyPreflightResult.ApplicationControlBlocked(ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED)
+                null -> return ProxyPreflightResult.Cancelled
+                false -> Unit
             }
             return ProxyPreflightResult.Failed(
                 "$COULD_NOT_START (exit code $exitCode): Windows could not load its module $module. If Smart App " +
@@ -150,14 +179,15 @@ class ProcessProxyPreflight internal constructor(
      * Whether Application Control refused [module]: the code CPython printed, else the code the
      * proxy's own interpreter reports when it loads each candidate file through `ctypes`. A
      * runtime without launch arguments (a PyInstaller proxy) is not a Python interpreter and is
-     * not probed.
+     * not probed. `null` when the check was cancelled.
      */
     private fun isBlockedModule(
         runtime: ResolvedProxyRuntime,
         module: String,
         text: String,
-    ): Boolean {
-        WindowsLoadProbe.printedCode(text)?.let { return ManagedRuntimeInstaller.isApplicationControlError(it) }
+        isCurrent: () -> Boolean,
+    ): Boolean? {
+        WindowsLoadProbe.printedCode(text)?.let { return ApplicationControl.isError(it) }
         if (runtime.proxyArgv.size < 2) return false
         val interpreter = runtime.proxyArgv.first()
         val candidates =
@@ -167,37 +197,76 @@ class ProcessProxyPreflight internal constructor(
                 log.warn("Could not look for the research proxy module $module", exception)
                 emptyList()
             }
-        return candidates.any { file ->
-            val code = probe(WindowsLoadProbe.argv(interpreter, file))
+        for (file in candidates) {
+            val code =
+                when (val probed = probe(WindowsLoadProbe.argv(interpreter, file), isCurrent)) {
+                    is Probe.Cancelled -> return null
+                    is Probe.Done -> probed.code
+                }
             log.info("Research proxy load probe of $file: ${code?.let { "Win32 error $it" } ?: "no error code"}")
-            ManagedRuntimeInstaller.isApplicationControlError(code)
+            if (ApplicationControl.isError(code)) return true
         }
+        return false
     }
 
-    /** Runs one load probe; the `[WinError <code>]` it printed, or `null`. */
-    private fun probe(argv: List<String>): Int? {
+    /** Runs one load probe: the `[WinError <code>]` it printed (or no code), or cancelled. */
+    private fun probe(
+        argv: List<String>,
+        isCurrent: () -> Boolean,
+    ): Probe {
+        if (!isCurrent()) return Probe.Cancelled
         val process =
             try {
                 start(argv)
             } catch (exception: Exception) {
                 log.warn("The research proxy load probe could not be started", exception)
-                return null
+                return Probe.Done(null)
             }
         runCatching { process.outputStream.close() }
         val output = BoundedOutput(process.inputStream, name = "code4me-proxy-load-probe")
-        val finished =
-            try {
-                process.waitFor(PROBE_TIMEOUT_MS, TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {
-                destroyProcessTree(process)
-                Thread.currentThread().interrupt()
-                return null
-            }
-        if (!finished) {
-            destroyProcessTree(process)
-            return null
+        return when (awaitExit(process, PROBE_TIMEOUT_MS, isCurrent)) {
+            Wait.EXITED -> Probe.Done(WindowsLoadProbe.probedCode(output.text()))
+            Wait.CANCELLED -> Probe.Cancelled
+            Wait.TIMED_OUT, Wait.INTERRUPTED -> Probe.Done(null)
         }
-        return WindowsLoadProbe.probedCode(output.text())
+    }
+
+    /**
+     * Waits up to [timeoutMs] for [process] to exit, in [CANCEL_POLL_MS] slices so a cancelled
+     * preparation stops it promptly. Unless it exited, [process] and its children are stopped.
+     */
+    private fun awaitExit(
+        process: Process,
+        timeoutMs: Long,
+        isCurrent: () -> Boolean,
+    ): Wait {
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+        try {
+            while (true) {
+                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+                if (remainingMs <= 0) break
+                if (process.waitFor(minOf(remainingMs, CANCEL_POLL_MS), TimeUnit.MILLISECONDS)) return Wait.EXITED
+                if (!isCurrent()) {
+                    destroyProcessTree(process)
+                    return Wait.CANCELLED
+                }
+            }
+            if (process.waitFor(0, TimeUnit.MILLISECONDS)) return Wait.EXITED
+        } catch (_: InterruptedException) {
+            destroyProcessTree(process)
+            Thread.currentThread().interrupt()
+            return Wait.INTERRUPTED
+        }
+        destroyProcessTree(process)
+        return Wait.TIMED_OUT
+    }
+
+    private enum class Wait { EXITED, TIMED_OUT, CANCELLED, INTERRUPTED }
+
+    private sealed interface Probe {
+        data class Done(val code: Int?) : Probe
+
+        data object Cancelled : Probe
     }
 
     private fun cacheKey(runtime: ResolvedProxyRuntime): String =
@@ -219,5 +288,8 @@ class ProcessProxyPreflight internal constructor(
 
         /** The interpreter already ran once, so a probe of one file is quick. */
         private const val PROBE_TIMEOUT_MS: Long = 20_000L
+
+        /** How often a running check looks whether the preparation was cancelled. */
+        internal const val CANCEL_POLL_MS: Long = 250L
     }
 }

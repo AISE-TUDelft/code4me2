@@ -135,6 +135,49 @@ class ProxyPreflightTest {
     }
 
     @Test
+    fun `a cancelled preparation stops a running preflight promptly and nothing is cached`() {
+        val root = Files.createTempDirectory("preflight-cancel")
+        val proxy = StandInExecutable.write(
+            root, "telemetry-acp-proxy",
+            posix = """
+                echo 'starting'
+                sleep 30
+            """,
+            windows = """
+                echo starting
+                ping -n 30 127.0.0.1 >nul
+            """,
+        )
+        val processes = mutableListOf<Process>()
+        var startedAt: Long? = null
+        val preflight =
+            ProcessProxyPreflight(30_000) { argv ->
+                startedAt = System.nanoTime()
+                ProcessBuilder(argv).redirectErrorStream(true).start().also { processes += it }
+            }
+        // Prepare is cancelled (or the participant signs out) shortly after the proxy started.
+        val isCurrent = { startedAt.let { it == null || System.nanoTime() - it < 300_000_000L } }
+        val started = System.nanoTime()
+
+        val verdict = preflight.check(runtime(root, proxy), isCurrent)
+
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertEquals(ProxyPreflightResult.Cancelled, verdict)
+        assertTrue(elapsedMs < 10_000, "the check must stop soon after the cancellation, not at its timeout (took $elapsedMs ms)")
+        assertFalse(processes.single().isAlive, "the proxy is stopped")
+
+        // A cancelled check decided nothing: the next one starts the proxy again.
+        startedAt = null
+        assertEquals(ProxyPreflightResult.Cancelled, preflight.check(runtime(root, proxy), isCurrent))
+        assertEquals(2, processes.size)
+        processes.forEach { assertFalse(it.isAlive) }
+
+        // Already cancelled before it starts: nothing is started.
+        assertEquals(ProxyPreflightResult.Cancelled, preflight.check(runtime(root, proxy)) { false })
+        assertEquals(2, processes.size)
+    }
+
+    @Test
     fun `a missing proxy executable is a start failure, not an application control block`() {
         val root = Files.createTempDirectory("preflight-missing")
         val verdict =

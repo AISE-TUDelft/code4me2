@@ -88,21 +88,134 @@ internal object WindowsPathLimit {
         }
     }
 
-    /** A participant-facing explanation when [tree] at [installedAt] reaches [limit], else `null`. */
+    /**
+     * A participant-facing explanation when [tree] at [installedAt] reaches [limit], else `null`.
+     *
+     * The advice names a short IDE system directory inside the user's profile
+     * (`idea.system.path=${user.home}/.jb/<IDE folder>`; the IDE expands `${user.home}` in
+     * idea.properties). Never a folder at the root of a drive: on Windows every local user may
+     * create and change files below a folder made there, and the agent, the proxy and the study's
+     * credential files all live in the system directory. When even that folder would leave the
+     * path too long, the message says the profile folder itself is too long instead.
+     *
+     * @param systemDirectory the IDE system directory; `null` when unknown (the advice is then
+     * not projected).
+     * @param userHome the user's profile folder (`user.home`).
+     */
     fun problem(
         tree: Path,
         component: String,
         installedAt: Path = tree,
         limit: Int = MAX_PATH_LENGTH,
+        systemDirectory: () -> Path? = ::ideSystemDirectory,
+        userHome: String? = System.getProperty("user.home"),
     ): String? {
         val longest = longest(tree, installedAt) ?: return null
         if (longest.length < limit) return null
-        return "Windows cannot start the $component from this folder: the file ${longest.path} has a path of " +
-            "${longest.length} characters, and Windows only loads programs from paths shorter than $limit " +
-            "characters. The IDE system directory is too deep. Move it to a shorter folder " +
-            "(Help > Edit Custom Properties, for example idea.system.path=C:/JetBrains/system), " +
-            "restart the IDE, then choose Prepare agent again."
+        val found =
+            "Windows cannot start the $component from this folder: the file ${longest.path} has a path of " +
+                "${longest.length} characters, and Windows only loads programs from paths shorter than $limit characters."
+        val system = runCatching { systemDirectory()?.toAbsolutePath()?.normalize() }.getOrNull()
+        val folderName = system?.fileName?.toString()?.takeIf { it.isNotBlank() } ?: "system"
+        val advised = "$USER_HOME_MACRO/$PROFILE_SYSTEM_FOLDER/$folderName"
+        val home = userHome?.takeIf { it.isNotBlank() }
+        val projected = projectedLength(longest.path, system, home, folderName)
+        if (home != null && projected != null && projected >= limit) {
+            return "$found Your Windows user folder ($home) is itself too long for this: even a short IDE system " +
+                "directory inside it ($advised) would leave a path of $projected characters. Contact the research " +
+                "team. Do not move the IDE system directory out of your user folder, for example to the root of a " +
+                "drive: other users of this computer could then change the study's files."
+        }
+        return "$found The IDE system directory is too deep. Move it to a short folder inside your user folder: " +
+            "choose Help > Edit Custom Properties, add the line idea.system.path=$advised, restart the IDE, then " +
+            "choose Prepare agent again."
     }
+
+    /**
+     * How long [longestPath] (under [system]) would be with the system directory at
+     * `<home>/.jb/<folderName>`, or `null` when that cannot be told.
+     */
+    private fun projectedLength(
+        longestPath: String,
+        system: Path?,
+        home: String?,
+        folderName: String,
+    ): Int? {
+        if (system == null || home == null) return null
+        val prefix = system.toString().trimEnd('/', '\\')
+        if (!longestPath.startsWith(prefix) || longestPath.length == prefix.length) return null
+        val separator = longestPath[prefix.length]
+        if (separator != '/' && separator != '\\') return null
+        val inside = longestPath.length - prefix.length
+        val advisedRoot = home.trimEnd('/', '\\').length + 1 + PROFILE_SYSTEM_FOLDER.length + 1 + folderName.length
+        return advisedRoot + inside
+    }
+
+    /** The IDE system directory, or `null` outside a running IDE. */
+    internal fun ideSystemDirectory(): Path? =
+        try {
+            Path.of(com.intellij.openapi.application.PathManager.getSystemPath())
+        } catch (_: Exception) {
+            null
+        } catch (_: LinkageError) {
+            null
+        }
+
+    private const val USER_HOME_MACRO = "\${user.home}"
+
+    /** `<home>\.jb\<IDE folder>` is 20 characters shorter than the default `<home>\AppData\Local\JetBrains\<IDE folder>`. */
+    private const val PROFILE_SYSTEM_FOLDER = ".jb"
+}
+
+/**
+ * How Windows Application Control (Smart App Control or an organisation's App Control or Device
+ * Guard policy) refusing a file shows up, in one place for the agent installer's self-check, the
+ * proxy preflight and the [WindowsLoadProbe]. The codes and phrases are the agent's own
+ * (`code4me2-server` `src/code4me2_agent/self_check.py`, `APPLICATION_CONTROL_ERRORS` and
+ * `_APPLICATION_CONTROL_TEXT`), so the agent and proxy paths classify a block the same way; keep
+ * them in step.
+ *
+ * The agent matches its pattern against one exception's text. The plugin reads whole process
+ * output, so a code counts only in the forms Windows, Python and Java print it
+ * (`[WinError 4551]`, `winerror=4551`, `error=4551`, `error: 4551`, `CreateProcess error=4551`,
+ * `DLL load failed with error code 4551`), never as a bare `error 4551` in arbitrary output.
+ */
+internal object ApplicationControl {
+    /**
+     * ERROR_SYSTEM_INTEGRITY_POLICY_VIOLATION (4551), the ERROR_SYSTEM_INTEGRITY_REPUTATION_*
+     * codes Smart App Control uses (4556-4559), and the reputation codes newer Windows SDKs add
+     * (4580-4582: UNFRIENDLY_FILE, UNATTAINABLE, EXPLICIT_DENY_FILE).
+     */
+    val ERRORS: Set<Int> = setOf(4551, 4556, 4557, 4558, 4559, 4580, 4581, 4582)
+
+    private const val CODE = """(?:4551|455[6-9]|458[0-2])"""
+
+    /**
+     * The English system texts of those errors, and the codes as Python and Java print them.
+     * Other display languages translate the system text, so callers re-probe a failed native
+     * module for its code ([WindowsLoadProbe]).
+     */
+    private val TEXT =
+        Regex(
+            """application control|smart app control|device guard""" +
+                """|winerror\s*[=:]?\s*$CODE\b|\berror\s*[=:]\s*$CODE\b""" +
+                """|DLL load failed with error code $CODE\b""",
+            RegexOption.IGNORE_CASE,
+        )
+
+    private val CREATE_PROCESS_ERROR = Regex("""CreateProcess error=(\d+)""")
+
+    /** Whether the Win32 [code] is an Application Control (code integrity) refusal. */
+    fun isError(code: Int?): Boolean = code in ERRORS
+
+    /** Whether process output reports an Application Control block. */
+    fun isText(text: String): Boolean = TEXT.containsMatchIn(text)
+
+    /** Whether Java's process start failed because Application Control refused the executable. */
+    fun isStartRefusal(error: Throwable): Boolean =
+        generateSequence(error) { it.cause }.take(8).any { cause ->
+            isError(CREATE_PROCESS_ERROR.find(cause.message.orEmpty())?.groupValues?.get(1)?.toIntOrNull())
+        }
 }
 
 /**

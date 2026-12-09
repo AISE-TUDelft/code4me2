@@ -12,6 +12,7 @@ import me.code4me.research.proxy.ProxyRuntimeErrorCode.MALFORMED_MANIFEST
 import me.code4me.research.proxy.ProxyRuntimeErrorCode.NOT_SELF_CONTAINED
 import me.code4me.research.proxy.ProxyRuntimeErrorCode.PATH_ESCAPE
 import me.code4me.research.proxy.ProxyRuntimeErrorCode.PATH_TOO_LONG
+import me.code4me.research.proxy.ProxyRuntimeErrorCode.REPAIR_LIMIT_REACHED
 import me.code4me.research.proxy.ProxyRuntimeErrorCode.UNSUPPORTED_PLATFORM
 import me.code4me.research.runtime.ContentHasher
 import me.code4me.research.runtime.PathResolution
@@ -65,7 +66,11 @@ import java.util.concurrent.ConcurrentHashMap
  *   resized, changed or undeclared file is not trusted: a verified copy beside it
  *   (`<name>-r-<8 hex>`) is used, extracted when there is none, and the damaged
  *   copy is left in place, because a proxy another project window started from it
- *   may still load files from it;
+ *   may still load files from it. A copy this resolution extracted itself and that
+ *   then fails verification is removed (no proxy has started from it), and at most
+ *   [PackagedProxyRuntimeResolver.MAX_REPAIR_COPIES] repair copies are ever made:
+ *   beyond that resolution fails with [ProxyRuntimeErrorCode.REPAIR_LIMIT_REACHED]
+ *   instead of filling the disk;
  * - on Windows the cache directory name is a 16-hex prefix of the manifest
  *   digest (the full digest is in its marker and every file is verified), and
  *   a tree whose longest path reaches [WindowsPathLimit.MAX_PATH_LENGTH] fails
@@ -104,6 +109,13 @@ enum class ProxyRuntimeErrorCode {
 
     /** Windows could not load the extracted proxy from this deep a folder. */
     PATH_TOO_LONG,
+
+    /**
+     * Every cached copy failed verification and the cache already holds the most repair
+     * copies it may: something keeps changing or removing the extracted files. Retrying
+     * cannot help, so it needs the participant (activation does not retry it on its own).
+     */
+    REPAIR_LIMIT_REACHED,
 }
 
 /** One typed resolution failure. */
@@ -301,32 +313,48 @@ class PackagedProxyRuntimeResolver(
                 return fail(MALFORMED_MANIFEST, exception.message ?: "malformed proxy manifest")
             }
 
-        var root: Path =
-            if (explodedRuntimeRoot != null) {
-                explodedRuntimeRoot
-            } else {
-                when (val materialized = materialize(manifestBytes, bundle)) {
-                    is Materialized.Ready -> materialized.root
-                    is Materialized.Failed -> return ProxyRuntimeResolution.Failed(materialized.error)
+        var root: Path
+        // Whether this resolution extracted and committed [root] itself.
+        var fresh = false
+        if (explodedRuntimeRoot != null) {
+            root = explodedRuntimeRoot
+        } else {
+            when (val materialized = materialize(manifestBytes, bundle)) {
+                is Materialized.Ready -> {
+                    root = materialized.root
+                    fresh = materialized.fresh
                 }
+                is Materialized.Failed -> return ProxyRuntimeResolution.Failed(materialized.error)
             }
+        }
 
         val effective = bundle
 
         var verification = verifyBundle(root, effective)
         if (verification != null && explodedRuntimeRoot == null) {
             // A cached file kept its size but changed. Use (or extract) a verified copy
-            // beside it; the damaged copy stays for any proxy still running from it.
+            // beside it; the damaged copy stays for any proxy still running from it. A
+            // copy this resolution extracted itself has never been started: it is removed.
             val rejected: MutableSet<Path> = mutableSetOf(root)
-            while (verification != null && rejected.size <= MAX_REJECTED_CACHES) {
-                root =
-                    when (val again = materialize(manifestBytes, bundle, rejected)) {
-                        is Materialized.Ready -> again.root
-                        is Materialized.Failed -> return ProxyRuntimeResolution.Failed(again.error)
+            var extractions = 0
+            var steps = 0
+            while (verification != null) {
+                if (fresh) discardFreshCopy(root)
+                if (extractions >= MAX_REJECTED_CACHES || steps++ >= MAX_RESOLUTION_STEPS) break
+                when (val again = materialize(manifestBytes, bundle, rejected)) {
+                    is Materialized.Ready -> {
+                        root = again.root
+                        fresh = again.fresh
                     }
+                    is Materialized.Failed -> return ProxyRuntimeResolution.Failed(again.error)
+                }
+                if (fresh) extractions++
                 verification = verifyBundle(root, effective)
                 rejected.add(root)
             }
+            // Damaged copies left from before (or ones that could not be removed) fill the
+            // repair budget: stop here instead of extracting again on every retry.
+            if (verification != null) repairLimit(manifestBytes)?.let { return ProxyRuntimeResolution.Failed(it) }
         }
         verification?.let { return ProxyRuntimeResolution.Failed(it) }
         if (explodedRuntimeRoot == null && os == WINDOWS) {
@@ -481,58 +509,122 @@ class PackagedProxyRuntimeResolver(
      * `<name>-r-<8 hex>` beside it, skipping the [rejected] roots (their digests did not
      * match). When none verifies (missing, resized or undeclared files, a wrong marker),
      * a fresh extraction is committed as `<name>`, or as a new repair copy when `<name>`
-     * exists. An existing copy is never moved or deleted: on macOS and Linux that would
-     * succeed even while a proxy another project window started from it is running, and
-     * that proxy would lose the files it loads later. Extractions within this IDE are
-     * serialized per directory, and a concurrent winner from another IDE process is reused.
+     * exists and fewer than [MAX_REPAIR_COPIES] repair copies do (otherwise it fails with
+     * [ProxyRuntimeErrorCode.REPAIR_LIMIT_REACHED]). An existing copy is never moved or
+     * deleted: on macOS and Linux that would succeed even while a proxy another project
+     * window started from it is running, and that proxy would lose the files it loads
+     * later. Extractions within this IDE are serialized per directory, and a concurrent
+     * winner from another IDE process is reused.
      */
     private fun materialize(
         manifestBytes: ByteArray,
         bundle: BundleSpec,
         rejected: Set<Path> = emptySet(),
     ): Materialized {
-        val root =
-            cacheRoot ?: return Materialized.Failed(
-                ProxyRuntimeError(EXTRACTION_FAILED, "no runtime cache root is configured for the packaged proxy"),
-            )
-        val normalizedRoot =
-            try {
-                root.toAbsolutePath().normalize()
-            } catch (exception: Exception) {
-                return Materialized.Failed(
-                    ProxyRuntimeError(EXTRACTION_FAILED, "the runtime cache root is not resolvable: ${exception.message}"),
-                )
+        val location =
+            when (val located = locateCache(manifestBytes)) {
+                is CacheLocation.Found -> located
+                is CacheLocation.Invalid -> return Materialized.Failed(located.error)
             }
-        val manifestDigest = sha256Hex(manifestBytes)
-        val cacheDir = normalizedRoot.resolve(cacheDirectoryName(manifestDigest)).normalize()
-        if (!cacheDir.startsWith(normalizedRoot) || cacheDir == normalizedRoot) {
-            return Materialized.Failed(ProxyRuntimeError(PATH_ESCAPE, "the runtime cache directory escapes the cache root"))
-        }
+        val normalizedRoot = location.root
+        val cacheDir = location.dir
+        val manifestDigest = location.manifestDigest
         synchronized(MATERIALIZE_LOCKS.computeIfAbsent(cacheDir.toString()) { Any() }) {
             for (candidate in cacheCandidates(normalizedRoot, cacheDir)) {
                 if (candidate !in rejected && isCacheVerified(candidate, manifestDigest, bundle)) {
                     return Materialized.Ready(candidate)
                 }
             }
+            // A new copy would be one repair copy too many: do not extract it at all.
+            repairLimit(normalizedRoot, cacheDir)?.let { return Materialized.Failed(it) }
             return extractAndCommit(normalizedRoot, cacheDir, manifestDigest, bundle)
         }
+    }
+
+    /** Where the bundle with [manifestBytes] is cached: `<cacheRoot>/<name>`. */
+    private fun locateCache(manifestBytes: ByteArray): CacheLocation {
+        val root =
+            cacheRoot ?: return CacheLocation.Invalid(
+                ProxyRuntimeError(EXTRACTION_FAILED, "no runtime cache root is configured for the packaged proxy"),
+            )
+        val normalizedRoot =
+            try {
+                root.toAbsolutePath().normalize()
+            } catch (exception: Exception) {
+                return CacheLocation.Invalid(
+                    ProxyRuntimeError(EXTRACTION_FAILED, "the runtime cache root is not resolvable: ${exception.message}"),
+                )
+            }
+        val manifestDigest = sha256Hex(manifestBytes)
+        val cacheDir = normalizedRoot.resolve(cacheDirectoryName(manifestDigest)).normalize()
+        if (!cacheDir.startsWith(normalizedRoot) || cacheDir == normalizedRoot) {
+            return CacheLocation.Invalid(ProxyRuntimeError(PATH_ESCAPE, "the runtime cache directory escapes the cache root"))
+        }
+        return CacheLocation.Found(normalizedRoot, cacheDir, manifestDigest)
     }
 
     /** `<name>` first, then its repair copies `<name>-r-*` in name order. */
     private fun cacheCandidates(
         normalizedRoot: Path,
         cacheDir: Path,
+    ): List<Path> = listOf(cacheDir) + repairCopies(normalizedRoot, cacheDir)
+
+    /** The repair copies `<name>-r-*` beside [cacheDir], in name order. */
+    private fun repairCopies(
+        normalizedRoot: Path,
+        cacheDir: Path,
     ): List<Path> {
         val prefix = cacheDir.fileName.toString() + REPAIR_INFIX
-        val repairs =
-            try {
-                Files.list(normalizedRoot).use { entries ->
-                    entries.filter { it.fileName.toString().startsWith(prefix) }.sorted().toList()
-                }
-            } catch (_: Exception) {
-                emptyList()
+        return try {
+            Files.list(normalizedRoot).use { entries ->
+                entries.filter { it.fileName.toString().startsWith(prefix) }.sorted().toList()
             }
-        return listOf(cacheDir) + repairs
+        } catch (_: Exception) {
+            emptyList()
+        }
+    }
+
+    /** [repairLimit] for the cache of [manifestBytes]; `null` when it cannot be located. */
+    private fun repairLimit(manifestBytes: ByteArray): ProxyRuntimeError? =
+        (locateCache(manifestBytes) as? CacheLocation.Found)?.let { repairLimit(it.root, it.dir) }
+
+    /**
+     * The [ProxyRuntimeErrorCode.REPAIR_LIMIT_REACHED] error when the next fresh extraction
+     * would be a repair copy (`<name>` exists) and [MAX_REPAIR_COPIES] of them exist already,
+     * else `null`. Every copy there failed verification, so another one would only add tens
+     * of megabytes on each automatic retry.
+     */
+    private fun repairLimit(
+        normalizedRoot: Path,
+        cacheDir: Path,
+    ): ProxyRuntimeError? {
+        if (!Files.exists(cacheDir, LinkOption.NOFOLLOW_LINKS)) return null
+        val repairs = repairCopies(normalizedRoot, cacheDir)
+        if (repairs.size < MAX_REPAIR_COPIES) return null
+        val name = cacheDir.fileName.toString()
+        return ProxyRuntimeError(
+            REPAIR_LIMIT_REACHED,
+            "Code4Me could not keep a working copy of its research proxy: the ${repairs.size + 1} copies in " +
+                "$normalizedRoot were each changed or had files removed after they were written. Security " +
+                "software that quarantines new files can cause this. Ask for that folder to be allowed, close " +
+                "the IDE, delete the folders named $name and $name$REPAIR_INFIX* there, then choose Prepare " +
+                "agent again. Code4Me does not retry this on its own.",
+            normalizedRoot.toString(),
+        )
+    }
+
+    /**
+     * Removes [copy], a cache copy this resolution committed itself and that then failed
+     * verification. No proxy has started from it, so this is safe on every OS. A failed
+     * delete is ignored: on Windows it means something holds a file, and [MAX_REPAIR_COPIES]
+     * still bounds what is left behind.
+     */
+    private fun discardFreshCopy(copy: Path) {
+        try {
+            LockedFileRetry.run { deleteRecursively(copy) }
+        } catch (_: Exception) {
+            // Left in place; it fails verification and counts toward the repair limit.
+        }
     }
 
     private fun extractAndCommit(
@@ -597,14 +689,14 @@ class PackagedProxyRuntimeResolver(
             }
             val committed =
                 when (val result = commit(temp, cacheDir, normalizedRoot, manifestDigest, bundle)) {
-                    is Materialized.Ready -> result.root
+                    is Materialized.Ready -> result
                     is Materialized.Failed -> return result
                 }
-            return if (isCacheVerified(committed, manifestDigest, bundle)) {
-                Materialized.Ready(committed)
-            } else {
-                Materialized.Failed(ProxyRuntimeError(EXTRACTION_FAILED, "the extracted runtime cache could not be verified"))
-            }
+            if (isCacheVerified(committed.root, manifestDigest, bundle)) return committed
+            // Something changed or removed a file right after the commit (antivirus, for
+            // example). A copy this call committed has never been started: remove it.
+            if (committed.fresh) discardFreshCopy(committed.root)
+            return Materialized.Failed(ProxyRuntimeError(EXTRACTION_FAILED, "the extracted runtime cache could not be verified"))
         } finally {
             if (Files.exists(temp)) runCatching { deleteRecursively(temp) }
         }
@@ -613,7 +705,8 @@ class PackagedProxyRuntimeResolver(
     /**
      * Move the verified extraction [temp] into place: as [cacheDir] when that does not exist
      * (or as the copy another IDE process committed there first), otherwise as a new repair
-     * copy beside it. Nothing that exists is moved, replaced or deleted.
+     * copy beside it, unless [MAX_REPAIR_COPIES] exist already. Nothing that exists is moved,
+     * replaced or deleted. A copy moved into place here is [Materialized.Ready.fresh].
      */
     private fun commit(
         temp: Path,
@@ -625,7 +718,7 @@ class PackagedProxyRuntimeResolver(
         if (!Files.exists(cacheDir, LinkOption.NOFOLLOW_LINKS)) {
             try {
                 moveDirectory(temp, cacheDir)
-                return Materialized.Ready(cacheDir)
+                return Materialized.Ready(cacheDir, fresh = true)
             } catch (exception: Exception) {
                 if (!Files.exists(cacheDir, LinkOption.NOFOLLOW_LINKS)) {
                     return Materialized.Failed(
@@ -636,11 +729,12 @@ class PackagedProxyRuntimeResolver(
                 if (isCacheVerified(cacheDir, manifestDigest, bundle)) return Materialized.Ready(cacheDir)
             }
         }
+        repairLimit(normalizedRoot, cacheDir)?.let { return Materialized.Failed(it) }
         val repair =
             normalizedRoot.resolve(cacheDir.fileName.toString() + REPAIR_INFIX + UUID.randomUUID().toString().take(REPAIR_SUFFIX_LENGTH))
         return try {
             moveDirectory(temp, repair)
-            Materialized.Ready(repair)
+            Materialized.Ready(repair, fresh = true)
         } catch (exception: Exception) {
             Materialized.Failed(ProxyRuntimeError(EXTRACTION_FAILED, "the runtime cache could not be committed: ${exception.message}"))
         }
@@ -838,9 +932,17 @@ class PackagedProxyRuntimeResolver(
     }
 
     private sealed interface Materialized {
-        data class Ready(val root: Path) : Materialized
+        /** [fresh]: this call extracted and committed [root] itself, so no proxy has started from it. */
+        data class Ready(val root: Path, val fresh: Boolean = false) : Materialized
 
         data class Failed(val error: ProxyRuntimeError) : Materialized
+    }
+
+    private sealed interface CacheLocation {
+        /** The bundle's cache directory [dir] under the normalized cache [root]. */
+        data class Found(val root: Path, val dir: Path, val manifestDigest: String) : CacheLocation
+
+        data class Invalid(val error: ProxyRuntimeError) : CacheLocation
     }
 
     companion object {
@@ -871,8 +973,18 @@ class PackagedProxyRuntimeResolver(
         internal const val REPAIR_INFIX: String = "-r-"
         private const val REPAIR_SUFFIX_LENGTH = 8
 
-        /** How many damaged copies one resolution steps past before it gives up. */
+        /** How many fresh copies one resolution extracts after a damaged one before it gives up. */
         private const val MAX_REJECTED_CACHES = 3
+
+        /** How many cached copies (damaged or fresh) one resolution steps past at most. */
+        private const val MAX_RESOLUTION_STEPS = 16
+
+        /**
+         * The most repair copies `<name>-r-*` beside `<name>`. Each holds a whole bundle (tens of
+         * megabytes) and the activation retries a runtime failure every few minutes, so a cause
+         * that damages every new copy must stop at this many instead of filling the disk.
+         */
+        internal const val MAX_REPAIR_COPIES: Int = 2
 
         /** Default extraction cache: `<system>/code4me/research-runtime`. */
         fun defaultCacheRoot(): Path? =
