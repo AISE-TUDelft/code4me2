@@ -9,6 +9,9 @@ import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.attribute.AclFileAttributeView
+import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermission
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -111,7 +114,7 @@ class AcpRegistryWriterTest {
         // A registry written by an older plugin (or a copy) may be loose while
         // still carrying the capability in the entry env; an idempotent refresh
         // must tighten it even though the entry itself is already correct.
-        Files.setPosixFilePermissions(registry, PosixFilePermission.values().toSet())
+        loosen(registry)
         assertTrue(
             writer.registerProxyEntry(
                 name = "Code4Me Research Proxy",
@@ -121,10 +124,7 @@ class AcpRegistryWriterTest {
             ).isSuccess,
         )
 
-        assertEquals(
-            setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
-            Files.getPosixFilePermissions(registry),
-        )
+        assertOwnerOnly(registry)
     }
 
     @Test
@@ -136,13 +136,10 @@ class AcpRegistryWriterTest {
         assertTrue(writer.registerManagedAgent("/runtime/agent", "/bridges").isSuccess)
         // A registry copied from an older install may be loose; the no-op
         // refresh must restore the owner-only invariant.
-        Files.setPosixFilePermissions(registry, PosixFilePermission.values().toSet())
+        loosen(registry)
         assertTrue(writer.registerManagedAgent("/runtime/agent", "/bridges").isSuccess)
 
-        assertEquals(
-            setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
-            Files.getPosixFilePermissions(registry),
-        )
+        assertOwnerOnly(registry)
     }
 
     @Test
@@ -154,7 +151,7 @@ class AcpRegistryWriterTest {
                 .registerProxyEntry("Code4Me Research Proxy", "/runtime/proxy", emptyList(), research)
                 .isSuccess,
         )
-        Files.setPosixFilePermissions(registry, PosixFilePermission.values().toSet())
+        loosen(registry)
 
         AcpManager.writeDeveloperEntries(
             registry,
@@ -173,7 +170,7 @@ class AcpRegistryWriterTest {
             codex.getValue("args").jsonArray.map { it.jsonPrimitive.content },
         )
         assertEquals("http://127.0.0.1:8765/v1", codex.getValue("env").jsonObject.getValue("CODEX_PROXY_URL").jsonPrimitive.content)
-        assertEquals(setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE), Files.getPosixFilePermissions(registry))
+        assertOwnerOnly(registry)
     }
 
     @Test
@@ -234,6 +231,35 @@ class AcpRegistryWriterTest {
             workers.shutdownNow()
         }
     }
+
+    /**
+     * Owner-only means mode 0600 where the file system has POSIX permissions. Windows has
+     * no mode bits: `~/.jetbrains/acp.json` stays private through the per-user ACL it
+     * inherits from the user profile, and the writer deliberately neither widens nor
+     * rewrites that ACL (see `AcpRegistryWriter.restrictToOwner`).
+     */
+    private fun posix(path: Path): Boolean = Files.getFileStore(path).supportsFileAttributeView(PosixFileAttributeView::class.java)
+
+    /** Make the registry group/world accessible, as an older plugin or a copy might have left it. POSIX only. */
+    private fun loosen(registry: Path) {
+        if (posix(registry)) Files.setPosixFilePermissions(registry, PosixFilePermission.entries.toSet())
+    }
+
+    private fun assertOwnerOnly(registry: Path) {
+        if (posix(registry)) {
+            assertEquals(setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE), Files.getPosixFilePermissions(registry))
+            return
+        }
+        // Windows: exactly the ACL a new file in the same directory inherits (no added grant).
+        val probe = Files.createTempFile(registry.parent, "inherited", ".probe")
+        try {
+            assertEquals(acl(probe), acl(registry))
+        } finally {
+            Files.deleteIfExists(probe)
+        }
+    }
+
+    private fun acl(path: Path) = Files.getFileAttributeView(path, AclFileAttributeView::class.java).acl
 
     private fun writeDeveloperEntries(registry: java.nio.file.Path) =
         AcpManager.writeDeveloperEntries(registry, "/usr/local/bin/goose", emptyMap(), "http://127.0.0.1:8765", "/src/codex-acp")

@@ -374,7 +374,11 @@ class ResearchSessionManagerTest {
         clock: MutableClock = newClock(),
         store: ResearchSessionStore = InMemoryResearchSessionStore(),
         source: IdeActivitySource? = null,
-        spoolProvider: (String) -> DurableSpool = { enrollmentId -> DurableSpool(root.resolve(enrollmentId)) },
+        // The manager passes "<enrollment>::<context>"; ':' is illegal in a Windows
+        // file name, so name the directory the way production does (opaque hash).
+        spoolProvider: (String) -> DurableSpool = { enrollmentId ->
+            DurableSpool(root.resolve(ResearchSessionManager.opaqueSpoolKey(enrollmentId)))
+        },
         projectKey: String = "project-under-test",
     ): ResearchSessionManager =
         ResearchSessionManager(
@@ -1685,7 +1689,8 @@ class ResearchSessionRuntimeWiringTest {
             projectKey = "project-under-test",
             transport = BootstrapTransport { _, _ -> BootstrapTransportResult.Success(manifest) },
             compatibility = compatibility(),
-            spoolProvider = { enrollmentId -> DurableSpool(root.resolve(enrollmentId)) },
+            // Opaque, Windows-legal directory name, as in production ("::" is not).
+            spoolProvider = { enrollmentId -> DurableSpool(root.resolve(ResearchSessionManager.opaqueSpoolKey(enrollmentId))) },
             proxyRuntimeResolver = resolver,
             acpHostRegistration = registration,
             proxyPreflight = preflight,

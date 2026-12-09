@@ -934,10 +934,13 @@ class RuntimeArtifactResolverTest {
 
         val command = RuntimeArtifactResolver.buildCommand(executable, resolved)
 
-        assertEquals("/runtime/bin/codex-acp", command.first())
+        // Paths are rendered in the host's native form (`\runtime\bin\codex-acp` on Windows).
+        assertEquals(executable.toString(), command.first())
         assertEquals("--acp", command[1])
-        assertEquals("/runtime/bin", command[3])
-        assertEquals("/runtime/bin/codex-acp", command[4])
+        assertEquals("--root", command[2])
+        assertEquals(executable.parent.toString(), command[3])
+        assertEquals(executable.toString(), command[4])
+        assertEquals(5, command.size)
     }
 
     @Test

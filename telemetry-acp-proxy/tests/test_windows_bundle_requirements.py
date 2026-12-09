@@ -98,11 +98,20 @@ paths = sysconfig.get_paths()
 roots = {paths["purelib"], paths["platlib"], *getattr(site, "getsitepackages", lambda: [])()}
 roots = {os.path.normcase(os.path.realpath(root)) for root in roots}
 own = {"telemetry_acp_proxy", "research"}
+# The embeddable CPython ships the standard library except these (CPython PC/layout).
+not_embedded = {"_tkinter", "ensurepip", "idlelib", "tkinter", "turtle", "turtledemo", "venv"}
 found = set()
 for name, module in list(sys.modules.items()):
     top = name.split(".")[0]
     origin = getattr(module, "__file__", None)
     if name in before or top in own or not origin:
+        continue
+    # Standard modules are recognised by name, not by path: on Windows
+    # site.getsitepackages() includes sys.prefix itself, which holds Lib\ and DLLs\.
+    # (_sysconfigdata_* is the build-specific stdlib module sysconfig loads on POSIX.)
+    if top in sys.stdlib_module_names or top.startswith("_sysconfigdata_"):
+        if top in not_embedded:
+            found.add(top)
         continue
     origin = os.path.normcase(os.path.realpath(origin))
     if any(origin.startswith(root + os.sep) for root in roots):
