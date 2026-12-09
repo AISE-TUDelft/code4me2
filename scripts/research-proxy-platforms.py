@@ -11,10 +11,13 @@ PyInstaller-capable GitHub runner labels.
 Output (stdout and, when requested, ``$GITHUB_OUTPUT``):
 
     platforms=macos-aarch64,macos-x64,linux-x64,windows-x64
-    matrix=[{"platform": "macos-aarch64", "runner": "macos-14", ...}, ...]
+    matrix=[{"platform": "macos-aarch64", "runner": "macos-14", "python": "3.12", ...}, ...]
 
 The ``matrix`` value feeds ``strategy.matrix.include``; ``platforms`` feeds the
-strict staging flag ``-PresearchProxyPlatforms=``.
+strict staging flag ``-PresearchProxyPlatforms=``. ``python`` is the CPython
+minor the bundle is built with: the Windows bundle runs on the embeddable
+CPython 3.13 (``packaging/build_embedded_windows.py`` pins it), so its wheels and
+bytecode come from 3.13; the PyInstaller bundles stay on 3.12.
 """
 
 from __future__ import annotations
@@ -38,6 +41,8 @@ ARCHIVE_PATTERN = re.compile(
     r"^code4me-agent-(?P<os>macos|windows|linux)-(?P<arch>arm64|aarch64|x64|amd64)\.zip$"
 )
 ARCH_ALIASES = {"arm64": "aarch64", "aarch64": "aarch64", "x64": "x64", "amd64": "x64"}
+PYINSTALLER_PYTHON = "3.12"
+EMBEDDED_WINDOWS_PYTHON = "3.13"
 
 
 def declared_platforms(manifest: dict) -> list[str]:
@@ -94,6 +99,9 @@ def main() -> None:
                 "telemetry-acp-proxy.exe"
                 if platform_id.startswith("windows-")
                 else "telemetry-acp-proxy"
+            ),
+            "python": (
+                EMBEDDED_WINDOWS_PYTHON if platform_id.startswith("windows-") else PYINSTALLER_PYTHON
             ),
         }
         for platform_id, runner in SUPPORTED_PLATFORMS

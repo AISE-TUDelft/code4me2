@@ -19,6 +19,8 @@ import sys
 import zipfile
 from pathlib import Path, PurePosixPath
 
+import pytest
+
 PLUGIN_ROOT = Path(__file__).resolve().parents[2]
 VERIFIER = PLUGIN_ROOT / "scripts" / "verify-participant-artifact.py"
 RUNTIME_PREFIX = "research-runtime/"
@@ -456,3 +458,66 @@ def test_agent_free_cannot_be_combined_with_recipe_options(tmp_path: Path) -> No
     result = run_agent_free(write_plugin_zip(tmp_path / "combined.zip", manifest, payloads), "--require-participant-release")
     assert result.returncode != 0
     assert "cannot be combined" in result.stderr
+
+
+# The Windows proxy is a renamed signed python.exe started with the arguments of
+# its code4me-launch.json; the resolver launches [root/entrypoint[0]] + entrypoint[1:].
+EMBEDDED_PROXY_ARGS = ["-I", "-B", "-X", "utf8", "-m", "telemetry_acp_proxy"]
+
+
+def _with_windows_entrypoint(arguments: list) -> tuple[dict, dict[str, bytes]]:
+    manifest, payloads = agent_free_manifest()
+    windows = next(p for p in manifest["platforms"] if p["os"] == "windows")
+    windows["entrypoint"] = [windows["entrypoint"][0], *arguments]
+    return manifest, payloads
+
+
+def test_an_embedded_python_entrypoint_with_plain_arguments_passes(tmp_path: Path) -> None:
+    manifest, payloads = _with_windows_entrypoint(EMBEDDED_PROXY_ARGS)
+    result = run_agent_free(write_plugin_zip(tmp_path / "embedded.zip", manifest, payloads))
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "argument",
+    [
+        "../telemetry_acp_proxy",
+        "..",
+        "lib/telemetry_acp_proxy",
+        "lib\\telemetry_acp_proxy",
+        "C:evil",
+        "c:\\Windows\\evil.py",
+        "/tmp/evil.py",
+        "two words",
+        "tab\there",
+        "line\nbreak",
+        "-m;calc",
+        "$(calc)",
+        "",
+    ],
+)
+def test_an_entrypoint_argument_that_is_not_plain_fails(tmp_path: Path, argument: str) -> None:
+    manifest, payloads = _with_windows_entrypoint(["-I", "-m", argument])
+    result = run_agent_free(write_plugin_zip(tmp_path / "bad-argument.zip", manifest, payloads))
+    output = result.stdout + result.stderr
+    assert result.returncode != 0
+    if argument:
+        assert "entrypoint[3] must be a plain argument" in output
+    else:
+        assert "non-empty array of strings" in output
+
+
+def test_a_non_string_entrypoint_argument_fails(tmp_path: Path) -> None:
+    manifest, payloads = _with_windows_entrypoint(["-I", 7])
+    result = run_agent_free(write_plugin_zip(tmp_path / "non-string.zip", manifest, payloads))
+    assert result.returncode != 0
+    assert "non-empty array of strings" in result.stdout + result.stderr
+
+
+def test_an_undeclared_executable_fails_even_with_valid_arguments(tmp_path: Path) -> None:
+    manifest, payloads = _with_windows_entrypoint(EMBEDDED_PROXY_ARGS)
+    windows = next(p for p in manifest["platforms"] if p["os"] == "windows")
+    windows["entrypoint"][0] = "platforms/windows-x64/python.exe"
+    result = run_agent_free(write_plugin_zip(tmp_path / "undeclared.zip", manifest, payloads))
+    assert result.returncode != 0
+    assert "is not declared in files" in result.stdout + result.stderr

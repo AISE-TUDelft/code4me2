@@ -65,6 +65,9 @@ def test_full_release_derives_the_supported_matrix(tmp_path: Path) -> None:
     assert by_platform["windows-x64"]["runner"] == "windows-2022"
     assert by_platform["windows-x64"]["executable"] == "telemetry-acp-proxy.exe"
     assert by_platform["linux-x64"]["executable"] == "telemetry-acp-proxy"
+    # The Windows bundle is embeddable CPython 3.13; PyInstaller bundles stay on 3.12.
+    assert by_platform["windows-x64"]["python"] == "3.13"
+    assert {by_platform[p]["python"] for p in ("macos-aarch64", "macos-x64", "linux-x64")} == {"3.12"}
 
 
 def test_subset_release_only_builds_declared_platforms(tmp_path: Path) -> None:
