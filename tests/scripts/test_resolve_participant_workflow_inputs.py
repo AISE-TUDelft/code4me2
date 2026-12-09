@@ -308,6 +308,10 @@ def test_a_release_tag_ignores_the_ci_server_branch(tmp_path: Path) -> None:
     [
         ({"RELEASE_SERVER_TAG": ""}, "server release tag must be"),
         ({"RELEASE_SERVER_TAG": "refs/tags/runtime-v0.0.8"}, "server release tag must be"),
+        # Only a branch the workflow found (CI_SERVER_BRANCH) may be a refs/heads ref;
+        # the release variable itself must stay a tag name, as a v* tag requires.
+        ({"RELEASE_SERVER_TAG": "refs/heads/main"}, "server release tag must be"),
+        ({"RELEASE_SERVER_TAG": "refs/heads/some branch"}, "server release tag must be"),
         ({"RELEASE_SERVER_TAG": "runtime-v0.0.8\nforged=true"}, "must not contain line breaks"),
         ({"RELEASE_SERVER_URL": ""}, "public HTTPS origin"),
         ({"GITHUB_SHA": "short"}, "full plugin commit SHA"),
@@ -322,6 +326,21 @@ def test_invalid_ci_configuration_fails_before_build(
     assert result.returncode != 0
     assert error in result.stderr
     assert values == {}
+
+
+@pytest.mark.parametrize("server_tag", ["refs/heads/main", "refs/heads/feat/windows-signed-python"])
+def test_a_pull_request_refuses_a_branch_ref_in_the_release_server_tag(tmp_path: Path, server_tag: str) -> None:
+    # CI and the next release tag must agree: the tag run refuses this value too.
+    inputs = dict(CI_INPUTS, RELEASE_SERVER_TAG=server_tag)
+    result, values = invoke(
+        tmp_path, GITHUB_EVENT_NAME="pull_request", GITHUB_REF="refs/pull/12/merge", GITHUB_BASE_REF="main", **inputs,
+    )
+    assert result.returncode != 0
+    assert "server release tag must be" in result.stderr
+    assert values == {}
+    released, released_values = invoke(tmp_path, GITHUB_REF="refs/tags/v1.2.3", **inputs)
+    assert released.returncode != 0 and "server release tag must be" in released.stderr
+    assert released_values == {}
 
 
 @pytest.mark.parametrize("base", ["feat/plugin", "release", ""])

@@ -5,10 +5,13 @@ permissions:
   actions: read
 
 on:
-  # feat/plugin pushes build a branch ZIP; pushes to the CI branch and pull
-  # requests into main build and test everything a release would, from the
-  # CODE4ME_RELEASE_SERVER_TAG server sources (scripts/resolve-participant-
-  # workflow-inputs.py), and never publish: only v* tags reach the publish jobs.
+  # feat/plugin pushes build a branch ZIP. Pushes to the CI branch and pull
+  # requests into main run the release's proxy builds, proxy and plugin tests,
+  # ZIP build and ZIP verification, but not the IntelliJ Plugin Verifier
+  # (manual builds and v* tags run it). Their server sources are the server
+  # repository's branch of the same name when one exists, else the
+  # CODE4ME_RELEASE_SERVER_TAG tag (scripts/resolve-participant-workflow-
+  # inputs.py). They never publish: only v* tags reach the publish jobs.
   push:
     branches:
       - feat/plugin
@@ -59,20 +62,33 @@ jobs:
       - uses: actions/checkout@v4
       - name: Find a same-named server branch for CI builds
         id: sibling
-        if: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')) }}
+        # Only CI builds use the result (feat/plugin branch ZIPs take CODE4ME_BRANCH_SERVER_REF).
+        if: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/feat/windows-signed-python') }}
         env:
           BRANCH: ${{ github.head_ref || github.ref_name }}
           SERVER_REPOSITORY: ${{ vars.CODE4ME_RELEASE_SERVER_REPOSITORY || 'AISE-TUDelft/code4me2-server' }}
           TOKEN: ${{ secrets.CODE4ME_RELEASE_TOKEN || github.token }}
         run: |
           set -euo pipefail
-          if git ls-remote --exit-code --heads "https://x-access-token:${TOKEN}@github.com/${SERVER_REPOSITORY}.git" \
-              "refs/heads/${BRANCH}" >/dev/null 2>&1; then
-            echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
-            echo "Server sources: branch $BRANCH of $SERVER_REPOSITORY"
-          else
-            echo "No server branch named $BRANCH; CI builds use CODE4ME_RELEASE_SERVER_TAG"
-          fi
+          # --exit-code: 0 the branch exists, 2 it does not; anything else (auth,
+          # network, rate limit) is an error, not a reason to test other sources.
+          status=0
+          git ls-remote --exit-code --heads "https://x-access-token:${TOKEN}@github.com/${SERVER_REPOSITORY}.git" \
+              "refs/heads/${BRANCH}" >/dev/null 2>"$RUNNER_TEMP/ls-remote.err" || status=$?
+          case "$status" in
+            0)
+              echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+              echo "Server sources: branch $BRANCH of $SERVER_REPOSITORY"
+              ;;
+            2)
+              echo "No server branch named $BRANCH; CI builds use CODE4ME_RELEASE_SERVER_TAG"
+              ;;
+            *)
+              sed -E 's#x-access-token:[^@]*@#x-access-token:***@#g' "$RUNNER_TEMP/ls-remote.err" >&2 || true
+              echo "::error::Could not check $SERVER_REPOSITORY for a branch named $BRANCH (git ls-remote exit code $status). Re-run the job; CI does not fall back to CODE4ME_RELEASE_SERVER_TAG when the lookup fails."
+              exit 1
+              ;;
+          esac
       - name: Resolve and validate release inputs
         id: config
         env:
@@ -97,16 +113,23 @@ jobs:
           token: ${{ secrets.CODE4ME_RELEASE_TOKEN || github.token }}
       - name: Validate and pin the server sources for every proxy build
         id: server
+        env:
+          SERVER_REF: ${{ steps.config.outputs.server_ref }}
         run: |
           set -euo pipefail
           commit=$(git -C server-ref rev-parse HEAD)
-          # build_embedded_windows.py assembles the Windows proxy on the signed embeddable Python.
-          for path in packaging/requirements-runtime.lock packaging/requirements-build.lock packaging/requirements-test.lock packaging/build_embedded_windows.py pyproject.toml; do
+          for path in packaging/requirements-runtime.lock packaging/requirements-build.lock packaging/requirements-test.lock pyproject.toml; do
             if [ ! -f "server-ref/$path" ]; then
               echo "::error::Server commit $commit is missing $path. Select server sources containing the proxy build lockfiles and shared research contracts."
               exit 1
             fi
           done
+          # build_embedded_windows.py assembles the Windows proxy on the signed
+          # embeddable Python; every build (all four platforms) needs it.
+          if [ ! -f server-ref/packaging/build_embedded_windows.py ]; then
+            echo "::error::Server sources $SERVER_REF (commit $commit) are missing packaging/build_embedded_windows.py. CODE4ME_RELEASE_SERVER_TAG must name a server tag containing packaging/build_embedded_windows.py (runtime-v0.0.8-rc.1 or later) before any v* tag or any pull request without a same-named server branch; a manual build needs such a serverTag."
+            exit 1
+          fi
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
         with:
@@ -380,6 +403,10 @@ jobs:
             -PrequireResearchProxyBundles=true)
           # Local backend builds explicitly enable plain-HTTP loopback access.
           if [ "$LOCAL_TEST" = true ]; then args+=(-PparticipantLocalRelease=true); fi
+          # The IntelliJ Plugin Verifier runs for manual builds and v* tags only.
+          # CI builds (CI-branch pushes, pull requests) skip it: it downloads the
+          # verifier and plugin dependencies, so a verifier problem surfaces at
+          # the rc dispatch or the release tag, before anything is published.
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/v* ) ]]; then
             args+=(:verifyPluginStructure :verifyPlugin)
           fi

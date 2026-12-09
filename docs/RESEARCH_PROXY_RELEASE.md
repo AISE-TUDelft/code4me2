@@ -39,7 +39,12 @@ rows above as the `platforms=` CSV and the GitHub Actions `matrix=` JSON. (Given
 managed runtime release manifest, `code4me-managed-runtime-release.json`, it limits
 the matrix to the platforms whose `code4me-agent-<os>-<arch>.zip` it declares.) The
 `prepare-proxy-matrix` job also resolves the workflow's `serverRef` to one server
-commit and provides both to the `build-research-proxy` matrix; the build job
+commit and provides both to the `build-research-proxy` matrix. That server source
+(`CODE4ME_RELEASE_SERVER_TAG` for `v*` tags and for CI builds without a same-named
+server branch, `serverTag` for manual builds) must contain
+`packaging/build_embedded_windows.py` (`runtime-v0.0.8-rc.1` or later), or the job
+stops before any platform builds; see the release prerequisite in
+[PARTICIPANT_RELEASE.md](PARTICIPANT_RELEASE.md). The build job
 downloads each `research-proxy-<platform>` artifact into
 `telemetry-acp-proxy/dist/<os>-<arch>/` before staging.
 

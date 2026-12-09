@@ -4,12 +4,16 @@
 The plugin bundles no agent. Manual builds and plugin releases select a pushed
 server source tag for the research proxy, independently of each study's agent.
 
-CI builds (pushes to a CI branch, pull requests into ``main``) build and test
-everything a release would under a ``0.0.1-ci.g<sha>`` version. Their server
-sources come from the server repository's branch of the same name when the
-workflow found one (``CI_SERVER_BRANCH``), so a change that spans both
-repositories is tested together; otherwise from the tag a release uses
-(``CODE4ME_RELEASE_SERVER_TAG``). The workflow never publishes them.
+CI builds (pushes to a CI branch, pull requests into ``main``) run the same
+proxy builds, proxy tests, plugin tests, ZIP build and ZIP verification as a
+release under a ``0.0.1-ci.g<sha>`` version; they skip only the IntelliJ Plugin
+Verifier (``:verifyPluginStructure :verifyPlugin``), which manual builds and
+release tags run. Their server sources come from the server repository's
+branch of the same name when the workflow found one (``CI_SERVER_BRANCH``), so
+a change that spans both repositories is tested together; otherwise from the
+tag a release uses (``CODE4ME_RELEASE_SERVER_TAG``, which must then name a
+server tag containing ``packaging/build_embedded_windows.py``). The workflow
+never publishes them.
 """
 
 from __future__ import annotations
@@ -36,6 +40,9 @@ def valid_ref(ref: str) -> bool:
 
 def resolve(env: dict[str, str]) -> dict[str, str]:
     event = env.get("GITHUB_EVENT_NAME", "")
+    # Set only when the server ref is the same-named branch the workflow found
+    # (CI_SERVER_BRANCH); every other server ref must be a plain tag name.
+    from_ci_server_branch = False
     release_tag = event == "push" and env.get("GITHUB_REF", "").startswith("refs/tags/")
     ci_build = (
         event == "push" and env.get("GITHUB_REF", "") in {f"refs/heads/{b}" for b in CI_BRANCHES}
@@ -65,6 +72,7 @@ def resolve(env: dict[str, str]) -> dict[str, str]:
             if not valid_ref(ci_server_branch) or ci_server_branch.startswith("refs/"):
                 raise ValueError("CI server branch must be a branch name")
             values["server_ref"] = f"refs/heads/{ci_server_branch}"
+            from_ci_server_branch = True
     elif event == "pull_request":
         raise ValueError(f"pull request builds are restricted to pull requests into {', '.join(CI_PULL_REQUEST_BASES)}")
     elif event == "push":
@@ -94,7 +102,7 @@ def resolve(env: dict[str, str]) -> dict[str, str]:
         raise ValueError("workflow inputs must not contain line breaks")
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", values["server_repository"]):
         raise ValueError("server repository must be owner/name")
-    if ci_build and values["server_ref"].startswith("refs/heads/"):
+    if from_ci_server_branch:
         pass  # a same-named server branch, validated above; never published
     elif release_tag or ci_build or event == "workflow_dispatch":
         if not valid_ref(values["server_ref"]) or values["server_ref"].startswith("refs/"):
