@@ -623,9 +623,11 @@ val hostResearchOs: String =
         System.getProperty("os.name").startsWith("Linux", ignoreCase = true) -> "linux"
         else -> "unsupported"
     }
+// Windows on Arm builds and runs the x64 proxy (the embeddable Python is x64 and runs
+// under emulation), matching HostPlatform.arch() in the plugin (decision D5).
 val hostResearchArch: String =
     when (System.getProperty("os.arch").lowercase()) {
-        "aarch64", "arm64" -> "aarch64"
+        "aarch64", "arm64" -> if (hostResearchOs == "windows") "x64" else "aarch64"
         "amd64", "x86_64", "x64" -> "x64"
         else -> "unsupported"
     }
@@ -1120,6 +1122,39 @@ val buildResearchProxyBundle =
                                 "build the Windows proxy from a server tag that has it.",
                         )
                     }
+                    // The assembler always unpacks the amd64 embeddable python.exe but installs the
+                    // wheels with this interpreter's pip and no --platform. An arm64 Python (the
+                    // default on a Windows on Arm host, which hostResearchArch reports as x64) would
+                    // put win_arm64 extension modules into a bundle labelled windows-x64 that the x64
+                    // python.exe cannot load on any host. Only an x64 interpreter may assemble it.
+                    val (platformCode, platformOutput) =
+                        runCommand(listOf(python, "-c", "import sysconfig; print(sysconfig.get_platform())"), proxyDirFile)
+                    val interpreterPlatform =
+                        platformOutput.lines().map { it.trim() }.lastOrNull { it.isNotEmpty() }.orEmpty()
+                    if (platformCode != 0 || interpreterPlatform != "win-amd64") {
+                        throw GradleException(
+                            "The Windows research proxy bundle (windows-x64) must be assembled with an x64 (win-amd64) " +
+                                "Python 3.13, but $python reports platform '$interpreterPlatform'" +
+                                (if (platformCode != 0) " (exit code $platformCode)" else "") + ". On Windows on Arm, " +
+                                "install the x64 Python 3.13 and pass PYTHON=<path to its python.exe> or " +
+                                "-PresearchProxyPython=<path>.",
+                        )
+                    }
+                    // The proxy imports only pydantic (and its four dependencies) beyond the
+                    // standard library and `research`, so it installs that pinned set alone
+                    // (decision D6): no agent lock, no pywin32. The versions match the agent
+                    // lock, so they are the wheels Microsoft's reputation was checked for.
+                    // `research` is copied whole: the proxy imports research.canonical,
+                    // research.telemetry and research.study.agents, some of them lazily, and
+                    // pruning would not shorten the longest path (telemetry/normalization).
+                    val bundleRequirements = File(proxyDirFile, "requirements-windows-bundle.txt")
+                    if (!bundleRequirements.isFile) {
+                        throw GradleException(
+                            "The Windows research proxy bundle needs the proxy-only pinned requirements file " +
+                                "$bundleRequirements, which is missing. It lists pydantic, pydantic-core, " +
+                                "annotated-types, typing-extensions and typing-inspection at the agent lock's versions.",
+                        )
+                    }
                     val output = File(workDist, "telemetry-acp-proxy")
                     val (code, log) =
                         runCommand(
@@ -1128,8 +1163,7 @@ val buildResearchProxyBundle =
                                 "--output", output.absolutePath,
                                 "--exe-name", "telemetry-acp-proxy.exe",
                                 "--module", "telemetry_acp_proxy",
-                                "--requirements", File(serverRootFile, "packaging/requirements-runtime.lock").absolutePath,
-                                "--requirements", File(serverRootFile, "packaging/requirements-runtime-windows.txt").absolutePath,
+                                "--requirements", bundleRequirements.absolutePath,
                                 "--copy-package", File(serverSrcFile, "research").absolutePath,
                                 "--copy-package", File(proxyDirFile, "telemetry_acp_proxy").absolutePath,
                                 "--cache", File(buildDirFile, "embedded-python-cache").absolutePath,

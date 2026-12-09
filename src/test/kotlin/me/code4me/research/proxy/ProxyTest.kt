@@ -22,6 +22,7 @@ import me.code4me.research.runtime.ProcessOutcome
 import me.code4me.research.telemetry.parseCanonicalJsonObject
 import me.code4me.research.telemetry.sha256Hex
 import me.code4me.services.agent.AcpRegistryWriter
+import me.code4me.services.agent.WindowsPathLimit
 import org.junit.jupiter.api.Assertions.assertDoesNotThrow
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
@@ -818,6 +819,12 @@ class ProxyRuntimeResolverTest {
     private val os = "macos"
     private val arch = "aarch64"
 
+    private companion object {
+        /** The Windows embedded-Python proxy's descriptor arguments (build_embedded_windows.py). */
+        val EMBEDDED_ARGS = listOf("-I", "-B", "-X", "utf8", "-m", "telemetry_acp_proxy")
+        const val EMBEDDED_DESCRIPTOR = """{"schema_version":1,"args":["-I","-B","-X","utf8","-m","telemetry_acp_proxy"]}"""
+    }
+
     // ------------------------------------------------------------------
     // Exploded layout
     // ------------------------------------------------------------------
@@ -1141,6 +1148,272 @@ class ProxyRuntimeResolverTest {
     }
 
     // ------------------------------------------------------------------
+    // Windows launch, cache integrity and path length
+    // ------------------------------------------------------------------
+
+    @Test
+    fun `an exploded multi-element entrypoint launches the executable with its manifest arguments`() {
+        val root = Files.createTempDirectory("proxy-runtime-embedded")
+        writeManifest(
+            root,
+            files =
+                listOf(
+                    Fixture("platforms/windows-x64/telemetry-acp-proxy.exe", "python-launcher", executable = true),
+                    Fixture("platforms/windows-x64/code4me-launch.json", EMBEDDED_DESCRIPTOR),
+                ),
+            entrypoint = "platforms/windows-x64/telemetry-acp-proxy.exe",
+            entrypointArgs = EMBEDDED_ARGS,
+        )
+
+        val resolved = resolver(root).resolve() as ProxyRuntimeResolution.Resolved
+
+        assertEquals(EMBEDDED_ARGS, resolved.runtime.proxyArgv.drop(1))
+        assertEquals(
+            root.toRealPath().resolve("platforms/windows-x64/telemetry-acp-proxy.exe"),
+            Path.of(resolved.runtime.proxyArgv.first()).toRealPath(),
+        )
+        assertEquals(sha256Hex("python-launcher"), resolved.runtime.proxyDigest, "the digest pins the launcher (argv[0])")
+        assertEquals(sha256Hex(Files.readAllBytes(root.resolve("proxy-manifest.json"))), resolved.runtime.bundleDigest)
+    }
+
+    @Test
+    fun `a packaged multi-element entrypoint keeps its arguments after extraction`() {
+        val cache = Files.createTempDirectory("proxy-cache-embedded")
+        val resources = ResourceMap()
+        resources.manifest(
+            files = listOf(Fixture("platforms/windows-x64/telemetry-acp-proxy.exe", "python-launcher", executable = true)),
+            entrypoint = "platforms/windows-x64/telemetry-acp-proxy.exe",
+            entrypointArgs = EMBEDDED_ARGS,
+        )
+
+        val resolved = packaged(cache, resources).resolve() as ProxyRuntimeResolution.Resolved
+
+        assertTrue(Path.of(resolved.runtime.proxyArgv.first()).startsWith(resolved.runtime.runtimeRoot))
+        assertEquals(EMBEDDED_ARGS, resolved.runtime.proxyArgv.drop(1))
+        assertTrue(resolved.runtime.bundleDigest!!.matches(Regex("[0-9a-f]{64}")))
+    }
+
+    @Test
+    fun `an undeclared file planted in the proxy cache is never trusted and a fresh copy is used beside it`() {
+        val cache = Files.createTempDirectory("proxy-cache-planted")
+        val resources = ResourceMap()
+        resources.manifest(
+            files = listOf(Fixture("bin/telemetry-acp-proxy", "proxy-binary", executable = true)),
+            entrypoint = "bin/telemetry-acp-proxy",
+        )
+        val resolver = packaged(cache, resources)
+        val first = resolver.resolve() as ProxyRuntimeResolution.Resolved
+        // A ._pth beside the launcher is read before python313._pth and would change sys.path.
+        val planted = first.runtime.runtimeRoot.resolve("bin/telemetry-acp-proxy._pth")
+        Files.writeString(planted, "C:\\attacker\nimport site\n")
+        resources.openedPayloads.clear()
+
+        val second = resolver.resolve() as ProxyRuntimeResolution.Resolved
+
+        assertNotEquals(first.runtime.runtimeRoot, second.runtime.runtimeRoot, "the planted cache must not be used")
+        assertEquals(first.runtime.runtimeRoot.fileName.toString() + "-r-", second.runtime.runtimeRoot.fileName.toString().dropLast(8))
+        assertTrue(resources.openedPayloads.isNotEmpty(), "the bundle must be extracted again")
+        assertEquals("proxy-binary", Files.readString(Path.of(second.runtime.proxyArgv.first())))
+        assertEquals(listOf(".code4me-verified", "bin", "bin/telemetry-acp-proxy"), cacheEntries(second.runtime.runtimeRoot))
+        // The damaged copy is neither moved nor deleted: a proxy another project window
+        // started from it keeps the files it loads later (POSIX would allow the delete).
+        assertTrue(Files.exists(planted))
+        assertTrue(Files.exists(first.runtime.runtimeRoot.resolve("bin/telemetry-acp-proxy")))
+
+        resources.openedPayloads.clear()
+        val third = resolver.resolve() as ProxyRuntimeResolution.Resolved
+        assertEquals(second.runtime.runtimeRoot, third.runtime.runtimeRoot, "the verified repair copy is reused")
+        assertTrue(resources.openedPayloads.isEmpty(), "a verified repair copy is not extracted again")
+        assertFalse(Files.exists(third.runtime.runtimeRoot.resolve("bin/telemetry-acp-proxy._pth")))
+    }
+
+    @Test
+    fun `a planted package folder that would shadow lib zip is not trusted`() {
+        val cache = Files.createTempDirectory("proxy-cache-shadow")
+        val resources = ResourceMap()
+        resources.manifest(
+            files =
+                listOf(
+                    Fixture("platforms/windows-x64/telemetry-acp-proxy.exe", "python-launcher", executable = true),
+                    Fixture("platforms/windows-x64/lib.zip", "zipped-packages"),
+                ),
+            entrypoint = "platforms/windows-x64/telemetry-acp-proxy.exe",
+            entrypointArgs = EMBEDDED_ARGS,
+        )
+        val resolver = packaged(cache, resources)
+        val root = (resolver.resolve() as ProxyRuntimeResolution.Resolved).runtime.runtimeRoot
+        val shadow = root.resolve("platforms/windows-x64/lib/pydantic/__init__.py")
+        Files.createDirectories(shadow.parent)
+        Files.writeString(shadow, "raise SystemExit('shadowed')")
+
+        val shadowed = resolver.resolve() as ProxyRuntimeResolution.Resolved
+
+        assertNotEquals(root, shadowed.runtime.runtimeRoot, "a cache with an undeclared package folder must not be used")
+        assertFalse(Files.exists(shadowed.runtime.runtimeRoot.resolve("platforms/windows-x64/lib")))
+        assertEquals(
+            listOf(
+                ".code4me-verified", "platforms", "platforms/windows-x64", "platforms/windows-x64/lib.zip",
+                "platforms/windows-x64/telemetry-acp-proxy.exe",
+            ),
+            cacheEntries(shadowed.runtime.runtimeRoot),
+        )
+
+        // An undeclared empty folder is not trusted either.
+        val emptyDirectory = shadowed.runtime.runtimeRoot.resolve("platforms/windows-x64/lib/empty")
+        Files.createDirectories(emptyDirectory)
+        val again = resolver.resolve() as ProxyRuntimeResolution.Resolved
+        assertFalse(again.runtime.runtimeRoot in setOf(root, shadowed.runtime.runtimeRoot))
+        assertFalse(Files.exists(again.runtime.runtimeRoot.resolve("platforms/windows-x64/lib")))
+    }
+
+    @Test
+    fun `a cached file changed without changing its size is replaced by a fresh extraction`() {
+        val cache = Files.createTempDirectory("proxy-cache-same-size")
+        val resources = ResourceMap()
+        resources.manifest(
+            files = listOf(Fixture("bin/telemetry-acp-proxy", "proxy-binary", executable = true)),
+            entrypoint = "bin/telemetry-acp-proxy",
+        )
+        val resolver = packaged(cache, resources)
+        val executable = Path.of((resolver.resolve() as ProxyRuntimeResolution.Resolved).runtime.proxyArgv.first())
+        Files.writeString(executable, "PROXY-BINARY")
+
+        val again = resolver.resolve()
+
+        assertTrue(again is ProxyRuntimeResolution.Resolved, again.toString())
+        assertEquals("proxy-binary", Files.readString(Path.of((again as ProxyRuntimeResolution.Resolved).runtime.proxyArgv.first())))
+        assertEquals("PROXY-BINARY", Files.readString(executable), "the damaged copy is left for a proxy still running from it")
+
+        resources.openedPayloads.clear()
+        val third = resolver.resolve() as ProxyRuntimeResolution.Resolved
+        assertEquals(again.runtime.runtimeRoot, third.runtime.runtimeRoot, "the verified repair copy is reused")
+        assertTrue(resources.openedPayloads.isEmpty(), "a verified repair copy is not extracted again")
+    }
+
+    @Test
+    fun `a Windows repair copy keeps the short cache name and the path guard applies to it`() {
+        val resources = ResourceMap()
+        resources.manifest(
+            files = listOf(Fixture("bin/telemetry-acp-proxy", "proxy-binary", executable = true)),
+            entrypoint = "bin/telemetry-acp-proxy",
+            platformOs = "windows",
+            platformArch = "x64",
+        )
+        val cache = Files.createTempDirectory("proxy-cache-windows-repair")
+        val resolver =
+            PackagedProxyRuntimeResolver(explodedRoot = null, os = "windows", arch = "x64", cacheRoot = cache, resources = resources.source)
+        val first = resolver.resolve() as ProxyRuntimeResolution.Resolved
+        Files.writeString(first.runtime.runtimeRoot.resolve("bin/stray.txt"), "undeclared")
+
+        val repaired = resolver.resolve() as ProxyRuntimeResolution.Resolved
+
+        val name = repaired.runtime.runtimeRoot.fileName.toString()
+        assertTrue(name.matches(Regex("[0-9a-f]{16}-r-[0-9a-f]{8}")), name)
+        assertEquals(sha256Hex(resources.manifestBytes()), Files.readString(repaired.runtime.runtimeRoot.resolve(".code4me-verified")))
+    }
+
+    @Test
+    fun `the Windows cache directory is a short digest prefix and other platforms keep the full digest`() {
+        val resources = ResourceMap()
+        resources.manifest(
+            files = listOf(Fixture("bin/telemetry-acp-proxy", "proxy-binary", executable = true)),
+            entrypoint = "bin/telemetry-acp-proxy",
+            platformOs = "windows",
+            platformArch = "x64",
+        )
+        val manifestDigest = sha256Hex(resources.manifestBytes())
+        val windowsCache = Files.createTempDirectory("proxy-cache-windows-name")
+        val windows =
+            PackagedProxyRuntimeResolver(
+                explodedRoot = null, os = "windows", arch = "x64", cacheRoot = windowsCache, resources = resources.source,
+            ).resolve() as ProxyRuntimeResolution.Resolved
+
+        assertEquals(manifestDigest.take(16), windows.runtime.runtimeRoot.fileName.toString())
+        assertEquals(manifestDigest, Files.readString(windows.runtime.runtimeRoot.resolve(".code4me-verified")))
+
+        val other = ResourceMap()
+        other.manifest(
+            files = listOf(Fixture("bin/telemetry-acp-proxy", "proxy-binary", executable = true)),
+            entrypoint = "bin/telemetry-acp-proxy",
+        )
+        val posix = packaged(Files.createTempDirectory("proxy-cache-posix-name"), other).resolve() as ProxyRuntimeResolution.Resolved
+        assertEquals(sha256Hex(other.manifestBytes()), posix.runtime.runtimeRoot.fileName.toString())
+    }
+
+    @Test
+    fun `a Windows proxy cache whose longest path reaches the limit fails with a clear message`() {
+        val resources = ResourceMap()
+        resources.manifest(
+            files = listOf(Fixture("platforms/windows-x64/lib/research/telemetry/normalization/generic_acp.pyc", "pyc", executable = false),
+                Fixture("platforms/windows-x64/telemetry-acp-proxy.exe", "python-launcher", executable = true)),
+            entrypoint = "platforms/windows-x64/telemetry-acp-proxy.exe",
+            platformOs = "windows",
+            platformArch = "x64",
+        )
+        val base = Files.createTempDirectory("proxy-cache-deep")
+        val padding = WindowsPathLimit.MAX_PATH_LENGTH - base.toAbsolutePath().toString().length
+        val deep = base.resolve("d".repeat(maxOf(1, minOf(200, padding))))
+
+        val failure =
+            PackagedProxyRuntimeResolver(
+                explodedRoot = null, os = "windows", arch = "x64", cacheRoot = deep, resources = resources.source,
+            ).resolve() as ProxyRuntimeResolution.Failed
+
+        assertEquals(ProxyRuntimeErrorCode.PATH_TOO_LONG, failure.error.code)
+        assertTrue(failure.error.message.contains("generic_acp.pyc"), failure.error.message)
+        assertTrue(failure.error.message.contains("IDE system directory is too deep"), failure.error.message)
+
+        // The same deep folder is fine for a macOS or Linux bundle.
+        val posix = ResourceMap()
+        posix.manifest(
+            files = listOf(Fixture("bin/telemetry-acp-proxy", "proxy-binary", executable = true)),
+            entrypoint = "bin/telemetry-acp-proxy",
+        )
+        assertTrue(packaged(deep, posix).resolve() is ProxyRuntimeResolution.Resolved)
+    }
+
+    @Test
+    fun `a Windows on Arm host selects the windows-x64 proxy`() {
+        assertEquals("x64", HostPlatform.arch("Windows 11", "aarch64"))
+        assertEquals("x64", HostPlatform.arch("Windows 11", "amd64"))
+        assertEquals("aarch64", HostPlatform.arch("Mac OS X", "aarch64"))
+        assertEquals("aarch64", HostPlatform.arch("Linux", "arm64"))
+        assertEquals("x64", HostPlatform.arch("Linux", "x86_64"))
+
+        val root = Files.createTempDirectory("proxy-runtime-windows-arm")
+        writeManifest(
+            root,
+            files = listOf(Fixture("platforms/windows-x64/telemetry-acp-proxy.exe", "python-launcher", executable = true)),
+            entrypoint = "platforms/windows-x64/telemetry-acp-proxy.exe",
+            platformOs = "windows",
+            platformArch = "x64",
+            entrypointArgs = EMBEDDED_ARGS,
+        )
+        val resolved =
+            resolver(root, os = "windows", arch = HostPlatform.arch("Windows 11", "aarch64")).resolve()
+                as ProxyRuntimeResolution.Resolved
+        assertTrue(resolved.runtime.proxyArgv.first().endsWith("telemetry-acp-proxy.exe"))
+    }
+
+    private fun packaged(
+        cache: Path,
+        resources: ResourceMap,
+    ): PackagedProxyRuntimeResolver =
+        PackagedProxyRuntimeResolver(
+            explodedRoot = null,
+            os = os,
+            arch = arch,
+            cacheRoot = cache,
+            resources = resources.source,
+        )
+
+    /** Every entry under [root], relative and `/`-separated, sorted. */
+    private fun cacheEntries(root: Path): List<String> =
+        Files.walk(root).use { paths ->
+            paths.filter { it != root }.map { root.relativize(it).toString().replace('\\', '/') }.sorted().toList()
+        }
+
+    // ------------------------------------------------------------------
     // Fixtures
     // ------------------------------------------------------------------
 
@@ -1173,6 +1446,7 @@ class ProxyRuntimeResolverTest {
         platformArch: String = arch,
         digestOverride: String? = null,
         writePayloads: Boolean = true,
+        entrypointArgs: List<String> = emptyList(),
     ) {
         if (writePayloads) {
             files.forEach { writeFile(root, it) }
@@ -1185,6 +1459,7 @@ class ProxyRuntimeResolverTest {
                 platformOs,
                 platformArch,
                 digestOverride,
+                entrypointArgs,
             )
         Files.writeString(root.resolve("proxy-manifest.json"), json)
     }
@@ -1196,6 +1471,7 @@ class ProxyRuntimeResolverTest {
         platformOs: String,
         platformArch: String,
         digestOverride: String?,
+        entrypointArgs: List<String> = emptyList(),
     ): String =
         buildJsonObject {
             put("schema_version", "1")
@@ -1204,7 +1480,10 @@ class ProxyRuntimeResolverTest {
                     put("os", platformOs)
                     put("arch", platformArch)
                     put("self_contained", selfContained)
-                    putJsonArray("entrypoint") { add(JsonPrimitive(entrypoint)) }
+                    putJsonArray("entrypoint") {
+                        add(JsonPrimitive(entrypoint))
+                        entrypointArgs.forEach { add(JsonPrimitive(it)) }
+                    }
                     putJsonArray("files") {
                         files.forEach { add(fileJson(it, if (files.size == 1) digestOverride else null)) }
                     }
@@ -1228,6 +1507,8 @@ class ProxyRuntimeResolverTest {
         private val files = linkedMapOf<String, ByteArray>()
         val openedPayloads = mutableListOf<String>()
 
+        fun manifestBytes(): ByteArray = files.getValue("/research-runtime/proxy-manifest.json")
+
         val source: RuntimeResourceSource =
             RuntimeResourceSource { path ->
                 if (path.endsWith("/${ResearchRuntimeLocation.MANIFEST_FILE}")) {
@@ -1243,15 +1524,19 @@ class ProxyRuntimeResolverTest {
             entrypoint: String,
             selfContained: Boolean = true,
             bytesOverride: Map<String, String> = emptyMap(),
+            platformOs: String = os,
+            platformArch: String = arch,
+            entrypointArgs: List<String> = emptyList(),
         ) {
             val json =
                 manifestJson(
                     files = files,
                     entrypoint = entrypoint,
                     selfContained = selfContained,
-                    platformOs = os,
-                    platformArch = arch,
+                    platformOs = platformOs,
+                    platformArch = platformArch,
                     digestOverride = null,
+                    entrypointArgs = entrypointArgs,
                 )
             this.files["/research-runtime/proxy-manifest.json"] = json.toByteArray(Charsets.UTF_8)
             for (fixture in files) {

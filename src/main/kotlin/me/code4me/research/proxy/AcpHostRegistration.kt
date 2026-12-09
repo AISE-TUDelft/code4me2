@@ -3,6 +3,7 @@ package me.code4me.research.proxy
 import me.code4me.research.runtime.ContentHasher
 import me.code4me.research.telemetry.canonicalJson
 import me.code4me.services.agent.AcpRegistryWriter
+import me.code4me.services.agent.LockedFileRetry
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.Path
@@ -450,10 +451,14 @@ internal fun writeOwnerOnlyFileAtomically(
             // Windows and non-POSIX filesystems: the ACL keeps the file user-scoped.
         }
         Files.writeString(temporary, value, StandardCharsets.UTF_8, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING)
-        try {
-            Files.move(temporary, absolute, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-        } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
-            Files.move(temporary, absolute, StandardCopyOption.REPLACE_EXISTING)
+        // A running proxy re-reads the capability file every few seconds; on Windows the
+        // replace is refused while it has the file open, so it is retried briefly.
+        LockedFileRetry.run {
+            try {
+                Files.move(temporary, absolute, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: java.nio.file.AtomicMoveNotSupportedException) {
+                Files.move(temporary, absolute, StandardCopyOption.REPLACE_EXISTING)
+            }
         }
     } finally {
         Files.deleteIfExists(temporary)

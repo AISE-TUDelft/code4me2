@@ -42,6 +42,9 @@ import me.code4me.research.proxy.ByoaAgentSpec
 import me.code4me.research.proxy.ByoaRuntimeValues
 import me.code4me.research.proxy.PackagedAgentInstall
 import me.code4me.research.proxy.PackagedAgentInstaller
+import me.code4me.research.proxy.ProxyPreflight
+import me.code4me.research.proxy.ProxyPreflightResult
+import me.code4me.research.proxy.ProxyRuntimeErrorCode
 import me.code4me.research.proxy.ProxyRuntimeResolution
 import me.code4me.research.proxy.ProxyRuntimeResolver
 import me.code4me.research.proxy.ResolvedProxyRuntime
@@ -63,6 +66,7 @@ import me.code4me.research.session.ParticipantStudyStateV1
 import me.code4me.research.session.SpoolDeliveryState
 import me.code4me.research.session.StudyBlockReason
 import me.code4me.research.session.StudyComponentState
+import me.code4me.services.agent.LockedFileRetry
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -220,15 +224,18 @@ class FileResearchSessionStore(
             val temporary = Files.createTempFile(root, SESSION_FILE_PREFIX, TEMP_SUFFIX)
             try {
                 Files.writeString(temporary, canonicalJson(toCanonicalMap(session)), StandardCharsets.UTF_8)
-                try {
-                    Files.move(
-                        temporary,
-                        target,
-                        StandardCopyOption.REPLACE_EXISTING,
-                        StandardCopyOption.ATOMIC_MOVE,
-                    )
-                } catch (_: Exception) {
-                    Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING)
+                // Windows refuses the replace while another reader holds the file open.
+                LockedFileRetry.run {
+                    try {
+                        Files.move(
+                            temporary,
+                            target,
+                            StandardCopyOption.REPLACE_EXISTING,
+                            StandardCopyOption.ATOMIC_MOVE,
+                        )
+                    } catch (_: Exception) {
+                        Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING)
+                    }
                 }
             } finally {
                 Files.deleteIfExists(temporary)
@@ -413,6 +420,14 @@ class ResearchSessionManager(
      * shown. The runtime stays registered either way.
      */
     private val authRetryBlockAfterMs: Long = AUTH_RETRY_BLOCK_AFTER_MS,
+    /**
+     * Starts the resolved packaged proxy once (`--help`) before its ACP entry is
+     * registered, so a proxy that Windows Application Control blocks, or that
+     * cannot start for any other reason, blocks Prepare with a clear reason
+     * instead of failing later inside AI Assistant. `null` skips the check
+     * (pure tests and builds without a packaged runtime).
+     */
+    private val proxyPreflight: ProxyPreflight? = null,
 ) {
     init {
         require(projectKey.isNotBlank()) { "projectKey must not be blank" }
@@ -721,6 +736,20 @@ class ResearchSessionManager(
                                 return ResearchActivationResult.Blocked(StudyBlockReason.PREPARATION_FAILED, detail)
                             }
                         }
+                        // Resolve and start the proxy once before anything is registered,
+                        // and outside the lock: a cold Windows start can take a minute
+                        // and stop() must never wait for it. Registration reuses this
+                        // resolution, so nothing is resolved or started under the lock.
+                        val preResolvedProxy =
+                            when (val preflight = preflightProxy()) {
+                                is ProxyPreflightOutcome.Blocked -> {
+                                    markBlocked(preflight.failure.reason, preflight.failure.detail)
+                                    return ResearchActivationResult.Blocked(preflight.failure.reason, preflight.failure.detail)
+                                }
+                                is ProxyPreflightOutcome.Prepared -> preflight.proxy
+                                ProxyPreflightOutcome.NotChecked -> null
+                            }
+                        if (!current()) return ResearchActivationResult.Blocked(StudyBlockReason.PREPARATION_CANCELLED, "Agent preparation cancelled.")
                         // Serialize the resource-producing half of activation
                         // with stop(). If logout won while bootstrap was in
                         // flight, this old manager must never register a late
@@ -737,6 +766,7 @@ class ResearchSessionManager(
                                     validManifest,
                                     discoveryActive = discovery is EnrollmentDiscovery.Active,
                                     preparedAgent = preparedAgent,
+                                    preResolvedProxy = preResolvedProxy,
                                 )
                             }
                         }
@@ -1206,6 +1236,7 @@ class ResearchSessionManager(
         validManifest: BootstrapManifest,
         discoveryActive: Boolean,
         preparedAgent: PackagedAgentInstall.Ready? = null,
+        preResolvedProxy: PreResolvedProxy? = null,
     ): ResearchActivationResult {
         val now = clock()
         val policy = policyFor(validManifest)
@@ -1282,7 +1313,7 @@ class ResearchSessionManager(
 
         // The ACP entry must point the proxy at the live IPC endpoint and hand
         // it that server's capability (never the server session capability).
-        val runtimeSetup = prepareProxyRuntime(startedIpc, validManifest, resolvedPolicy, agentRun.runId, preparedAgent)
+        val runtimeSetup = prepareProxyRuntime(startedIpc, validManifest, resolvedPolicy, agentRun.runId, preparedAgent, preResolvedProxy)
         if (runtimeSetup is RuntimeSetup.Failed) {
             markBlocked(runtimeSetup.reason, runtimeSetup.detail)
             return ResearchActivationResult.Blocked(runtimeSetup.reason, runtimeSetup.detail)
@@ -2608,7 +2639,7 @@ class ResearchSessionManager(
     private fun runtimeSetupFailure(
         detail: String,
         reason: StudyBlockReason = StudyBlockReason.RUNTIME_UNAVAILABLE,
-    ): RuntimeSetup {
+    ): RuntimeSetup.Failed {
         log.warn("Research proxy runtime setup failed (reason=${reason.value}): $detail")
         return RuntimeSetup.Failed(reason, detail)
     }
@@ -2637,6 +2668,10 @@ class ResearchSessionManager(
      * @param policy the frozen resolved privacy policy (with its digest) the
      * proxy must enforce; it is written owner-only beside the capability and
      * pinned by `--telemetry-policy-digest`.
+     * @param preResolvedProxy the resolution [preflightProxy] took (and checked)
+     * before the manager lock; `null` only when no preflight is configured, and
+     * then the proxy is resolved here. The preflight itself never runs here,
+     * because this runs under the manager lock.
      */
     private fun prepareProxyRuntime(
         ipc: SpoolIpcServer?,
@@ -2644,17 +2679,32 @@ class ResearchSessionManager(
         policy: PrivacyPolicy,
         agentRunId: String?,
         preparedAgent: PackagedAgentInstall.Ready? = null,
+        preResolvedProxy: PreResolvedProxy? = null,
     ): RuntimeSetup {
         val resolver = proxyRuntimeResolver ?: return RuntimeSetup.Skipped
         val resolution =
-            try {
-                resolver.resolve()
-            } catch (exception: Exception) {
-                return runtimeSetupFailure(exception.message ?: "the packaged proxy runtime could not be resolved")
+            when (preResolvedProxy) {
+                is PreResolvedProxy.Resolution -> preResolvedProxy.resolution
+                is PreResolvedProxy.Error ->
+                    return runtimeSetupFailure(
+                        preResolvedProxy.exception.message ?: "the packaged proxy runtime could not be resolved",
+                    )
+                null ->
+                    try {
+                        resolver.resolve()
+                    } catch (exception: Exception) {
+                        return runtimeSetupFailure(exception.message ?: "the packaged proxy runtime could not be resolved")
+                    }
             }
         return when (resolution) {
+            // Windows cannot load the proxy from a folder that deep; retrying cannot
+            // help, so the participant gets the instruction instead of a retry loop.
             is ProxyRuntimeResolution.Failed ->
-                runtimeSetupFailure("${resolution.error.code}: ${resolution.error.message}")
+                if (resolution.error.code == ProxyRuntimeErrorCode.PATH_TOO_LONG) {
+                    runtimeSetupFailure(resolution.error.message, StudyBlockReason.PREPARATION_FAILED)
+                } else {
+                    runtimeSetupFailure("${resolution.error.code}: ${resolution.error.message}")
+                }
             is ProxyRuntimeResolution.Resolved -> {
                 val registration = acpHostRegistration ?: return RuntimeSetup.Skipped
                 val runtime = resolution.runtime
@@ -2774,6 +2824,79 @@ class ResearchSessionManager(
                     RuntimeSetup.Ready(capability, telemetryStatusFile, credentialHandle)
                 }
             }
+        }
+    }
+
+    /** The packaged proxy as [preflightProxy] resolved it before the manager lock was taken. */
+    private sealed interface PreResolvedProxy {
+        /** Resolved (and, when resolved, the preflight passed) or failed with a typed error. */
+        data class Resolution(val resolution: ProxyRuntimeResolution) : PreResolvedProxy
+
+        /** The resolver threw. */
+        data class Error(val exception: Exception) : PreResolvedProxy
+    }
+
+    /** What the proxy preflight before registration found. */
+    private sealed interface ProxyPreflightOutcome {
+        /** No preflight, resolver or registration is configured. */
+        data object NotChecked : ProxyPreflightOutcome
+
+        /**
+         * Registration uses [proxy] as is: a resolved proxy that passed the preflight, or
+         * a resolution failure that [prepareProxyRuntime] reports with its typed reason.
+         */
+        data class Prepared(val proxy: PreResolvedProxy) : ProxyPreflightOutcome
+
+        data class Blocked(val failure: RuntimeSetup.Failed) : ProxyPreflightOutcome
+    }
+
+    /**
+     * Resolves the packaged proxy and runs the [proxyPreflight] on it. Called without the
+     * manager lock. A resolution failure is not reported here but handed to
+     * [prepareProxyRuntime], which reports it where it always has; it does not resolve
+     * again, so a second resolution that succeeds can never start an unchecked proxy, or
+     * a preflight, under the lock.
+     */
+    private fun preflightProxy(): ProxyPreflightOutcome {
+        if (proxyPreflight == null || acpHostRegistration == null) return ProxyPreflightOutcome.NotChecked
+        val resolver = proxyRuntimeResolver ?: return ProxyPreflightOutcome.NotChecked
+        val resolution =
+            try {
+                resolver.resolve()
+            } catch (exception: Exception) {
+                return ProxyPreflightOutcome.Prepared(PreResolvedProxy.Error(exception))
+            }
+        if (resolution is ProxyRuntimeResolution.Resolved) {
+            proxyPreflightFailure(resolution.runtime)?.let { return ProxyPreflightOutcome.Blocked(it) }
+        }
+        return ProxyPreflightOutcome.Prepared(PreResolvedProxy.Resolution(resolution))
+    }
+
+    /**
+     * Runs the [proxyPreflight] for [runtime]; `null` when it passed or no check is
+     * configured. An Application Control block and a deterministic start failure need
+     * the participant ([StudyBlockReason.PREPARATION_FAILED]); a timeout may be a slow
+     * first start and stays retryable.
+     */
+    private fun proxyPreflightFailure(runtime: ResolvedProxyRuntime): RuntimeSetup.Failed? {
+        val preflight = proxyPreflight ?: return null
+        val verdict =
+            try {
+                preflight.check(runtime)
+            } catch (exception: Exception) {
+                ProxyPreflightResult.Failed(
+                    "The Code4Me research proxy could not be checked: ${exception.message ?: "unexpected error"}",
+                )
+            }
+        return when (verdict) {
+            ProxyPreflightResult.Passed -> null
+            is ProxyPreflightResult.ApplicationControlBlocked ->
+                runtimeSetupFailure(verdict.detail, StudyBlockReason.PREPARATION_FAILED)
+            is ProxyPreflightResult.Failed ->
+                runtimeSetupFailure(
+                    verdict.detail,
+                    if (verdict.timedOut) StudyBlockReason.RUNTIME_UNAVAILABLE else StudyBlockReason.PREPARATION_FAILED,
+                )
         }
     }
 

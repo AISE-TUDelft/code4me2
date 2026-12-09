@@ -73,7 +73,7 @@ internal class ProductionPackagedAgentInstaller(
             is RuntimeInstallResult.Ready -> runCatching { ManagedRuntimeInstaller.launchArgs(result.executable) }.fold(
                 onSuccess = { launchArgs ->
                     PackagedAgentInstall.Ready(
-                        listOf(result.executable.toString()) + launchArgs + "--managed",
+                        listOf(result.executable.toString()) + launchArgs + MANAGED_FLAG,
                         ContentHasher.STREAMING.sha256(result.executable),
                         result.artifact,
                     )
@@ -85,6 +85,16 @@ internal class ProductionPackagedAgentInstaller(
         }
     }
 
-    override fun validate(ready: PackagedAgentInstall.Ready): String? =
-        ManagedRuntimeInstaller.selfCheck(java.nio.file.Path.of(ready.argv.first()), ready.artifact?.version)
+    /**
+     * Self-checks with the launch command [prepare] already resolved (`[exe] + args`), so the
+     * check runs exactly what the ACP entry will launch; the descriptor is not read again.
+     */
+    override fun validate(ready: PackagedAgentInstall.Ready): String? {
+        val launch = if (ready.argv.lastOrNull() == MANAGED_FLAG) ready.argv.dropLast(1) else ready.argv
+        return ManagedRuntimeInstaller.selfCheck(launch, ready.artifact?.version)
+    }
+
+    private companion object {
+        const val MANAGED_FLAG = "--managed"
+    }
 }

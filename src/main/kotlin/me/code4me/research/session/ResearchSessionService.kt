@@ -23,9 +23,11 @@ import me.code4me.research.lifecycle.HostPreflightResult
 import me.code4me.research.lifecycle.ResearchLogoutHook
 import me.code4me.research.proxy.AcpHostRegistration
 import me.code4me.research.proxy.PackagedProxyRuntimeResolver
+import me.code4me.research.proxy.ProxyPreflight
 import me.code4me.research.spool.DurableSpool
 import me.code4me.research.spool.SpoolUploadResult
 import me.code4me.research.session.ParticipantStudyStateV1
+import me.code4me.services.agent.runsX64Emulated
 import me.code4me.services.app.getAppService
 import me.code4me.services.state.getAuthState
 import me.code4me.utils.notification.getAcpPreparationProgress
@@ -331,6 +333,7 @@ class ResearchSessionService internal constructor(
             httpClient = CookieAwareApiClient.sharedOkHttpClient,
             hostPreflightProvider = { hostPreflight() },
             reauthenticate = { reacquireBackendSession() },
+            proxyPreflight = ProxyPreflight.PRODUCTION,
         )
     }
 
@@ -548,7 +551,7 @@ class ResearchSessionService internal constructor(
         fun environment(): BootstrapEnvironment =
             BootstrapEnvironment(
                 os = safeEnvironmentValue { canonicalOs(System.getProperty("os.name")) },
-                arch = safeEnvironmentValue { canonicalArch(System.getProperty("os.arch")) },
+                arch = safeEnvironmentValue { canonicalArch(System.getProperty("os.name"), System.getProperty("os.arch")) },
                 ideBuild = safeEnvironmentValue { ApplicationInfo.getInstance().getBuild().asString() },
                 pluginVersion =
                     safeEnvironmentValue {
@@ -625,9 +628,17 @@ class ResearchSessionService internal constructor(
             }
         }
 
-        /** Canonical architecture matching the backend registry (`aarch64`/`x64`). */
-        private fun canonicalArch(raw: String?): String? {
+        /**
+         * Canonical architecture matching the backend registry (`aarch64`/`x64`).
+         * Windows on Arm reports `x64`, so the server selects (and checks the tests of)
+         * the `windows-x64` runtime this host runs under emulation (D5).
+         */
+        internal fun canonicalArch(
+            osName: String?,
+            raw: String?,
+        ): String? {
             val arch = raw?.lowercase() ?: return null
+            if (runsX64Emulated(osName, arch)) return "x64"
             return when (arch) {
                 "aarch64", "arm64" -> "aarch64"
                 "x86_64", "amd64", "x64" -> "x64"

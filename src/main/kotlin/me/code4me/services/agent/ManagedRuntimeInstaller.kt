@@ -4,6 +4,7 @@ import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.diagnostic.thisLogger
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonArray
@@ -46,13 +47,24 @@ data class RuntimeArtifact(
 sealed interface RuntimeInstallResult {
     data class Ready(val executable: Path, val artifact: RuntimeArtifact) : RuntimeInstallResult
     data class Unavailable(val message: String) : RuntimeInstallResult
-    data class Failed(val message: String, val retryable: Boolean = false) : RuntimeInstallResult
+
+    /**
+     * @property repairable `false` when Repair cannot help (for example a Windows install path
+     * that is too long), so the participant is not told the runtime is corrupted.
+     */
+    data class Failed(val message: String, val retryable: Boolean = false, val repairable: Boolean = true) : RuntimeInstallResult
 }
 
-/** Verifies and installs the exact platform archive without executing it. */
+/**
+ * Verifies and installs the exact platform archive without executing it.
+ *
+ * @param windows Windows-specific safeguards: a short repair directory name and the
+ * [WindowsPathLimit] guard. Defaults to the host; tests pass it explicitly.
+ */
 class ManagedRuntimeInstaller(
     private val installRoot: Path = Path.of(PathManager.getSystemPath(), "code4me", "runtimes"),
     private val downloadClient: Call.Factory = DOWNLOAD_CLIENT,
+    private val windows: Boolean = platformId() == "windows",
     private val resourceLoader: (String) -> InputStream? = { ManagedRuntimeInstaller::class.java.getResourceAsStream(it) },
 ) {
     private val log = thisLogger()
@@ -99,17 +111,21 @@ class ManagedRuntimeInstaller(
             val actualChecksum = artifact.sha256.lowercase()
             val artifactRoot = installRoot.resolve(artifact.runtimeId)
             val baseDestination = artifactRoot.resolve("${artifact.version}-${actualChecksum.take(12)}")
+            // Windows counts every character of the install path against its 248-character
+            // load limit, so a repaired install there gets a short random suffix.
+            val repairPrefix = "${baseDestination.fileName}${if (windows) WINDOWS_REPAIR_INFIX else REPAIR_INFIX}"
             val valid = !repair && isValidInstall(baseDestination, artifact, actualChecksum, archive)
-            if (valid) return RuntimeInstallResult.Ready(baseDestination.resolve(artifact.executable), artifact)
+            if (valid) return readyUnlessPathTooLong(baseDestination, artifact)
             if (!repair && Files.isDirectory(artifactRoot)) {
                 val repaired = Files.list(artifactRoot).use { paths ->
-                    paths.filter { it.fileName.toString().startsWith("${baseDestination.fileName}-repair-") &&
+                    paths.filter { it.fileName.toString().startsWith(repairPrefix) &&
                         isValidInstall(it, artifact, actualChecksum, archive) }.findFirst().orElse(null)
                 }
-                if (repaired != null) return RuntimeInstallResult.Ready(repaired.resolve(artifact.executable), artifact)
+                if (repaired != null) return readyUnlessPathTooLong(repaired, artifact)
             }
+            val repairSuffix = UUID.randomUUID().toString().let { if (windows) it.take(8) else it }
             val destination = if (!Files.exists(baseDestination)) baseDestination
-                else artifactRoot.resolve("${artifact.version}-${actualChecksum.take(12)}-repair-${UUID.randomUUID()}")
+                else artifactRoot.resolve(repairPrefix + repairSuffix)
             val executable = destination.resolve(artifact.executable).normalize()
             require(executable.startsWith(destination) && !Path.of(artifact.executable).isAbsolute) { "Unsafe runtime executable path." }
             Files.createDirectories(destination.parent)
@@ -146,8 +162,17 @@ class ManagedRuntimeInstaller(
                 }
                 check(isCurrent()) { "Agent preparation cancelled." }
                 Files.writeString(staging.resolve(INSTALL_MARKER), actualChecksum)
-                try { Files.move(staging, destination, StandardCopyOption.ATOMIC_MOVE) }
-                catch (_: java.nio.file.AtomicMoveNotSupportedException) { Files.move(staging, destination) }
+                if (windows) {
+                    WindowsPathLimit.problem(staging, AGENT_COMPONENT, installedAt = destination)?.let {
+                        log.warn("Managed runtime install path is too long: $it")
+                        return RuntimeInstallResult.Failed(it, retryable = false, repairable = false)
+                    }
+                }
+                // Defender scans a freshly extracted tree and holds its files open for a moment.
+                LockedFileRetry.run {
+                    try { Files.move(staging, destination, StandardCopyOption.ATOMIC_MOVE) }
+                    catch (_: java.nio.file.AtomicMoveNotSupportedException) { Files.move(staging, destination) }
+                }
                 RuntimeInstallResult.Ready(executable, artifact)
             } finally {
                 deleteTreeIfPresent(staging)
@@ -160,6 +185,17 @@ class ManagedRuntimeInstaller(
         } finally {
             if (locked) lock.unlock()
         }
+    }
+
+    /** A verified install, unless Windows could not load it from this deep a folder. */
+    private fun readyUnlessPathTooLong(installation: Path, artifact: RuntimeArtifact): RuntimeInstallResult {
+        if (windows) {
+            WindowsPathLimit.problem(installation, AGENT_COMPONENT)?.let {
+                log.warn("Managed runtime install path is too long: $it")
+                return RuntimeInstallResult.Failed(it, retryable = false, repairable = false)
+            }
+        }
+        return RuntimeInstallResult.Ready(installation.resolve(artifact.executable), artifact)
     }
 
     private fun prepareArchive(
@@ -182,7 +218,7 @@ class ManagedRuntimeInstaller(
             else downloadArchive(artifact, temporary, progress, isCurrent)
             require(artifact.size == 0L || Files.size(temporary) == artifact.size) { "The agent archive size does not match the study release." }
             require(Files.newInputStream(temporary).use(::sha256) == artifact.sha256.lowercase()) { "The agent archive failed checksum verification." }
-            Files.move(temporary, archive, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            LockedFileRetry.run { Files.move(temporary, archive, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE) }
             return archive
         } finally {
             Files.deleteIfExists(temporary)
@@ -460,38 +496,103 @@ class ManagedRuntimeInstaller(
             if (!Files.isRegularFile(descriptor)) return emptyList()
             val document = runCatching { Json.parseToJsonElement(Files.readString(descriptor)).jsonObject }.getOrNull()
             val args = (document?.get("args") as? JsonArray)?.map { (it as? JsonPrimitive)?.takeIf(JsonPrimitive::isString)?.content }
+            // The JSON number 1 only: the string "1" is refused, as the release tooling and Gradle do.
+            val schemaVersion = (document?.get("schema_version") as? JsonPrimitive)?.takeUnless { it.isString }
             require(
-                document?.get("schema_version")?.jsonPrimitive?.intOrNull == 1 &&
+                schemaVersion?.intOrNull == 1 &&
                     args != null && args.size in 1..16 && args.all { !it.isNullOrEmpty() && '\u0000' !in it },
             ) { "The Code4Me runtime launch descriptor is invalid." }
             return args.map { it!! }
         }
 
-        internal fun selfCheck(executable: Path, expectedVersion: String? = null): String? = try {
-            val process = ProcessBuilder(listOf(executable.toString()) + launchArgs(executable) + "--self-check")
-                .redirectErrorStream(true)
-                .start()
-            if (!process.waitFor(20L, TimeUnit.SECONDS)) {
-                process.destroyForcibly()
+        /** Self-checks the runtime at [executable], reading its launch descriptor. */
+        internal fun selfCheck(executable: Path, expectedVersion: String? = null): String? {
+            val launch =
+                try {
+                    listOf(executable.toString()) + launchArgs(executable)
+                } catch (e: Exception) {
+                    logger().warn("Managed runtime self-check could not start", e)
+                    return "The bundled Code4Me runtime could not start (${e.message ?: "unknown error"})."
+                }
+            return selfCheck(launch, expectedVersion)
+        }
+
+        /**
+         * Runs `launch + --self-check`, where [launch] is the already-resolved launch command:
+         * the executable followed by its descriptor arguments, without `--managed`. Only stdout is
+         * parsed (warnings on stderr or before the JSON line are tolerated). An Application Control
+         * block, whether Windows refused the process or a bundled native module inside it, maps to
+         * [APPLICATION_CONTROL_BLOCKED].
+         */
+        internal fun selfCheck(
+            launch: List<String>,
+            expectedVersion: String? = null,
+            timeoutMs: Long = selfCheckTimeoutMs(isWindowsHost()),
+        ): String? = try {
+            require(launch.isNotEmpty()) { "The runtime launch command is empty." }
+            val process = ProcessBuilder(launch + SELF_CHECK_FLAG).start()
+            runCatching { process.outputStream.close() }
+            val stdout = BoundedOutput(process.inputStream, name = "code4me-self-check-stdout")
+            val stderr = BoundedOutput(process.errorStream, name = "code4me-self-check-stderr")
+            if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
+                destroyProcessTree(process)
+                logger().warn("Managed runtime self-check timed out after ${timeoutMs / 1000} s:\n" + firstLines(stdout.text(500) + "\n" + stderr.text(500)))
                 "The bundled Code4Me runtime self-check timed out."
-            } else if (process.exitValue() != 0) {
-                val detail = process.inputStream.readNBytes(8192)
-                    .toString(Charsets.UTF_8)
-                    .trim()
-                    .take(500)
-                "The bundled Code4Me runtime self-check failed" +
-                    if (detail.isBlank()) "." else ": $detail"
             } else {
-                val output = process.inputStream.readNBytes(8192).toString(Charsets.UTF_8)
-                if (expectedVersion != null && Json.parseToJsonElement(output).jsonObject["runtime_version"]?.jsonPrimitive?.content != expectedVersion)
-                    "The installed agent version does not match the study release."
-                else null
+                val out = stdout.text()
+                val err = stderr.text()
+                selfCheckVerdict(process.exitValue(), out, err, expectedVersion)?.also { failure ->
+                    logger().warn("Managed runtime self-check failed (exit ${process.exitValue()}): $failure\n" + firstLines("$out\n$err"))
+                }
             }
         } catch (e: Exception) {
-            com.intellij.openapi.diagnostic.Logger.getInstance(ManagedRuntimeInstaller::class.java).warn("Managed runtime self-check could not start", e)
+            logger().warn("Managed runtime self-check could not start", e)
             if (isApplicationControlBlock(e)) APPLICATION_CONTROL_BLOCKED
             else "The bundled Code4Me runtime could not start (${e.message ?: "unknown error"})."
         }
+
+        /** Maps a finished self-check to a participant-facing failure, or `null` when it passed. */
+        internal fun selfCheckVerdict(exitCode: Int, stdout: String, stderr: String, expectedVersion: String?): String? {
+            val result = selfCheckResult(stdout)
+            val code = (result?.get("code") as? JsonPrimitive)?.takeIf { it.isString }?.content
+            if (code == APPLICATION_CONTROL_CODE ||
+                exitCode != 0 && (isApplicationControlText(stdout) || isApplicationControlText(stderr))
+            ) {
+                return APPLICATION_CONTROL_BLOCKED
+            }
+            if (exitCode != 0) {
+                val detail = listOf(stdout.trim(), stderr.trim()).filter { it.isNotEmpty() }.joinToString("\n").take(500)
+                return "The bundled Code4Me runtime self-check failed" + if (detail.isBlank()) "." else ": $detail"
+            }
+            if (expectedVersion == null) return null
+            if (result == null) return "The bundled Code4Me runtime self-check returned no result."
+            val version = (result["runtime_version"] as? JsonPrimitive)?.takeIf { it.isString }?.content
+            return if (version != expectedVersion) "The installed agent version does not match the study release." else null
+        }
+
+        /**
+         * The self-check's JSON object: the whole of stdout when it is one document, otherwise the
+         * last line that is a JSON object (so leading or trailing warning lines are tolerated).
+         */
+        internal fun selfCheckResult(stdout: String): JsonObject? {
+            runCatching { Json.parseToJsonElement(stdout.trim()) as? JsonObject }.getOrNull()?.let { return it }
+            return stdout.lineSequence()
+                .map { it.trim() }
+                .filter { it.startsWith("{") && it.endsWith("}") }
+                .toList()
+                .asReversed()
+                .firstNotNullOfOrNull { line -> runCatching { Json.parseToJsonElement(line) as? JsonObject }.getOrNull() }
+        }
+
+        /** A cold Windows start under Defender and Smart App Control's cloud lookup takes far longer. */
+        internal fun selfCheckTimeoutMs(windows: Boolean): Long = if (windows) 60_000L else 20_000L
+
+        private fun logger() = com.intellij.openapi.diagnostic.Logger.getInstance(ManagedRuntimeInstaller::class.java)
+
+        internal const val SELF_CHECK_FLAG: String = "--self-check"
+
+        /** The self-check's stable `code` when Application Control blocked a bundled module in-process. */
+        internal const val APPLICATION_CONTROL_CODE: String = "application_control_blocked"
 
         /**
          * Shown when Windows refuses to start the agent. Repair and reinstall
@@ -506,28 +607,56 @@ class ManagedRuntimeInstaller(
         private val APPLICATION_CONTROL_ERRORS = setOf(4551, 4556, 4557, 4558, 4559)
         private val CREATE_PROCESS_ERROR = Regex("""CreateProcess error=(\d+)""")
 
+        /**
+         * What a blocked module looks like from inside Python on an English Windows:
+         * `DLL load failed while importing _rust: An Application Control policy has blocked this
+         * file.`, `[WinError 4551] ...`, or CPython's `DLL load failed with error code 4551 while
+         * importing ...` when the system has no text for the code. Other display languages
+         * translate the system text, so callers re-probe for the code ([WindowsLoadProbe]).
+         */
+        private val APPLICATION_CONTROL_TEXT =
+            Regex(
+                """Application Control policy|Smart App Control|WinError (?:4551|4556|4557|4558|4559)\b|""" +
+                    """DLL load failed with error code (?:4551|4556|4557|4558|4559)\b""",
+                RegexOption.IGNORE_CASE,
+            )
+
         internal fun isApplicationControlBlock(error: Throwable): Boolean =
             generateSequence(error) { it.cause }.take(8).any { cause ->
                 CREATE_PROCESS_ERROR.find(cause.message.orEmpty())
                     ?.groupValues?.get(1)?.toIntOrNull() in APPLICATION_CONTROL_ERRORS
             }
 
+        /** Whether the Win32 [code] is an Application Control (code integrity) refusal. */
+        internal fun isApplicationControlError(code: Int?): Boolean = code in APPLICATION_CONTROL_ERRORS
+
+        /** Whether process output reports an Application Control block. */
+        internal fun isApplicationControlText(text: String): Boolean = APPLICATION_CONTROL_TEXT.containsMatchIn(text)
+
         private const val SUPPORTED_MANIFEST_VERSION = "1"
         private const val SUPPORTED_MANAGED_PROTOCOL = "1"
         private const val SUPPORTED_RUNTIME_ID = "code4me-agent"
         const val MANIFEST_RESOURCE = "/code4me-runtime/manifest.json"
 
-        internal fun platformId(): String = when {
-            System.getProperty("os.name").startsWith("Windows", true) -> "windows"
-            System.getProperty("os.name").startsWith("Mac", true) -> "macos"
-            System.getProperty("os.name").startsWith("Linux", true) -> "linux"
+        internal fun platformId(): String = platformId(System.getProperty("os.name"))
+
+        internal fun platformId(osName: String?): String = when {
+            osName.orEmpty().startsWith("Windows", true) -> "windows"
+            osName.orEmpty().startsWith("Mac", true) -> "macos"
+            osName.orEmpty().startsWith("Linux", true) -> "linux"
             else -> "unsupported"
         }
 
-        internal fun architectureId(): String = when (System.getProperty("os.arch").lowercase()) {
-            "aarch64", "arm64" -> "arm64"
-            "amd64", "x86_64", "x64" -> "x64"
-            else -> "unsupported"
+        internal fun architectureId(): String = architectureId(System.getProperty("os.name"), System.getProperty("os.arch"))
+
+        /** Windows on Arm requests the x64 runtime ([runsX64Emulated]); other hosts keep their own. */
+        internal fun architectureId(osName: String?, osArch: String?): String = when {
+            runsX64Emulated(osName, osArch) -> "x64"
+            else -> when (osArch.orEmpty().lowercase()) {
+                "aarch64", "arm64" -> "arm64"
+                "amd64", "x86_64", "x64" -> "x64"
+                else -> "unsupported"
+            }
         }
 
         private val INSTALL_LOCKS = ConcurrentHashMap<String, ReentrantLock>()
@@ -540,6 +669,9 @@ class ManagedRuntimeInstaller(
             .connectTimeout(20, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).callTimeout(5, TimeUnit.MINUTES).build()
         private const val MAX_ARCHIVE_BYTES = 512L * 1024 * 1024
         private const val INSTALL_MARKER = ".code4me-runtime.sha256"
+        private const val REPAIR_INFIX = "-repair-"
+        private const val WINDOWS_REPAIR_INFIX = "-r-"
+        private const val AGENT_COMPONENT = "Code4Me agent"
         private const val MAX_ARCHIVE_ENTRIES = 50_000
         private const val MAX_EXTRACTED_BYTES = 2L * 1024 * 1024 * 1024
     }

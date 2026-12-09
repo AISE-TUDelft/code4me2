@@ -10,6 +10,7 @@ import com.intellij.openapi.project.Project
 import com.intellij.ide.plugins.PluginDetailsService
 import me.code4me.research.session.ResearchActivationResult
 import me.code4me.research.session.ResearchSessionService
+import me.code4me.research.session.StudyBlockReason
 import me.code4me.services.project.getProjectTokenService
 import me.code4me.services.app.AcpPreparationService
 import me.code4me.services.app.ProjectAcpPreparation
@@ -42,14 +43,24 @@ data class ParticipantSetupStatus(
 
 fun getParticipantAgentSetupService(): ParticipantAgentSetupService = service()
 
-/** Application-scoped participant setup. Third-party developer runtimes remain opt-in. */
+/**
+ * Application-scoped participant setup. Third-party developer runtimes remain opt-in.
+ *
+ * @param installer installs the bundled runtime (tests inject one).
+ * @param registerManagedAgent writes the direct "Code4Me Agent" ACP entry: executable, bridge
+ * directory and the runtime's launch arguments (tests inject a recorder).
+ */
 @Service
-class ParticipantAgentSetupService internal constructor(private val bridge: ManagedAuthBridge) : Disposable {
+class ParticipantAgentSetupService internal constructor(
+    private val bridge: ManagedAuthBridge,
+    private val installer: ManagedRuntimeInstaller = ManagedRuntimeInstaller(),
+    private val registerManagedAgent: (String, String, List<String>) -> Result<Unit> =
+        { executable, bridgeDirectory, launchArgs -> AcpManager.registerManagedAgent(executable, bridgeDirectory, launchArgs) },
+) : Disposable {
     constructor() : this(ManagedAuthBridge(Path.of(PathManager.getSystemPath(), "code4me", "bridges")))
 
     private val log = thisLogger()
     private val bridgeDirectory = Path.of(PathManager.getSystemPath(), "code4me", "bridges")
-    private val installer = ManagedRuntimeInstaller()
     @Volatile private var runtimeResult: RuntimeInstallResult? = null
     @Volatile private var lastStatus: ParticipantSetupStatus? = null
     private val projects = java.util.concurrent.ConcurrentHashMap.newKeySet<Project>()
@@ -119,7 +130,13 @@ class ParticipantAgentSetupService internal constructor(private val bridge: Mana
         runtimeResult = result
         val status = when (result) {
             is RuntimeInstallResult.Ready -> {
-                val selfCheckFailure = ManagedRuntimeInstaller.selfCheck(result.executable)
+                // Resolve the launch descriptor once: the self-check runs exactly the
+                // command the ACP entry will launch.
+                val launchArgs = runCatching { ManagedRuntimeInstaller.launchArgs(result.executable) }
+                val selfCheckFailure = launchArgs.fold(
+                    onSuccess = { ManagedRuntimeInstaller.selfCheck(listOf(result.executable.toString()) + it) },
+                    onFailure = { "The bundled Code4Me runtime could not start (${it.message ?: "unknown error"})." },
+                )
                 if (selfCheckFailure == ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED) {
                     return remember(ParticipantSetupStatus(ParticipantSetupStep.PREPARE_AGENT, selfCheckFailure))
                 }
@@ -133,10 +150,10 @@ class ParticipantAgentSetupService internal constructor(private val bridge: Mana
                     )
                 }
                 val registration = runCatching {
-                    AcpManager.registerManagedAgent(
+                    registerManagedAgent(
                         result.executable.toString(),
                         bridgeDirectory.toString(),
-                        ManagedRuntimeInstaller.launchArgs(result.executable),
+                        launchArgs.getOrThrow(),
                     ).getOrThrow()
                     // Do not issue grants until both the runtime and the ACP registry are ready.
                     bridge.register(project)
@@ -181,11 +198,13 @@ class ParticipantAgentSetupService internal constructor(private val bridge: Mana
                     )
                 }
             }
-            is RuntimeInstallResult.Failed -> ParticipantSetupStatus(
+            // Repair cannot fix what is not corrupted (for example a Windows install
+            // path that is too long), so only a repairable failure offers it.
+            is RuntimeInstallResult.Failed -> if (result.repairable) ParticipantSetupStatus(
                 ParticipantSetupStep.PREPARE_AGENT,
                 "${result.message} The bundled runtime is corrupted or incomplete.",
                 canRepair = true,
-            )
+            ) else ParticipantSetupStatus(ParticipantSetupStep.PREPARE_AGENT, result.message)
         }
         return remember(status)
     }
@@ -225,7 +244,7 @@ class ParticipantAgentSetupService internal constructor(private val bridge: Mana
         lastStatus?.let { return it }
         return when (val result = runtimeResult) {
             is RuntimeInstallResult.Ready -> ParticipantSetupStatus(ParticipantSetupStep.READY, "Code4Me Agent is ready.")
-            is RuntimeInstallResult.Failed -> ParticipantSetupStatus(ParticipantSetupStep.PREPARE_AGENT, result.message, true)
+            is RuntimeInstallResult.Failed -> ParticipantSetupStatus(ParticipantSetupStep.PREPARE_AGENT, result.message, result.repairable)
             is RuntimeInstallResult.Unavailable -> ParticipantSetupStatus(ParticipantSetupStep.PREPARE_AGENT, result.message)
             null -> ParticipantSetupStatus(ParticipantSetupStep.CHECK_SERVER, "Code4Me is signed in. Prepare the agent to continue.")
         }
@@ -252,6 +271,19 @@ class ParticipantAgentSetupService internal constructor(private val bridge: Mana
                 when (val result = runCatching { research.reactivateFromServer() }.getOrNull()) {
                     is ResearchActivationResult.Blocked if result.detail == ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED ->
                         return ParticipantSetupStatus(ParticipantSetupStep.PREPARE_AGENT, result.detail)
+                    // A preparation failure (the agent self-check, the research proxy
+                    // preflight, a Windows path that is too long) or a runtime that could
+                    // not start this time (a preflight timeout, a failed download) is not a
+                    // sign-in problem.
+                    is ResearchActivationResult.Blocked if result.reason == StudyBlockReason.PREPARATION_FAILED ||
+                        result.reason == StudyBlockReason.RUNTIME_UNAVAILABLE -> {
+                        val detail = result.detail ?: "The study's agent could not be prepared."
+                        return ParticipantSetupStatus(
+                            ParticipantSetupStep.PREPARE_AGENT,
+                            if (detail.contains("Prepare agent")) detail
+                            else "$detail Choose Prepare agent to retry, or contact study support.",
+                        )
+                    }
                     is ResearchActivationResult.Blocked ->
                         return ParticipantSetupStatus(
                             ParticipantSetupStep.CHECK_SERVER,

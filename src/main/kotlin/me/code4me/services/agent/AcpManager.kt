@@ -186,13 +186,7 @@ internal class AcpRegistryWriter(private val registryPath: java.nio.file.Path) {
         try {
             Files.writeString(temp, json.encodeToString(JsonObject.serializer(), updated))
             restrictToOwner(temp)
-            try {
-                Files.move(temp, registryPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-            } catch (
-                _: Exception,
-            ) {
-                Files.move(temp, registryPath, StandardCopyOption.REPLACE_EXISTING)
-            }
+            replaceRegistry(temp)
         } finally {
             Files.deleteIfExists(temp)
         }
@@ -299,13 +293,23 @@ internal class AcpRegistryWriter(private val registryPath: java.nio.file.Path) {
         try {
             Files.writeString(temp, json.encodeToString(JsonObject.serializer(), root))
             restrictToOwner(temp)
+            replaceRegistry(temp)
+        } finally {
+            Files.deleteIfExists(temp)
+        }
+    }
+
+    /**
+     * Move [temp] over the registry. On Windows the replace fails while AI Assistant or
+     * another reader holds `acp.json` open, so it is retried briefly ([LockedFileRetry]).
+     */
+    private fun replaceRegistry(temp: java.nio.file.Path) {
+        LockedFileRetry.run {
             try {
                 Files.move(temp, registryPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
             } catch (_: Exception) {
                 Files.move(temp, registryPath, StandardCopyOption.REPLACE_EXISTING)
             }
-        } finally {
-            Files.deleteIfExists(temp)
         }
     }
 

@@ -2,9 +2,11 @@ package me.code4me.research.proxy
 
 import me.code4me.services.agent.ManagedRuntimeInstaller
 import me.code4me.services.agent.RuntimeArtifact
+import me.code4me.services.agent.StandInExecutable
 import me.code4me.research.bootstrap.AgentReleaseRef
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayOutputStream
@@ -151,6 +153,55 @@ class PackagedAgentInstallerTest {
         assertFalse(Files.exists(installRoot.resolve("code4me-agent/9.9.9-${sha256(zip).take(12)}")))
     }
 
+    @Test
+    fun `a runtime with a launch descriptor runs as the executable then its arguments then --managed`() {
+        val installRoot = Files.createTempDirectory("packaged-agent-descriptor")
+        val zip = agentArchive(descriptor = """{"schema_version":1,"args":["-I","-B","-X","utf8","-m","code4me2_agent"]}""")
+        val seam = seam(installRoot, artifact(zip, hostPlatform, hostArchitecture), zip)
+
+        val ready = seam.prepare(release(zip), { _, _ -> }, { true }) as PackagedAgentInstall.Ready
+
+        val executable = installRoot.resolve("code4me-agent/9.9.9-${sha256(zip).take(12)}/code4me2-agent")
+        assertEquals(
+            listOf(executable.toString(), "-I", "-B", "-X", "utf8", "-m", "code4me2_agent", "--managed"),
+            ready.argv,
+        )
+        assertEquals(sha256("agent-binary".toByteArray()), ready.digest, "the digest pins the launcher itself")
+    }
+
+    @Test
+    fun `an invalid launch descriptor blocks preparation`() {
+        val installRoot = Files.createTempDirectory("packaged-agent-bad-descriptor")
+        val zip = agentArchive(descriptor = """{"schema_version":"1","args":["-I"]}""")
+        val seam = seam(installRoot, artifact(zip, hostPlatform, hostArchitecture), zip)
+
+        val result = seam.prepare(release(zip), { _, _ -> }, { true })
+
+        assertTrue(result is PackagedAgentInstall.Blocked, result.toString())
+        assertTrue((result as PackagedAgentInstall.Blocked).detail.contains("launch descriptor is invalid"), result.detail)
+    }
+
+    @Test
+    fun `validate self-checks the prepared launch command without reading the descriptor again`() {
+        val directory = Files.createTempDirectory("packaged-agent-validate")
+        val executable = StandInExecutable.expectingArgs(
+            directory, "code4me2-agent", listOf("-I", "-B", "-m", "code4me2_agent", "--self-check"), """{"runtime_version":"9.9.9"}""",
+        )
+        // No descriptor beside the executable: re-reading it would drop the arguments.
+        val ready = PackagedAgentInstall.Ready(
+            argv = listOf(executable.toString(), "-I", "-B", "-m", "code4me2_agent", "--managed"),
+            digest = "0".repeat(64),
+            artifact = RuntimeArtifact("code4me-agent", "9.9.9", hostPlatform, hostArchitecture, "a.zip", "0".repeat(64), "code4me2-agent", "1"),
+        )
+        val installer = ProductionPackagedAgentInstaller { error("validate must not install") }
+
+        assertNull(installer.validate(ready))
+        assertEquals(
+            "The installed agent version does not match the study release.",
+            installer.validate(ready.copy(artifact = ready.artifact!!.copy(version = "1.0.0"))),
+        )
+    }
+
     // ------------------------------------------------------------------
     // Fixtures
     // ------------------------------------------------------------------
@@ -203,8 +254,8 @@ class PackagedAgentInstallerTest {
         """{"manifest_version":1,"runtime_version":"9.9.9","managed_protocol_version":"1",""" +
             """"artifacts":[$artifactJson]}"""
 
-    /** A real in-memory onedir-shaped ZIP: executable plus its dependency tree. */
-    private fun agentArchive(): ByteArray =
+    /** A real in-memory onedir-shaped ZIP: executable plus its dependency tree (and an optional launch descriptor). */
+    private fun agentArchive(descriptor: String? = null): ByteArray =
         ByteArrayOutputStream().also { output ->
             ZipOutputStream(output).use { zip ->
                 zip.putNextEntry(ZipEntry("code4me2-agent"))
@@ -213,6 +264,11 @@ class PackagedAgentInstallerTest {
                 zip.putNextEntry(ZipEntry("_internal/data.bin"))
                 zip.write("dependency-payload".toByteArray())
                 zip.closeEntry()
+                if (descriptor != null) {
+                    zip.putNextEntry(ZipEntry(ManagedRuntimeInstaller.LAUNCH_DESCRIPTOR))
+                    zip.write(descriptor.toByteArray())
+                    zip.closeEntry()
+                }
             }
         }.toByteArray()
 

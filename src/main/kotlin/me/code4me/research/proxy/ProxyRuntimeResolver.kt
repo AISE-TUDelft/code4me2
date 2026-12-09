@@ -11,6 +11,7 @@ import me.code4me.research.proxy.ProxyRuntimeErrorCode.EXTRACTION_FAILED
 import me.code4me.research.proxy.ProxyRuntimeErrorCode.MALFORMED_MANIFEST
 import me.code4me.research.proxy.ProxyRuntimeErrorCode.NOT_SELF_CONTAINED
 import me.code4me.research.proxy.ProxyRuntimeErrorCode.PATH_ESCAPE
+import me.code4me.research.proxy.ProxyRuntimeErrorCode.PATH_TOO_LONG
 import me.code4me.research.proxy.ProxyRuntimeErrorCode.UNSUPPORTED_PLATFORM
 import me.code4me.research.runtime.ContentHasher
 import me.code4me.research.runtime.PathResolution
@@ -22,15 +23,22 @@ import me.code4me.research.runtime.VerificationResult
 import me.code4me.research.runtime.isLowercaseSha256
 import me.code4me.research.runtime.pathSafety
 import me.code4me.research.runtime.stringKeyedMap
+import me.code4me.services.agent.LockedFileRetry
+import me.code4me.services.agent.WindowsPathLimit
+import me.code4me.services.agent.runsX64Emulated
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFilePermission
 import java.security.DigestInputStream
 import java.security.MessageDigest
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Resolution of the **packaged** research proxy runtime (Issue 11 / Issue 08).
@@ -53,7 +61,15 @@ import java.security.MessageDigest
  * - every declared file must stay inside the runtime root (no absolute paths,
  *   `..`, or symlink escapes) and match its size/SHA-256;
  * - cache extraction is idempotent (a verified cache is reused) and atomic
- *   (extract to a temp dir, then move into place);
+ *   (extract to a temp dir, then move into place); a cache with a missing,
+ *   resized, changed or undeclared file is not trusted: a verified copy beside it
+ *   (`<name>-r-<8 hex>`) is used, extracted when there is none, and the damaged
+ *   copy is left in place, because a proxy another project window started from it
+ *   may still load files from it;
+ * - on Windows the cache directory name is a 16-hex prefix of the manifest
+ *   digest (the full digest is in its marker and every file is verified), and
+ *   a tree whose longest path reaches [WindowsPathLimit.MAX_PATH_LENGTH] fails
+ *   with [ProxyRuntimeErrorCode.PATH_TOO_LONG];
  * - a non-self-contained platform is refused with `NOT_SELF_CONTAINED` unless an
  *   explicit development interpreter is configured *and* dev mode is enabled.
  *
@@ -85,6 +101,9 @@ enum class ProxyRuntimeErrorCode {
 
     /** A bundled file could not be materialized into the runtime cache. */
     EXTRACTION_FAILED,
+
+    /** Windows could not load the extracted proxy from this deep a folder. */
+    PATH_TOO_LONG,
 }
 
 /** One typed resolution failure. */
@@ -112,6 +131,8 @@ sealed interface ProxyRuntimeResolution {
  * @property proxyDigest 64-lowercase-hex SHA-256 of the proxy executable.
  * @property selfContained true only when no host interpreter/runtime is needed.
  * @property development true only for an explicitly-enabled dev (source) runtime.
+ * @property bundleDigest SHA-256 of the proxy manifest the bundle was resolved
+ * from; it identifies the whole bundle (for example a cached preflight verdict).
  */
 data class ResolvedProxyRuntime(
     val runtimeRoot: Path,
@@ -119,6 +140,7 @@ data class ResolvedProxyRuntime(
     val proxyDigest: String,
     val selfContained: Boolean = true,
     val development: Boolean = false,
+    val bundleDigest: String? = null,
 )
 
 /** Explicit, opt-in development-runtime configuration (never a production fallback). */
@@ -162,12 +184,21 @@ object HostPlatform {
         }
     }
 
-    fun arch(): String =
-        when (System.getProperty("os.arch").orEmpty().lowercase()) {
+    fun arch(): String = arch(System.getProperty("os.name"), System.getProperty("os.arch"))
+
+    /** Windows on Arm selects the `windows-x64` proxy, which runs under emulation (D5). */
+    fun arch(
+        osName: String?,
+        osArch: String?,
+    ): String {
+        val raw = osArch.orEmpty().lowercase()
+        if (runsX64Emulated(osName, raw)) return "x64"
+        return when (raw) {
             "aarch64", "arm64" -> "aarch64"
             "amd64", "x86_64", "x64" -> "x64"
-            else -> System.getProperty("os.arch").orEmpty().lowercase()
+            else -> raw
         }
+    }
 
     fun triple(): PlatformTriple = PlatformTriple(os(), arch())
 }
@@ -270,7 +301,7 @@ class PackagedProxyRuntimeResolver(
                 return fail(MALFORMED_MANIFEST, exception.message ?: "malformed proxy manifest")
             }
 
-        val root: Path =
+        var root: Path =
             if (explodedRuntimeRoot != null) {
                 explodedRuntimeRoot
             } else {
@@ -282,7 +313,31 @@ class PackagedProxyRuntimeResolver(
 
         val effective = bundle
 
-        verifyBundle(root, effective)?.let { return ProxyRuntimeResolution.Failed(it) }
+        var verification = verifyBundle(root, effective)
+        if (verification != null && explodedRuntimeRoot == null) {
+            // A cached file kept its size but changed. Use (or extract) a verified copy
+            // beside it; the damaged copy stays for any proxy still running from it.
+            val rejected: MutableSet<Path> = mutableSetOf(root)
+            while (verification != null && rejected.size <= MAX_REJECTED_CACHES) {
+                root =
+                    when (val again = materialize(manifestBytes, bundle, rejected)) {
+                        is Materialized.Ready -> again.root
+                        is Materialized.Failed -> return ProxyRuntimeResolution.Failed(again.error)
+                    }
+                verification = verifyBundle(root, effective)
+                rejected.add(root)
+            }
+        }
+        verification?.let { return ProxyRuntimeResolution.Failed(it) }
+        if (explodedRuntimeRoot == null && os == WINDOWS) {
+            val tooLong =
+                try {
+                    WindowsPathLimit.problem(root, PROXY_COMPONENT)
+                } catch (exception: Exception) {
+                    return fail(EXTRACTION_FAILED, "the extracted runtime cache could not be measured: ${exception.message}")
+                }
+            if (tooLong != null) return fail(PATH_TOO_LONG, tooLong)
+        }
 
         val development = !effective.selfContained
         val interpreter = devRuntime.interpreter?.takeIf { it.isNotBlank() }
@@ -317,6 +372,7 @@ class PackagedProxyRuntimeResolver(
                 proxyDigest = proxyEntry.sha256,
                 selfContained = effective.selfContained,
                 development = development,
+                bundleDigest = sha256Hex(manifestBytes),
             ),
         )
     }
@@ -418,9 +474,22 @@ class PackagedProxyRuntimeResolver(
     // Classpath extraction
     // ------------------------------------------------------------------
 
+    /**
+     * Extract the bundle into `<cacheRoot>/<name>` and return it once verified.
+     *
+     * The first verified copy is reused: `<name>` itself, else a repair copy
+     * `<name>-r-<8 hex>` beside it, skipping the [rejected] roots (their digests did not
+     * match). When none verifies (missing, resized or undeclared files, a wrong marker),
+     * a fresh extraction is committed as `<name>`, or as a new repair copy when `<name>`
+     * exists. An existing copy is never moved or deleted: on macOS and Linux that would
+     * succeed even while a proxy another project window started from it is running, and
+     * that proxy would lose the files it loads later. Extractions within this IDE are
+     * serialized per directory, and a concurrent winner from another IDE process is reused.
+     */
     private fun materialize(
         manifestBytes: ByteArray,
         bundle: BundleSpec,
+        rejected: Set<Path> = emptySet(),
     ): Materialized {
         val root =
             cacheRoot ?: return Materialized.Failed(
@@ -435,12 +504,43 @@ class PackagedProxyRuntimeResolver(
                 )
             }
         val manifestDigest = sha256Hex(manifestBytes)
-        val cacheDir = normalizedRoot.resolve(manifestDigest).normalize()
-        if (!cacheDir.startsWith(normalizedRoot)) {
+        val cacheDir = normalizedRoot.resolve(cacheDirectoryName(manifestDigest)).normalize()
+        if (!cacheDir.startsWith(normalizedRoot) || cacheDir == normalizedRoot) {
             return Materialized.Failed(ProxyRuntimeError(PATH_ESCAPE, "the runtime cache directory escapes the cache root"))
         }
-        if (isCacheVerified(cacheDir, manifestDigest, bundle)) return Materialized.Ready(cacheDir)
+        synchronized(MATERIALIZE_LOCKS.computeIfAbsent(cacheDir.toString()) { Any() }) {
+            for (candidate in cacheCandidates(normalizedRoot, cacheDir)) {
+                if (candidate !in rejected && isCacheVerified(candidate, manifestDigest, bundle)) {
+                    return Materialized.Ready(candidate)
+                }
+            }
+            return extractAndCommit(normalizedRoot, cacheDir, manifestDigest, bundle)
+        }
+    }
 
+    /** `<name>` first, then its repair copies `<name>-r-*` in name order. */
+    private fun cacheCandidates(
+        normalizedRoot: Path,
+        cacheDir: Path,
+    ): List<Path> {
+        val prefix = cacheDir.fileName.toString() + REPAIR_INFIX
+        val repairs =
+            try {
+                Files.list(normalizedRoot).use { entries ->
+                    entries.filter { it.fileName.toString().startsWith(prefix) }.sorted().toList()
+                }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        return listOf(cacheDir) + repairs
+    }
+
+    private fun extractAndCommit(
+        normalizedRoot: Path,
+        cacheDir: Path,
+        manifestDigest: String,
+        bundle: BundleSpec,
+    ): Materialized {
         val temp =
             try {
                 Files.createDirectories(normalizedRoot)
@@ -495,38 +595,87 @@ class PackagedProxyRuntimeResolver(
             } catch (exception: Exception) {
                 return Materialized.Failed(ProxyRuntimeError(EXTRACTION_FAILED, "could not write the cache marker: ${exception.message}"))
             }
-            try {
-                Files.move(temp, cacheDir, StandardCopyOption.ATOMIC_MOVE)
-            } catch (_: Exception) {
-                if (Files.exists(cacheDir) && isCacheVerified(cacheDir, manifestDigest, bundle)) {
-                    // Another process won the race with a verified cache; reuse it.
-                } else {
-                    try {
-                        Files.move(temp, cacheDir)
-                    } catch (exception: Exception) {
-                        return Materialized.Failed(
-                            ProxyRuntimeError(EXTRACTION_FAILED, "the runtime cache could not be committed: ${exception.message}"),
-                        )
-                    }
+            val committed =
+                when (val result = commit(temp, cacheDir, normalizedRoot, manifestDigest, bundle)) {
+                    is Materialized.Ready -> result.root
+                    is Materialized.Failed -> return result
                 }
+            return if (isCacheVerified(committed, manifestDigest, bundle)) {
+                Materialized.Ready(committed)
+            } else {
+                Materialized.Failed(ProxyRuntimeError(EXTRACTION_FAILED, "the extracted runtime cache could not be verified"))
             }
         } finally {
             if (Files.exists(temp)) runCatching { deleteRecursively(temp) }
         }
-        return if (isCacheVerified(cacheDir, manifestDigest, bundle)) {
-            Materialized.Ready(cacheDir)
-        } else {
-            Materialized.Failed(ProxyRuntimeError(EXTRACTION_FAILED, "the extracted runtime cache could not be verified"))
+    }
+
+    /**
+     * Move the verified extraction [temp] into place: as [cacheDir] when that does not exist
+     * (or as the copy another IDE process committed there first), otherwise as a new repair
+     * copy beside it. Nothing that exists is moved, replaced or deleted.
+     */
+    private fun commit(
+        temp: Path,
+        cacheDir: Path,
+        normalizedRoot: Path,
+        manifestDigest: String,
+        bundle: BundleSpec,
+    ): Materialized {
+        if (!Files.exists(cacheDir, LinkOption.NOFOLLOW_LINKS)) {
+            try {
+                moveDirectory(temp, cacheDir)
+                return Materialized.Ready(cacheDir)
+            } catch (exception: Exception) {
+                if (!Files.exists(cacheDir, LinkOption.NOFOLLOW_LINKS)) {
+                    return Materialized.Failed(
+                        ProxyRuntimeError(EXTRACTION_FAILED, "the runtime cache could not be committed: ${exception.message}"),
+                    )
+                }
+                // Another IDE process committed the same bundle first; reuse it if it verifies.
+                if (isCacheVerified(cacheDir, manifestDigest, bundle)) return Materialized.Ready(cacheDir)
+            }
+        }
+        val repair =
+            normalizedRoot.resolve(cacheDir.fileName.toString() + REPAIR_INFIX + UUID.randomUUID().toString().take(REPAIR_SUFFIX_LENGTH))
+        return try {
+            moveDirectory(temp, repair)
+            Materialized.Ready(repair)
+        } catch (exception: Exception) {
+            Materialized.Failed(ProxyRuntimeError(EXTRACTION_FAILED, "the runtime cache could not be committed: ${exception.message}"))
         }
     }
 
+    /** Rename a directory in the same parent; Windows may refuse while Defender scans it. */
+    private fun moveDirectory(
+        source: Path,
+        target: Path,
+    ) {
+        LockedFileRetry.run {
+            try {
+                Files.move(source, target, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: AtomicMoveNotSupportedException) {
+                Files.move(source, target)
+            }
+        }
+    }
+
+    /**
+     * A cache is trusted only when its marker records [manifestDigest], every declared
+     * file is a regular file of the declared size, and nothing else is there: no
+     * undeclared file (for example a planted `telemetry-acp-proxy._pth`, read before
+     * `python313._pth`, or a `lib/<pkg>` folder shadowing `lib.zip`), no link and no
+     * directory that holds no declared file (D4, as the agent installer checks).
+     * Callers verify every digest afterwards.
+     */
     private fun isCacheVerified(
         cacheDir: Path,
         manifestDigest: String,
         bundle: BundleSpec,
     ): Boolean {
+        if (Files.isSymbolicLink(cacheDir) || !Files.isDirectory(cacheDir, LinkOption.NOFOLLOW_LINKS)) return false
         val marker = cacheDir.resolve(MARKER_FILE)
-        if (!Files.isRegularFile(marker)) return false
+        if (!Files.isRegularFile(marker, LinkOption.NOFOLLOW_LINKS)) return false
         val recorded =
             try {
                 Files.readString(marker).trim()
@@ -536,11 +685,51 @@ class PackagedProxyRuntimeResolver(
         if (recorded != manifestDigest) return false
         for (file in allFiles(bundle)) {
             val path = containedPath(cacheDir, file.path) ?: return false
-            if (!Files.isRegularFile(path)) return false
-            if (Files.size(path) != file.size) return false
+            if (!Files.isRegularFile(path, LinkOption.NOFOLLOW_LINKS)) return false
+            try {
+                if (Files.size(path) != file.size) return false
+            } catch (_: Exception) {
+                return false
+            }
         }
-        return true
+        return containsOnlyDeclaredEntries(cacheDir, bundle)
     }
+
+    private fun containsOnlyDeclaredEntries(
+        cacheDir: Path,
+        bundle: BundleSpec,
+    ): Boolean {
+        val declaredFiles = allFiles(bundle).mapTo(HashSet()) { it.path } + MARKER_FILE
+        val declaredDirectories = HashSet<String>()
+        for (path in declaredFiles) {
+            var separator = path.lastIndexOf('/')
+            while (separator > 0) {
+                declaredDirectories += path.substring(0, separator)
+                separator = path.lastIndexOf('/', separator - 1)
+            }
+        }
+        return try {
+            Files.walk(cacheDir).use { entries ->
+                entries.allMatch { entry ->
+                    if (entry == cacheDir) return@allMatch true
+                    val relative = cacheDir.relativize(entry).toString().replace('\\', '/')
+                    when {
+                        Files.isSymbolicLink(entry) -> false
+                        // A development source runtime is run by a host interpreter, which
+                        // writes bytecode caches beside the sources it imports.
+                        !bundle.selfContained && relative.split('/').contains("__pycache__") -> true
+                        Files.isDirectory(entry, LinkOption.NOFOLLOW_LINKS) -> relative in declaredDirectories
+                        else -> relative in declaredFiles
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun cacheDirectoryName(manifestDigest: String): String =
+        if (os == WINDOWS) manifestDigest.take(WINDOWS_CACHE_NAME_LENGTH) else manifestDigest
 
     private fun copyAndVerify(
         source: InputStream,
@@ -665,6 +854,25 @@ class PackagedProxyRuntimeResolver(
 
         private const val MARKER_FILE = ".code4me-verified"
         private const val PLACEHOLDER_DIGEST = "0000000000000000000000000000000000000000000000000000000000000000"
+        private const val WINDOWS = "windows"
+        private const val PROXY_COMPONENT = "Code4Me research proxy"
+
+        /**
+         * Windows cache directory name length: a 16-hex (64-bit) prefix of the manifest
+         * digest. It only has to avoid accidental collisions between this plugin's own
+         * bundles; the marker records the full digest and every file is verified.
+         */
+        internal const val WINDOWS_CACHE_NAME_LENGTH: Int = 16
+
+        /** One extraction at a time per cache directory within this IDE process. */
+        private val MATERIALIZE_LOCKS = ConcurrentHashMap<String, Any>()
+
+        /** A repair copy is `<name>-r-<8 hex>`, short enough for the Windows path budget. */
+        internal const val REPAIR_INFIX: String = "-r-"
+        private const val REPAIR_SUFFIX_LENGTH = 8
+
+        /** How many damaged copies one resolution steps past before it gives up. */
+        private const val MAX_REJECTED_CACHES = 3
 
         /** Default extraction cache: `<system>/code4me/research-runtime`. */
         fun defaultCacheRoot(): Path? =

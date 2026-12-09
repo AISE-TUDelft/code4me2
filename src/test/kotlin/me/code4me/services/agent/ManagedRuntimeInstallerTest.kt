@@ -557,18 +557,247 @@ class ManagedRuntimeInstallerTest {
 
     @Test
     fun `the self-check passes the launch descriptor arguments before its own flag`() {
-        Assumptions.assumeFalse(System.getProperty("os.name").startsWith("Windows"), "uses a POSIX shell script")
+        // A POSIX shell script, or a .cmd stand-in on Windows: the same check runs on both.
         val root = Files.createTempDirectory("runtime-embedded")
-        val executable = root.resolve("code4me2-agent")
-        Files.writeString(
-            executable,
-            "#!/bin/sh\n[ \"$*\" = \"-I -B -m code4me2_agent --self-check\" ] || exit 7\necho '{\"runtime_version\":\"9.9.9\"}'\n",
+        val executable = StandInExecutable.expectingArgs(
+            root, "code4me2-agent", listOf("-I", "-B", "-m", "code4me2_agent", "--self-check"), """{"runtime_version":"9.9.9"}""",
         )
-        executable.toFile().setExecutable(true)
         Files.writeString(root.resolve(ManagedRuntimeInstaller.LAUNCH_DESCRIPTOR), """{"schema_version":1,"args":["-I","-B","-m","code4me2_agent"]}""")
 
         assertEquals(listOf("-I", "-B", "-m", "code4me2_agent"), ManagedRuntimeInstaller.launchArgs(executable))
         assertNull(ManagedRuntimeInstaller.selfCheck(executable, "9.9.9"))
+    }
+
+    @Test
+    fun `the self-check parses stdout only and tolerates warning lines around its JSON`() {
+        val root = Files.createTempDirectory("runtime-self-check-noise")
+        val executable = StandInExecutable.write(
+            root, "code4me2-agent",
+            posix = """
+                echo 'DeprecationWarning: something is deprecated' >&2
+                echo '{"runtime_version":"0.0.0-stderr"}' >&2
+                echo 'note: warming caches'
+                echo '{"runtime_version":"9.9.9","status":"ok"}'
+                echo 'bye'
+            """,
+            windows = """
+                echo DeprecationWarning: something is deprecated 1>&2
+                echo {"runtime_version":"0.0.0-stderr"} 1>&2
+                echo note: warming caches
+                echo {"runtime_version":"9.9.9","status":"ok"}
+                echo bye
+            """,
+        )
+
+        assertNull(ManagedRuntimeInstaller.selfCheck(listOf(executable.toString()), "9.9.9"))
+        assertEquals(
+            "The installed agent version does not match the study release.",
+            ManagedRuntimeInstaller.selfCheck(listOf(executable.toString()), "1.0.0"),
+        )
+    }
+
+    @Test
+    fun `a self-check that writes far more than a pipe buffer to stderr still finishes`() {
+        val root = Files.createTempDirectory("runtime-self-check-chatty")
+        val executable = StandInExecutable.write(
+            root, "code4me2-agent",
+            posix = """
+                i=0
+                while [ ${'$'}i -lt 2000 ]; do echo "warning line ${'$'}i padding padding padding padding" >&2; i=${'$'}((i+1)); done
+                echo '{"runtime_version":"9.9.9"}'
+            """,
+            windows = """
+                for /L %%i in (1,1,2000) do echo warning line %%i padding padding padding padding 1>&2
+                echo {"runtime_version":"9.9.9"}
+            """,
+        )
+
+        assertNull(ManagedRuntimeInstaller.selfCheck(listOf(executable.toString()), "9.9.9", timeoutMs = 60_000))
+    }
+
+    @Test
+    fun `the self-check's application control code maps to the clear message without repair advice`() {
+        val root = Files.createTempDirectory("runtime-self-check-blocked")
+        val executable = StandInExecutable.write(
+            root, "code4me2-agent",
+            posix = """
+                echo 'warning: loading native modules'
+                echo '{"code":"application_control_blocked","dependencies":"blocked: cryptography.hazmat.bindings._rust","status":"failed"}'
+                exit 1
+            """,
+            windows = """
+                echo warning: loading native modules
+                echo {"code":"application_control_blocked","dependencies":"blocked: cryptography.hazmat.bindings._rust","status":"failed"}
+                exit /b 1
+            """,
+        )
+
+        val failure = ManagedRuntimeInstaller.selfCheck(listOf(executable.toString()), "9.9.9")
+
+        assertEquals(ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED, failure)
+        assertFalse(failure!!.contains("Repair agent") || failure.contains("Sign in again"), failure)
+    }
+
+    @Test
+    fun `an application control block reported by Python on stderr maps to the clear message`() {
+        val root = Files.createTempDirectory("runtime-self-check-dll-blocked")
+        val executable = StandInExecutable.write(
+            root, "code4me2-agent",
+            posix = """
+                echo 'Traceback (most recent call last):' >&2
+                echo 'ImportError: DLL load failed while importing _rust: An Application Control policy has blocked this file.' >&2
+                exit 1
+            """,
+            windows = """
+                echo Traceback (most recent call last): 1>&2
+                echo ImportError: DLL load failed while importing _rust: An Application Control policy has blocked this file. 1>&2
+                exit /b 1
+            """,
+        )
+
+        assertEquals(ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED, ManagedRuntimeInstaller.selfCheck(listOf(executable.toString())))
+    }
+
+    @Test
+    fun `an ordinary self-check failure keeps its detail and is not an application control block`() {
+        val root = Files.createTempDirectory("runtime-self-check-failed")
+        val executable = StandInExecutable.write(
+            root, "code4me2-agent",
+            posix = """
+                echo '{"dependencies":"missing: openai","status":"failed"}'
+                exit 1
+            """,
+            windows = """
+                echo {"dependencies":"missing: openai","status":"failed"}
+                exit /b 1
+            """,
+        )
+
+        val failure = ManagedRuntimeInstaller.selfCheck(listOf(executable.toString()), "9.9.9")!!
+
+        assertTrue(failure.startsWith("The bundled Code4Me runtime self-check failed"), failure)
+        assertTrue(failure.contains("missing: openai"), failure)
+        assertFalse(failure == ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED)
+    }
+
+    @Test
+    fun `self-check verdicts map application control codes and texts and nothing else`() {
+        val blocked = ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED
+        assertEquals(blocked, ManagedRuntimeInstaller.selfCheckVerdict(1, """{"code":"application_control_blocked"}""", "", null))
+        assertEquals(blocked, ManagedRuntimeInstaller.selfCheckVerdict(1, """{"dependencies":"failed: [WinError 4551] blocked","status":"failed"}""", "", null))
+        assertEquals(blocked, ManagedRuntimeInstaller.selfCheckVerdict(1, "", "OSError: [WinError 4556] reputation", null))
+        assertEquals(blocked, ManagedRuntimeInstaller.selfCheckVerdict(1, "", "An Application Control policy has blocked this file.", null))
+        assertTrue(ManagedRuntimeInstaller.selfCheckVerdict(1, "", "[WinError 2] The system cannot find the file specified", null)!!
+            .startsWith("The bundled Code4Me runtime self-check failed"))
+        assertTrue(ManagedRuntimeInstaller.selfCheckVerdict(1, "", "error 4551 without the Windows prefix", null) != blocked)
+        assertNull(ManagedRuntimeInstaller.selfCheckVerdict(0, "noise\n{\"runtime_version\":\"1.2.3\"}\nmore noise", "", "1.2.3"))
+        assertEquals(
+            "The bundled Code4Me runtime self-check returned no result.",
+            ManagedRuntimeInstaller.selfCheckVerdict(0, "not json at all", "", "1.2.3"),
+        )
+        assertNull(ManagedRuntimeInstaller.selfCheckVerdict(0, "not json at all", "", null))
+    }
+
+    @Test
+    fun `the self-check waits longer for a cold Windows start than elsewhere`() {
+        assertEquals(60_000L, ManagedRuntimeInstaller.selfCheckTimeoutMs(windows = true))
+        assertEquals(20_000L, ManagedRuntimeInstaller.selfCheckTimeoutMs(windows = false))
+    }
+
+    @Test
+    fun `a launch descriptor must declare schema version 1 as a JSON number`() {
+        val root = Files.createTempDirectory("runtime-descriptor-schema")
+        val executable = root.resolve("code4me2-agent.exe")
+        Files.writeString(executable, "")
+        for (document in listOf(
+            """{"schema_version":"1","args":["-I"]}""", """{"schema_version":1.5,"args":["-I"]}""",
+            """{"schema_version":null,"args":["-I"]}""", """{"schema_version":true,"args":["-I"]}""",
+        )) {
+            Files.writeString(root.resolve(ManagedRuntimeInstaller.LAUNCH_DESCRIPTOR), document)
+            assertThrows(IllegalArgumentException::class.java, { ManagedRuntimeInstaller.launchArgs(executable) }, document)
+        }
+        Files.writeString(root.resolve(ManagedRuntimeInstaller.LAUNCH_DESCRIPTOR), """{"schema_version":1,"args":["-I"]}""")
+        assertEquals(listOf("-I"), ManagedRuntimeInstaller.launchArgs(executable))
+    }
+
+    @Test
+    fun `a Windows on Arm host requests the x64 runtime while other hosts keep their own`() {
+        assertEquals("x64", ManagedRuntimeInstaller.architectureId("Windows 11", "aarch64"))
+        assertEquals("x64", ManagedRuntimeInstaller.architectureId("Windows 11", "ARM64"))
+        assertEquals("x64", ManagedRuntimeInstaller.architectureId("Windows 11", "amd64"))
+        assertEquals("arm64", ManagedRuntimeInstaller.architectureId("Mac OS X", "aarch64"))
+        assertEquals("arm64", ManagedRuntimeInstaller.architectureId("Linux", "aarch64"))
+        assertEquals("x64", ManagedRuntimeInstaller.architectureId("Linux", "amd64"))
+        assertEquals("unsupported", ManagedRuntimeInstaller.architectureId("Windows 11", "x86"))
+        assertEquals("windows", ManagedRuntimeInstaller.platformId("Windows 11"))
+    }
+
+    @Test
+    fun `a Windows install whose longest path reaches the limit fails clearly and installs nothing`() {
+        val zip = archive("agent", "deep")
+        val recipe = manifest("agent", sha256(zip))
+        val shallow = Files.createTempDirectory("deep-runtime")
+        // Pad the install root so the installed executable lands just past the limit.
+        val padding = WindowsPathLimit.MAX_PATH_LENGTH - shallow.toAbsolutePath().toString().length
+        val root = shallow.resolve("p".repeat(maxOf(1, minOf(200, padding))))
+        Files.createDirectories(root)
+        fun installer(windows: Boolean) = ManagedRuntimeInstaller(root, windows = windows) { path ->
+            if (path == ManagedRuntimeInstaller.MANIFEST_RESOURCE) recipe.byteInputStream() else zip.inputStream()
+        }
+
+        val result = installer(windows = true).ensureInstalled()
+
+        assertTrue(result is RuntimeInstallResult.Failed, result.toString())
+        val failure = result as RuntimeInstallResult.Failed
+        assertFalse(failure.repairable, "Repair cannot shorten the install path")
+        assertFalse(failure.retryable)
+        assertTrue(failure.message.contains("IDE system directory is too deep"), failure.message)
+        assertTrue(failure.message.contains(root.resolve("code4me-agent").toAbsolutePath().toString()), failure.message)
+        assertTrue(Regex("""path of \d{3,} characters""").containsMatchIn(failure.message), failure.message)
+        assertFalse(Files.exists(root.resolve("code4me-agent/test-${sha256(zip).take(12)}")), "nothing may be installed")
+
+        // macOS and Linux have no such limit: the same layout installs there.
+        assertTrue(installer(windows = false).ensureInstalled() is RuntimeInstallResult.Ready)
+        // A cached install that is too deep for Windows is refused the same way.
+        assertTrue(installer(windows = true).ensureInstalled() is RuntimeInstallResult.Failed)
+    }
+
+    @Test
+    fun `the Windows path guard measures the installed location of a staged tree`() {
+        val staged = Files.createTempDirectory("staged-tree")
+        Files.createDirectories(staged.resolve("lib/pkg"))
+        Files.writeString(staged.resolve("lib/pkg/module.pyd"), "x")
+        Files.writeString(staged.resolve("short"), "x")
+        val installed = Path.of(staged.toAbsolutePath().toString() + "-installed")
+
+        val longest = WindowsPathLimit.longest(staged, installed)!!
+
+        assertEquals(installed.resolve("lib/pkg/module.pyd").toString(), longest.path)
+        assertEquals(longest.path.length, longest.length)
+        assertNull(WindowsPathLimit.problem(staged, "test", installedAt = installed, limit = longest.length + 1))
+        val message = WindowsPathLimit.problem(staged, "test", installedAt = installed, limit = longest.length)!!
+        assertTrue(message.contains(longest.path) && message.contains("${longest.length} characters"), message)
+    }
+
+    @Test
+    fun `a Windows repair installs into a short directory and is reused`() {
+        val root = Files.createTempDirectory("windows-repair-name")
+        val zip = archive("agent", "original")
+        val recipe = manifest("agent", sha256(zip))
+        val installer = ManagedRuntimeInstaller(root, windows = true) { path ->
+            if (path == ManagedRuntimeInstaller.MANIFEST_RESOURCE) recipe.byteInputStream() else zip.inputStream()
+        }
+        val original = installer.ensureInstalled() as RuntimeInstallResult.Ready
+        Files.writeString(original.executable, "corrupted")
+
+        val repaired = installer.ensureInstalled() as RuntimeInstallResult.Ready
+        val reused = installer.ensureInstalled() as RuntimeInstallResult.Ready
+
+        val base = original.executable.parent.fileName.toString()
+        assertTrue(Regex("""${Regex.escape(base)}-r-[0-9a-f]{8}""").matches(repaired.executable.parent.fileName.toString()),
+            repaired.executable.parent.fileName.toString())
+        assertEquals("original", Files.readString(repaired.executable))
+        assertEquals(repaired.executable, reused.executable)
     }
 
     @Test
