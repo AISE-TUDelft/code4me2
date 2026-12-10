@@ -541,8 +541,17 @@ class ManagedRuntimeInstaller(
             } else {
                 val out = stdout.text()
                 val err = stderr.text()
-                selfCheckVerdict(process.exitValue(), out, err, expectedVersion)?.also { failure ->
-                    logger().warn("Managed runtime self-check failed (exit ${process.exitValue()}): $failure\n" + firstLines("$out\n$err"))
+                selfCheckVerdict(process.exitValue(), out, err, expectedVersion).also { failure ->
+                    if (failure != null) {
+                        logger().warn("Managed runtime self-check failed (exit ${process.exitValue()}): $failure\n" + firstLines("$out\n$err"))
+                    } else {
+                        selfCheckRetried(out).takeIf { it.isNotEmpty() }?.let { modules ->
+                            logger().info(
+                                "Managed runtime self-check passed; Windows Application Control first refused, then " +
+                                    "allowed: ${modules.joinToString()}",
+                            )
+                        }
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -551,7 +560,12 @@ class ManagedRuntimeInstaller(
             else "The bundled Code4Me runtime could not start (${e.message ?: "unknown error"})."
         }
 
-        /** Maps a finished self-check to a participant-facing failure, or `null` when it passed. */
+        /**
+         * Maps a finished self-check to a participant-facing failure, or `null` when it passed.
+         * Only the top-level `code` counts: a runtime (0.0.8 and later) that loaded a module only
+         * after Application Control first refused it still exits 0 with `"code":"ok"`, and lists
+         * that module, with its first refusal, under `retried` ([selfCheckRetried]).
+         */
         internal fun selfCheckVerdict(exitCode: Int, stdout: String, stderr: String, expectedVersion: String?): String? {
             val result = selfCheckResult(stdout)
             val code = (result?.get("code") as? JsonPrimitive)?.takeIf { it.isString }?.content
@@ -584,7 +598,29 @@ class ManagedRuntimeInstaller(
                 .firstNotNullOfOrNull { line -> runCatching { Json.parseToJsonElement(line) as? JsonObject }.getOrNull() }
         }
 
-        /** A cold Windows start under Defender and Smart App Control's cloud lookup takes far longer. */
+        /**
+         * The modules a self-check loaded only after Windows Application Control first refused
+         * them, each as `<module> (after <n> s)`: the `retried` list of runtime 0.0.8 and later,
+         * empty when there is none. For idea.log, so support can see a refusal that lifted.
+         */
+        internal fun selfCheckRetried(stdout: String): List<String> {
+            val retried = selfCheckResult(stdout)?.get("retried") as? JsonArray ?: return emptyList()
+            return retried.mapNotNull { entry ->
+                val item = entry as? JsonObject ?: return@mapNotNull null
+                val module = (item["module"] as? JsonPrimitive)?.takeIf { it.isString }?.content ?: return@mapNotNull null
+                val waited = (item["waited_seconds"] as? JsonPrimitive)?.takeUnless { it.isString }?.content
+                if (waited == null) module else "$module (after $waited s)"
+            }
+        }
+
+        /**
+         * A cold Windows start under Defender and Smart App Control's cloud lookup takes far longer.
+         * The Windows bound also holds the runtime's own retries of a module Application Control
+         * refused (runtime 0.0.8+: at most 14 s of pauses). In Windows chain run 48439323661 the
+         * first Prepare self-check under a cloud-reputation policy took 10.6 to 14.3 s; the
+         * slowest included one refused module loaded after a 2 s retry pause. About 12.3 s of
+         * work plus the full 14 s of pauses stays well inside 60 s.
+         */
         internal fun selfCheckTimeoutMs(windows: Boolean): Long = if (windows) 60_000L else 20_000L
 
         private fun logger() = com.intellij.openapi.diagnostic.Logger.getInstance(ManagedRuntimeInstaller::class.java)

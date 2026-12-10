@@ -698,6 +698,58 @@ class ManagedRuntimeInstallerTest {
         assertNull(ManagedRuntimeInstaller.selfCheckVerdict(0, "not json at all", "", null))
     }
 
+    /**
+     * Runtime 0.0.8 retries a module Smart App Control refused on first sight (code4me2-server
+     * 53f6486). One that then loads is listed under `retried`, with its first refusal's code and
+     * text, while the check itself passes: exit 0, `"code":"ok"`. That is a pass, and the
+     * module names go to idea.log.
+     */
+    @Test
+    fun `a self-check that loaded a refused module on retry passes and names it for the log`() {
+        // As runtime 0.0.8 prints it (json.dumps(checks, sort_keys=True)).
+        val retried =
+            """{"architecture":"AMD64","code":"ok","dependencies":"ok","frozen":false,"modules_checked":31,""" +
+                """"os":"Windows","platform":"win32","platform_supported":true,"python":"3.13.5","retried":[""" +
+                """{"code":"application_control_blocked","error":"ImportError: DLL load failed while importing win32job: """ +
+                """An Application Control policy has blocked this file.","file":"C:\\rt\\lib\\win32\\win32job.pyd",""" +
+                """"loaded_on_retry":true,"module":"win32job","waited_seconds":2.0,"winerror":4551},""" +
+                """{"code":"application_control_blocked","module":"pydantic_core._pydantic_core","waited_seconds":6.0}],""" +
+                """"runtime_version":"0.0.8","status":"ok"}"""
+
+        assertNull(ManagedRuntimeInstaller.selfCheckVerdict(0, retried, "", "0.0.8"))
+        assertNull(ManagedRuntimeInstaller.selfCheckVerdict(0, "warning: slow start\n$retried", "", null))
+        assertEquals(
+            listOf("win32job (after 2.0 s)", "pydantic_core._pydantic_core (after 6.0 s)"),
+            ManagedRuntimeInstaller.selfCheckRetried(retried),
+        )
+        assertEquals(
+            "The installed agent version does not match the study release.",
+            ManagedRuntimeInstaller.selfCheckVerdict(0, retried, "", "0.0.7"),
+        )
+        // A refusal that did not lift still fails, whatever else was retried.
+        val lasting = retried.replace(""""code":"ok","dependencies":"ok"""", """"code":"application_control_blocked","dependencies":"blocked: win32api"""")
+        assertEquals(ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED, ManagedRuntimeInstaller.selfCheckVerdict(1, lasting, "", "0.0.8"))
+
+        assertEquals(emptyList<String>(), ManagedRuntimeInstaller.selfCheckRetried("""{"code":"ok","runtime_version":"0.0.7"}"""))
+        assertEquals(emptyList<String>(), ManagedRuntimeInstaller.selfCheckRetried("not json"))
+        assertEquals(listOf("win32job"), ManagedRuntimeInstaller.selfCheckRetried("""{"retried":[{"module":"win32job"},{"waited_seconds":2},"x"]}"""))
+
+        val root = Files.createTempDirectory("runtime-self-check-retried")
+        val compact =
+            """{"code":"ok","dependencies":"ok","retried":[{"code":"application_control_blocked","module":"win32job",""" +
+                """"waited_seconds":2.0,"winerror":4551}],"runtime_version":"9.9.9","status":"ok"}"""
+        val executable = StandInExecutable.write(
+            root, "code4me2-agent",
+            posix = "echo '$compact'",
+            windows = "echo $compact",
+        )
+        assertNull(ManagedRuntimeInstaller.selfCheck(listOf(executable.toString()), "9.9.9"))
+
+        // The Windows bound holds the slowest first self-check seen under a cloud-reputation
+        // policy (14.3 s, Windows chain run 48439323661) plus the runtime's whole 14 s of retry pauses.
+        assertTrue(ManagedRuntimeInstaller.selfCheckTimeoutMs(windows = true) >= 14_300L + 14_000L)
+    }
+
     @Test
     fun `the self-check waits longer for a cold Windows start than elsewhere`() {
         assertEquals(60_000L, ManagedRuntimeInstaller.selfCheckTimeoutMs(windows = true))

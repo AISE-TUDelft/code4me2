@@ -12,6 +12,7 @@ import org.junit.jupiter.api.Test
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.TimeUnit
 
 /**
  * The research proxy is started once with `--help` before its ACP entry is written. The stand-in
@@ -44,7 +45,7 @@ class ProxyPreflightTest {
     fun `a CreateProcess application control refusal gives the clear message`() {
         val root = Files.createTempDirectory("preflight-createprocess")
         val preflight =
-            ProcessProxyPreflight(10_000) { argv ->
+            ProcessProxyPreflight(10_000, retryDelaysMs = emptyList()) { argv ->
                 throw IOException(
                     "Cannot run program \"${argv.first()}\": CreateProcess error=4551, An Application Control policy has blocked this file",
                 )
@@ -53,6 +54,31 @@ class ProxyPreflightTest {
         val verdict = preflight.check(runtime(root, root.resolve("telemetry-acp-proxy.exe")))
 
         assertEquals(ProxyPreflightResult.ApplicationControlBlocked(ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED), verdict)
+    }
+
+    @Test
+    fun `the proxy's own retry notice does not turn another failure into a block`() {
+        // The proxy's import retry worked (it printed its one notice), then the start failed for
+        // an unrelated reason: that is a failed start, not an Application Control block.
+        val root = Files.createTempDirectory("preflight-notice-then-other")
+        val notice = "${ProcessProxyPreflight.PROXY_RETRY_NOTICE_PREFIX} a module while importing pydantic_core; importing it again"
+        val proxy = StandInExecutable.write(
+            root, "telemetry-acp-proxy",
+            posix = """
+                echo '$notice' >&2
+                echo 'usage: telemetry-acp-proxy: error: unrecognized arguments' >&2
+                exit 2
+            """,
+            windows = """
+                echo $notice 1>&2
+                echo usage: telemetry-acp-proxy: error: unrecognized arguments 1>&2
+                exit /b 2
+            """,
+        )
+
+        val verdict = ProcessProxyPreflight(10_000, retryDelaysMs = emptyList()) { ProcessBuilder(it).redirectErrorStream(true).start() }.check(runtime(root, proxy))
+
+        assertTrue(verdict is ProxyPreflightResult.Failed, verdict.toString())
     }
 
     @Test
@@ -72,7 +98,7 @@ class ProxyPreflightTest {
             """,
         )
 
-        val verdict = ProcessProxyPreflight(10_000) { ProcessBuilder(it).redirectErrorStream(true).start() }.check(runtime(root, proxy))
+        val verdict = ProcessProxyPreflight(10_000, retryDelaysMs = emptyList()) { ProcessBuilder(it).redirectErrorStream(true).start() }.check(runtime(root, proxy))
 
         assertTrue(verdict is ProxyPreflightResult.ApplicationControlBlocked, verdict.toString())
         assertEquals(ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED, (verdict as ProxyPreflightResult.ApplicationControlBlocked).detail)
@@ -254,8 +280,9 @@ class ProxyPreflightTest {
         Files.writeString(module, "extension")
         val probe = probeStandIn(root.resolve("probe"), "OSError: [WinError 4551] Dit bestand is geblokkeerd door een beleid")
         val probes = mutableListOf<List<String>>()
+        // One start and one probe: the retries of a block are covered by the tests below.
         val preflight =
-            ProcessProxyPreflight(10_000, windows = true) { argv ->
+            ProcessProxyPreflight(10_000, windows = true, retryDelaysMs = emptyList()) { argv ->
                 if (argv.last() == ProcessProxyPreflight.HELP_FLAG) {
                     ProcessBuilder(argv).redirectErrorStream(true).start()
                 } else {
@@ -362,6 +389,248 @@ class ProxyPreflightTest {
             }
         }
     }
+
+    /**
+     * Smart App Control's first evaluation of a shipped native file can refuse it while a new
+     * process loads it seconds later, so on Windows an Application Control verdict is retried.
+     * The pauses go to [FakeTime], which also moves the preflight's clock: nothing really sleeps.
+     */
+    @Test
+    fun `on Windows an application control block that lifts on a retry passes and is cached`() {
+        val root = Files.createTempDirectory("preflight-retry-lifts")
+        val proxy = StandInExecutable.expectingArgs(root, "telemetry-acp-proxy", proxyArgs + "--help", "usage: telemetry-acp-proxy")
+        val blocked = blockedStandIn(root.resolve("blocked"))
+        val time = FakeTime()
+        var starts = 0
+        val preflight =
+            retrying(time) { argv ->
+                val command = if (starts++ < 2) listOf(blocked.toString()) else argv
+                ProcessBuilder(command).redirectErrorStream(true).start()
+            }
+        val runtime = runtime(root, proxy)
+
+        assertEquals(ProxyPreflightResult.Passed, preflight.check(runtime))
+        assertEquals(3, starts)
+        assertEquals(listOf(2_000L, 4_000L), time.pausesMs)
+        assertTrue(time.slicesMs.all { it <= ProcessProxyPreflight.CANCEL_POLL_MS }, "a pause polls for cancellation")
+
+        assertEquals(ProxyPreflightResult.Passed, preflight.check(runtime))
+        assertEquals(3, starts, "a pass after a retry is cached like any pass")
+    }
+
+    @Test
+    fun `a lasting application control block is reported as before after retries at 2, 4 and 8 seconds`() {
+        assertEquals(listOf(2_000L, 4_000L, 8_000L), ProcessProxyPreflight.APPLICATION_CONTROL_RETRY_DELAYS_MS)
+        val root = Files.createTempDirectory("preflight-retry-lasting")
+        val blocked = blockedStandIn(root)
+        val time = FakeTime()
+        var starts = 0
+        val preflight = retrying(time) { starts++; ProcessBuilder(blocked.toString()).redirectErrorStream(true).start() }
+
+        val verdict = preflight.check(runtime(root, blocked))
+
+        assertEquals(ProxyPreflightResult.ApplicationControlBlocked(ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED), verdict)
+        assertEquals(4, starts)
+        assertEquals(listOf(2_000L, 4_000L, 8_000L), time.pausesMs)
+
+        preflight.check(runtime(root, blocked))
+        assertEquals(8, starts, "a block is not cached: Prepare agent checks again")
+    }
+
+    @Test
+    fun `a CreateProcess application control refusal is retried too`() {
+        val root = Files.createTempDirectory("preflight-retry-createprocess")
+        val proxy = StandInExecutable.expectingArgs(root, "telemetry-acp-proxy", proxyArgs + "--help", "usage: telemetry-acp-proxy")
+        val time = FakeTime()
+        var starts = 0
+        val preflight =
+            retrying(time) { argv ->
+                if (starts++ == 0) {
+                    throw IOException("Cannot run program \"${argv.first()}\": CreateProcess error=4551, An Application Control policy has blocked this file")
+                }
+                ProcessBuilder(argv).redirectErrorStream(true).start()
+            }
+
+        assertEquals(ProxyPreflightResult.Passed, preflight.check(runtime(root, proxy)))
+        assertEquals(2, starts)
+        assertEquals(listOf(2_000L), time.pausesMs)
+    }
+
+    @Test
+    fun `a failure that is not application control is not retried`() {
+        val root = Files.createTempDirectory("preflight-retry-other")
+        val broken = brokenStandIn(root)
+        val time = FakeTime()
+        var starts = 0
+        val preflight = retrying(time) { argv -> starts++; ProcessBuilder(argv).redirectErrorStream(true).start() }
+
+        val verdict = preflight.check(runtime(root, broken))
+
+        assertTrue(verdict is ProxyPreflightResult.Failed && verdict.detail.startsWith(ProcessProxyPreflight.COULD_NOT_START), verdict.toString())
+        assertEquals(1, starts)
+        assertEquals(emptyList<Long>(), time.slicesMs)
+    }
+
+    @Test
+    fun `a retry that fails otherwise leaves the application control block`() {
+        val root = Files.createTempDirectory("preflight-retry-then-broken")
+        val blocked = blockedStandIn(root.resolve("blocked"))
+        val broken = brokenStandIn(root)
+        val time = FakeTime()
+        var starts = 0
+        val preflight =
+            retrying(time) {
+                val command = if (starts++ == 0) blocked else broken
+                ProcessBuilder(command.toString()).redirectErrorStream(true).start()
+            }
+
+        val verdict = preflight.check(runtime(root, broken))
+
+        assertEquals(ProxyPreflightResult.ApplicationControlBlocked(ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED), verdict)
+        assertEquals(2, starts)
+        assertEquals(listOf(2_000L), time.pausesMs)
+    }
+
+    @Test
+    fun `the retries end within the preflight's bound`() {
+        val root = Files.createTempDirectory("preflight-retry-bound")
+        val blocked = blockedStandIn(root)
+        val block = ProxyPreflightResult.ApplicationControlBlocked(ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED)
+
+        // The first start took 54 of the 60 s: a 2 s pause and a start no longer fit.
+        val late = FakeTime()
+        var lateStarts = 0
+        val lateVerdict =
+            retrying(late) {
+                lateStarts++
+                late.advance(54_000)
+                ProcessBuilder(blocked.toString()).redirectErrorStream(true).start()
+            }.check(runtime(root, blocked))
+        assertEquals(block, lateVerdict)
+        assertEquals(1, lateStarts)
+        assertEquals(emptyList<Long>(), late.slicesMs)
+
+        // Every start takes 15 s (the proxy's own import retries): two retries fit, the third does not.
+        val slow = FakeTime()
+        var slowStarts = 0
+        val startedAt = slow.clockMs()
+        val slowVerdict =
+            retrying(slow) {
+                slowStarts++
+                slow.advance(15_000)
+                ProcessBuilder(blocked.toString()).redirectErrorStream(true).start()
+            }.check(runtime(root, blocked))
+        assertEquals(block, slowVerdict)
+        assertEquals(3, slowStarts)
+        assertEquals(listOf(2_000L, 4_000L), slow.pausesMs)
+        assertTrue(slow.clockMs() - startedAt <= 60_000L, "took ${slow.clockMs() - startedAt} ms of the 60 s bound")
+    }
+
+    @Test
+    fun `a cancelled preparation stops a retry pause promptly and nothing is cached`() {
+        val root = Files.createTempDirectory("preflight-retry-cancel")
+        val blocked = blockedStandIn(root)
+        val time = FakeTime()
+        var starts = 0
+        val preflight = retrying(time) { starts++; ProcessBuilder(blocked.toString()).redirectErrorStream(true).start() }
+
+        // Prepare is cancelled during the first pause.
+        val verdict = preflight.check(runtime(root, blocked)) { time.slicesMs.isEmpty() }
+
+        assertEquals(ProxyPreflightResult.Cancelled, verdict)
+        assertEquals(1, starts)
+        assertEquals(listOf(ProcessProxyPreflight.CANCEL_POLL_MS), time.slicesMs, "it stopped after one poll, not after the 2 s pause")
+
+        preflight.check(runtime(root, blocked))
+        assertEquals(5, starts, "a cancelled check decided nothing: the next one starts the proxy again")
+    }
+
+    @Test
+    fun `off Windows an application control verdict is not retried`() {
+        val root = Files.createTempDirectory("preflight-retry-posix")
+        val blocked = blockedStandIn(root)
+        val time = FakeTime()
+        var starts = 0
+        val preflight =
+            ProcessProxyPreflight(60_000, windows = false, clockMs = time::clockMs, sleep = time::sleep) {
+                starts++
+                ProcessBuilder(blocked.toString()).redirectErrorStream(true).start()
+            }
+
+        val verdict = preflight.check(runtime(root, blocked))
+
+        assertEquals(ProxyPreflightResult.ApplicationControlBlocked(ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED), verdict)
+        assertEquals(1, starts)
+        assertEquals(emptyList<Long>(), time.slicesMs)
+    }
+
+    /** A Windows preflight (default retry delays) whose clock and pauses are [time]'s. */
+    private fun retrying(
+        time: FakeTime,
+        start: (List<String>) -> Process,
+    ): ProcessProxyPreflight =
+        ProcessProxyPreflight(60_000, windows = true, clockMs = time::clockMs, sleep = time::sleep) { argv ->
+            time.started()
+            start(argv)
+        }
+
+    /**
+     * The real clock plus every recorded pause, so the preflight's bound sees the time it
+     * "slept" without anyone waiting. [pausesMs] holds each pause (its [CANCEL_POLL_MS] slices
+     * summed), closed by the next start.
+     */
+    private class FakeTime {
+        private var offsetMs = 0L
+        private var pausingMs = 0L
+        val slicesMs = mutableListOf<Long>()
+        val pausesMs = mutableListOf<Long>()
+
+        fun clockMs(): Long = TimeUnit.NANOSECONDS.toMillis(System.nanoTime()) + offsetMs
+
+        fun sleep(ms: Long) {
+            slicesMs += ms
+            pausingMs += ms
+            offsetMs += ms
+        }
+
+        /** Time that passes inside a start, without a pause. */
+        fun advance(ms: Long) {
+            offsetMs += ms
+        }
+
+        fun started() {
+            if (pausingMs > 0) pausesMs += pausingMs
+            pausingMs = 0
+        }
+    }
+
+    /** A proxy that fails `--help` because Application Control refused its native module. */
+    private fun blockedStandIn(dir: Path): Path =
+        StandInExecutable.write(
+            dir, "telemetry-acp-proxy",
+            posix = """
+                echo 'ImportError: DLL load failed while importing _pydantic_core: An Application Control policy has blocked this file.' >&2
+                exit 1
+            """,
+            windows = """
+                echo ImportError: DLL load failed while importing _pydantic_core: An Application Control policy has blocked this file. 1>&2
+                exit /b 1
+            """,
+        )
+
+    /** A proxy that fails `--help` for a reason that is not Application Control. */
+    private fun brokenStandIn(dir: Path): Path =
+        StandInExecutable.write(
+            dir, "telemetry-acp-proxy",
+            posix = """
+                echo "ModuleNotFoundError: No module named 'pydantic'" >&2
+                exit 3
+            """,
+            windows = """
+                echo ModuleNotFoundError: No module named 'pydantic' 1>&2
+                exit /b 3
+            """,
+        )
 
     @Test
     fun `a cold Windows start gets a longer timeout`() {
