@@ -20,6 +20,8 @@ import java.beans.PropertyChangeListener
 import java.beans.PropertyChangeSupport
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Service identifier for authentication state management.
@@ -193,9 +195,14 @@ class AuthState : SimplePersistentStateComponent<AuthSettings>(AuthSettings()) {
          * and the save only finds nothing to do. While the IDE does not allow saving, nothing is
          * saved now; a failure or a cancellation is logged. The periodic save remains either way.
          *
-         * Requests made while one is still waiting for its pooled thread share that save (a
-         * sign-in stores the token, the name and the email one after the other); a request made
-         * after the save began gets its own.
+         * These saves run one at a time. A sign-in stores the token, the name and the email one
+         * after the other, and three settings saves begun within 9 ms were seen to collide on
+         * Windows: each writes the same options file through a backup copy, and the platform does
+         * not keep two saves apart ("Save settings failed", reported against this plugin).
+         * Requests made while a save is still waiting, for its pooled thread or for a running
+         * save to end, share that save; a request made after a save began gets its own, since
+         * that save may already have read the store. A save the platform starts itself at the
+         * same moment is outside this lock.
          */
         internal fun saveCredentialStoreSoon(application: Application? = ApplicationManager.getApplication()) {
             val app = application ?: return
@@ -203,22 +210,25 @@ class AuthState : SimplePersistentStateComponent<AuthSettings>(AuthSettings()) {
             try {
                 app.executeOnPooledThread(
                     Runnable {
-                        // From here on a new request must queue its own save: this one may
-                        // already have read the store.
-                        credentialSaveQueuedFor.compareAndSet(app, null)
-                        // saveSettings() does nothing while the IDE does not allow saving; a later
-                        // settings save then writes the change.
-                        if (!app.isSaveAllowed) {
-                            LOG.info("Saving is not allowed now; the changed sign-in data is written at the next settings save")
-                            return@Runnable
-                        }
-                        try {
-                            app.saveSettings()
-                            LOG.info("Application settings saved after the sign-in data changed")
-                        } catch (_: CancellationException) {
-                            LOG.info("Saving the changed sign-in data was cancelled; it is written at the next settings save")
-                        } catch (e: Exception) {
-                            LOG.warn("Could not save the changed sign-in data; it is written at the next settings save", e)
+                        credentialSaveLock.withLock {
+                            // From here on a new request must queue its own save: this one may
+                            // already have read the store. Not earlier, so that requests made
+                            // while this one waits for a running save still share it.
+                            credentialSaveQueuedFor.compareAndSet(app, null)
+                            // saveSettings() does nothing while the IDE does not allow saving; a
+                            // later settings save then writes the change.
+                            if (!app.isSaveAllowed) {
+                                LOG.info("Saving is not allowed now; the changed sign-in data is written at the next settings save")
+                                return@Runnable
+                            }
+                            try {
+                                app.saveSettings()
+                                LOG.info("Application settings saved after the sign-in data changed")
+                            } catch (_: CancellationException) {
+                                LOG.info("Saving the changed sign-in data was cancelled; it is written at the next settings save")
+                            } catch (e: Exception) {
+                                LOG.warn("Could not save the changed sign-in data; it is written at the next settings save", e)
+                            }
                         }
                     },
                 )
@@ -228,8 +238,11 @@ class AuthState : SimplePersistentStateComponent<AuthSettings>(AuthSettings()) {
             }
         }
 
-        /** The application a [saveCredentialStoreSoon] request is waiting for a pooled thread of, if any. */
+        /** The application a [saveCredentialStoreSoon] request is waiting to begin its save for, if any. */
         private val credentialSaveQueuedFor = AtomicReference<Application?>(null)
+
+        /** Held by the one [saveCredentialStoreSoon] save that is running. */
+        private val credentialSaveLock = ReentrantLock()
 
         /**
          * Checks if the user is verified.

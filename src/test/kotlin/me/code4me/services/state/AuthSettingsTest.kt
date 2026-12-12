@@ -15,6 +15,11 @@ import org.junit.jupiter.api.Test
 import java.beans.PropertyChangeListener
 import java.lang.reflect.Proxy
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 
 class AuthSettingsTest {
     @Test
@@ -163,6 +168,50 @@ class AuthSettingsTest {
         assertEquals(1, pooled.size)
         pooled.removeAt(0).run()
         assertEquals(2, saves)
+    }
+
+    @Test
+    fun `saves run one at a time, and requests made while one runs share the next`() {
+        val pooled = CopyOnWriteArrayList<Runnable>()
+        val running = AtomicInteger()
+        val mostAtOnce = AtomicInteger()
+        val saves = AtomicInteger()
+        val firstSaveBegan = CountDownLatch(1)
+        val letFirstSaveEnd = CountDownLatch(1)
+        val application = fakeApplication(pooled) {
+            mostAtOnce.accumulateAndGet(running.incrementAndGet(), ::maxOf)
+            if (saves.incrementAndGet() == 1) {
+                firstSaveBegan.countDown()
+                letFirstSaveEnd.await(30, TimeUnit.SECONDS)
+            }
+            running.decrementAndGet()
+        }
+        val workers = mutableListOf<Thread>()
+        try {
+            // A sign-in whose pooled thread is quicker than the next setter: the token's save
+            // has already begun when the name and then the email are stored.
+            AuthState.saveCredentialStoreSoon(application)
+            workers += thread { pooled.removeAt(0).run() }
+            assertTrue(firstSaveBegan.await(30, TimeUnit.SECONDS))
+
+            AuthState.saveCredentialStoreSoon(application)
+            assertEquals(1, pooled.size, "a request made after a save began gets its own save")
+            val second = thread { pooled.removeAt(0).run() }
+            workers += second
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30)
+            while (second.state != Thread.State.WAITING && second.isAlive && System.nanoTime() < deadline) Thread.sleep(5)
+            assertEquals(Thread.State.WAITING, second.state, "the second save waits for the first to end")
+            assertEquals(1, saves.get())
+
+            AuthState.saveCredentialStoreSoon(application)
+            assertEquals(0, pooled.size, "a request made while a save waits shares that save")
+        } finally {
+            letFirstSaveEnd.countDown()
+            workers.forEach { it.join(30_000) }
+        }
+
+        assertEquals(2, saves.get())
+        assertEquals(1, mostAtOnce.get(), "two settings saves at once collide on the same file on Windows")
     }
 
     @Test
