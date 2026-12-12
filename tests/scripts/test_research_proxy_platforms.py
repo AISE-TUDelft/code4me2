@@ -59,12 +59,15 @@ def test_full_release_derives_the_supported_matrix(tmp_path: Path) -> None:
     matrix_line = next(line for line in outputs.splitlines() if line.startswith("matrix="))
     matrix = json.loads(matrix_line.removeprefix("matrix="))
     by_platform = {entry["platform"]: entry for entry in matrix}
-    assert by_platform["macos-aarch64"]["runner"] == "macos-14"
+    assert by_platform["macos-aarch64"]["runner"] == "macos-15"
     assert by_platform["macos-x64"]["runner"] == "macos-15-intel"
     assert by_platform["linux-x64"]["runner"] == "ubuntu-24.04"
     assert by_platform["windows-x64"]["runner"] == "windows-2022"
     assert by_platform["windows-x64"]["executable"] == "telemetry-acp-proxy.exe"
     assert by_platform["linux-x64"]["executable"] == "telemetry-acp-proxy"
+    # The Windows bundle is embeddable CPython 3.13; PyInstaller bundles stay on 3.12.
+    assert by_platform["windows-x64"]["python"] == "3.13"
+    assert {by_platform[p]["python"] for p in ("macos-aarch64", "macos-x64", "linux-x64")} == {"3.12"}
 
 
 def test_subset_release_only_builds_declared_platforms(tmp_path: Path) -> None:

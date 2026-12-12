@@ -29,12 +29,18 @@ internal fun telemetryPolicyJson(policy: PrivacyPolicy): String =
     )
 
 /**
- * Write the frozen policy to [path] owner-only and fail closed unless the file
- * reads back verbatim with the same `policy_digest`.
+ * Write the frozen policy to [path] owner-only and atomically, and fail closed
+ * unless the file reads back verbatim with the same `policy_digest`.
  *
  * The proxy independently compares the `--telemetry-policy-digest` flag with
  * this document, so a write that does not round-trip must block activation
  * instead of registering a launch that would exit with a usage error.
+ *
+ * The file is keyed by enrollment, not by window: every activation of the
+ * enrollment rewrites it (each open project of the study, a repeated Prepare
+ * agent) while the persistent ACP entry may be launching a proxy that reads it
+ * at start-up. It is therefore replaced, never truncated in place, so such a
+ * launch reads the previous document or the new one, never a partial one.
  */
 internal fun writeFrozenTelemetryPolicy(
     path: Path,
@@ -46,7 +52,7 @@ internal fun writeFrozenTelemetryPolicy(
                 "the resolved telemetry policy has no digest to freeze"
             }
         val document = telemetryPolicyJson(policy)
-        writeOwnerOnlyFile(path, document)
+        writeOwnerOnlyFileAtomically(path, document)
         val reloaded = Files.readString(path.toAbsolutePath().normalize())
         require(reloaded == document) {
             "the frozen telemetry policy could not be read back verbatim"

@@ -1,0 +1,15 @@
+# Proxy-only pinned set for the Windows research-proxy bundle (embeddable CPython
+# 3.13). build.gradle.kts installs exactly these wheels (--no-deps, binary only)
+# into platforms/windows-x64/; the proxy imports nothing else beyond the
+# standard library and the `research` sources.
+#
+# The versions must equal code4me2-server/packaging/requirements-runtime.lock:
+# those are the wheels whose native files Windows Smart App Control was verified
+# to trust (pydantic-core's .pyd is the bundle's only file that is not
+# Authenticode-signed). tests/test_windows_bundle_requirements.py and the plugin
+# workflow check both the pins and that the proxy needs nothing more.
+annotated-types==0.8.0
+pydantic==2.13.5
+pydantic-core==2.46.5
+typing-extensions==4.16.0
+typing-inspection==0.4.4

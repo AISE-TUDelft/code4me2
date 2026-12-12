@@ -40,6 +40,16 @@ fun interface PackagedAgentInstaller {
     /** Called only after a fresh, verified bootstrap authorizes execution. */
     fun validate(ready: PackagedAgentInstall.Ready): String? = null
 
+    /**
+     * [validate], stopping early once [isCurrent] turns false (Prepare cancelled, sign-out, the
+     * session stopped). A stopped check returns [ManagedRuntimeInstaller.SELF_CHECK_CANCELLED],
+     * which the caller does not report as a failure. By default the check runs to the end.
+     */
+    fun validate(
+        ready: PackagedAgentInstall.Ready,
+        isCurrent: () -> Boolean,
+    ): String? = validate(ready)
+
     companion object {
         /** Installs the assignment's pinned archive from the verified cache or its exact release download. */
         val PRODUCTION: PackagedAgentInstaller = ProductionPackagedAgentInstaller()
@@ -70,14 +80,36 @@ internal class ProductionPackagedAgentInstaller(
         return when (val result = installer.ensureInstalled(
             artifact, progress = progress, isCurrent = isCurrent, requirePublicRelease = true,
         )) {
-            is RuntimeInstallResult.Ready -> PackagedAgentInstall.Ready(
-                listOf(result.executable.toString(), "--managed"), ContentHasher.STREAMING.sha256(result.executable), result.artifact,
+            is RuntimeInstallResult.Ready -> runCatching { ManagedRuntimeInstaller.launchArgs(result.executable) }.fold(
+                onSuccess = { launchArgs ->
+                    PackagedAgentInstall.Ready(
+                        listOf(result.executable.toString()) + launchArgs + MANAGED_FLAG,
+                        ContentHasher.STREAMING.sha256(result.executable),
+                        result.artifact,
+                    )
+                },
+                onFailure = { PackagedAgentInstall.Blocked(it.message ?: "The study agent could not be prepared.") },
             )
             is RuntimeInstallResult.Unavailable -> PackagedAgentInstall.Blocked(result.message)
             is RuntimeInstallResult.Failed -> PackagedAgentInstall.Blocked(result.message, result.retryable)
         }
     }
 
-    override fun validate(ready: PackagedAgentInstall.Ready): String? =
-        ManagedRuntimeInstaller.selfCheck(java.nio.file.Path.of(ready.argv.first()), ready.artifact?.version)
+    /**
+     * Self-checks with the launch command [prepare] already resolved (`[exe] + args`), so the
+     * check runs exactly what the ACP entry will launch; the descriptor is not read again.
+     */
+    override fun validate(ready: PackagedAgentInstall.Ready): String? = validate(ready) { true }
+
+    override fun validate(
+        ready: PackagedAgentInstall.Ready,
+        isCurrent: () -> Boolean,
+    ): String? {
+        val launch = if (ready.argv.lastOrNull() == MANAGED_FLAG) ready.argv.dropLast(1) else ready.argv
+        return ManagedRuntimeInstaller.selfCheck(launch, ready.artifact?.version, isCurrent = isCurrent)
+    }
+
+    private companion object {
+        const val MANAGED_FLAG = "--managed"
+    }
 }

@@ -8,8 +8,9 @@ The verifier performs independent passes over the built plugin ZIP:
 2. The research-proxy pass locates ``research-runtime/proxy-manifest.json``
    (inside the plugin jar) and re-verifies the packaged ACP proxy contract:
    every declared platform must be self-contained, declare a resolvable
-   entrypoint, and every declared file record must match the actual member size
-   and SHA-256. A source fallback (``run.py`` entrypoint or
+   entrypoint (element 0 a declared file, every further element a plain
+   argument such as the embedded-Python ``-I -B -X utf8 -m telemetry_acp_proxy``),
+   and every declared file record must match the actual member size and SHA-256. A source fallback (``run.py`` entrypoint or
    ``self_contained == false``) is a hard failure, so a release can never
    silently degrade to ``NOT_SELF_CONTAINED`` at launch.
 3. The packaged-agent pass verifies the single managed identity from the plugin
@@ -81,6 +82,24 @@ def sha256_stream(source: BinaryIO) -> str:
     for chunk in iter(lambda: source.read(1024 * 1024), b""):
         digest.update(chunk)
     return digest.hexdigest()
+
+
+def plain_argument(value: object) -> bool:
+    """Whether an entrypoint argument after the executable is a plain token.
+
+    The resolver passes ``entrypoint[1:]`` to the executable verbatim, so none
+    may name a path: no path separator, no ``..``, no drive prefix, no
+    whitespace, control or shell metacharacter.
+    """
+    return (
+        isinstance(value, str)
+        and value != ""
+        and ".." not in value
+        and not any(character in SHELL_METACHARACTERS for character in value)
+        and "/" not in value
+        and not any(character.isspace() or ord(character) < 32 or ord(character) == 127 for character in value)
+        and re.match(r"[A-Za-z]:", value) is None
+    )
 
 
 def safe_relative_path(value: object) -> str | None:
@@ -196,11 +215,33 @@ def verify_platform(
                 f"{label} ({platform_id}): entrypoint {entry_name!r} is the source "
                 "fallback (run.py)"
             )
+        for index, argument in enumerate(entrypoint[1:], start=1):
+            if not plain_argument(argument):
+                findings.append(
+                    f"{label} ({platform_id}): entrypoint[{index}] must be a plain argument "
+                    f"without path separators, '..', whitespace or shell metacharacters; "
+                    f"got {argument!r}"
+                )
     declared = verify_file_records(label, prefix, archive, members, platform.get("files"), findings)
     if entry_name is not None and entry_name not in declared:
         findings.append(
             f"{label} ({platform_id}): entrypoint {entry_name!r} is not declared in files"
         )
+    if entry_name is not None and isinstance(entrypoint, list) and "-m" in entrypoint[1:-1]:
+        # An embedded-Python proxy runs `-m <module>`; the module must really be in
+        # the bundle (staging once dropped every sourceless .pyc of the package).
+        module = entrypoint[entrypoint.index("-m", 1) + 1]
+        base = str(PurePosixPath(entry_name).parent)
+        candidates = {
+            f"{base}/{folder}{module.replace('.', '/')}/__main__{suffix}"
+            for folder in ("lib/", "")
+            for suffix in (".pyc", ".py")
+        }
+        if not candidates & set(declared):
+            findings.append(
+                f"{label} ({platform_id}): entrypoint runs module {module!r} but the bundle "
+                f"declares no {module}/__main__.pyc or __main__.py beside the launcher"
+            )
     for legacy in ("agent", "agents"):
         if legacy in platform:
             findings.append(

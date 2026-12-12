@@ -78,52 +78,22 @@ class DurableSpool(
      * Quarantine this spool's directory so its pending records can never be
      * uploaded under a different account (logout/account switch, Issue 03 F13).
      * Best-effort and never throws; the directory is renamed aside atomically
-     * where the filesystem allows.
+     * where the filesystem allows. [move] renames it; tests stand in Windows,
+     * which refuses while a file in it is open.
      */
     @Synchronized
-    fun quarantine(): Path? =
-        try {
-            if (!Files.exists(directory)) {
-                null
-            } else {
-                val base = directory.resolveSibling("${directory.fileName}-quarantine-${clock()}")
-                var candidate = base
-                var counter = 1
-                while (Files.exists(candidate)) {
-                    candidate = directory.resolveSibling("${base.fileName}-$counter")
-                    counter++
-                }
-                try {
-                    Files.move(directory, candidate, StandardCopyOption.ATOMIC_MOVE)
-                } catch (_: Exception) {
-                    Files.move(directory, candidate)
-                }
-                candidate
-            }
-        } catch (_: Exception) {
-            null
-        }
+    fun quarantine(move: (Path, Path) -> Unit = SpoolDirectories::moveAside): Path? = quarantineDirectory(directory, clock(), move)
 
     /**
      * Permanently delete this spool's directory with every pending and
      * acknowledged record, so nothing in it can ever be uploaded (privacy
      * erase). Unlike [quarantine] nothing is kept aside, and unlike [discard]
      * it removes the whole spool, not a few rejected ids. Best-effort and never
-     * throws; returns `true` once the directory is gone. Symbolic links are
-     * removed, never followed.
+     * throws; returns `true` once the directory is gone. Symbolic links and
+     * Windows junctions are removed, never followed ([SpoolDirectories.deleteTree]).
      */
     @Synchronized
-    fun discardAll(): Boolean =
-        try {
-            if (Files.exists(directory)) {
-                Files.walk(directory).use { paths ->
-                    paths.sorted(Comparator.reverseOrder()).forEach(Files::delete)
-                }
-            }
-            true
-        } catch (_: Exception) {
-            !Files.exists(directory)
-        }
+    fun discardAll(): Boolean = deleteDirectory(directory)
 
     /** Append one sanitized event durably. Returns the created record. */
     @Synchronized
@@ -132,6 +102,24 @@ class DurableSpool(
         appendLine(spoolFile, record.toCanonicalJson())
         enforceQuota()
         return record
+    }
+
+    /**
+     * Append [events] durably with one write and one `fsync` for all of them (a
+     * bulk import), then check the quota once. All or nothing is reported: an
+     * exception means the caller must treat every event as not stored (a
+     * partial tail is repaired or de-duplicated by event id on the next read).
+     */
+    @Synchronized
+    fun appendAll(events: List<CanonicalEvent>): List<SpoolRecord> {
+        if (events.isEmpty()) return emptyList()
+        val now = clock()
+        val records = events.map { SpoolRecord.of(it, now) }
+        val text = StringBuilder()
+        records.forEach { text.append(it.toCanonicalJson()).append('\n') }
+        appendText(spoolFile, text.toString())
+        enforceQuota()
+        return records
     }
 
     /** The first [limit] un-acknowledged records, once each, in append order. */
@@ -181,10 +169,24 @@ class DurableSpool(
         for (record in readRecords()) {
             if (record.eventId in wanted) found.add(record.eventId)
         }
+        val acked = readAckedIds()
         for (id in wanted) {
-            if (id in readAckedIds()) found.add(id)
+            if (id in acked) found.add(id)
         }
         return found
+    }
+
+    /**
+     * Every event id the spool holds (pending, acknowledged, or permanently
+     * discarded), read once: a bulk import checks many ids against one read of
+     * the log instead of one read per batch.
+     */
+    @Synchronized
+    fun eventIds(): MutableSet<String> {
+        val ids = HashSet<String>()
+        readRecords().forEach { ids.add(it.eventId) }
+        ids.addAll(readAckedIds())
+        return ids
     }
 
     /**
@@ -475,5 +477,23 @@ class DurableSpool(
         const val QUOTA_INDICATOR = "spool_quota_exceeded"
         const val DEFAULT_MAX_BYTES: Long = 128L * 1024 * 1024
         private const val NEWLINE: Int = '\n'.code
+
+        /**
+         * [quarantine] by path, for a spool this process never opened (a context
+         * that was not activated since a restart, a sign-in or an account
+         * switch): the directory is moved aside without being created first.
+         * `null` when nothing was there or it could not be moved. Never throws.
+         */
+        fun quarantineDirectory(
+            directory: Path,
+            stamp: Long = System.currentTimeMillis(),
+            move: (Path, Path) -> Unit = SpoolDirectories::moveAside,
+        ): Path? = SpoolDirectories.quarantine(directory, stamp, move)
+
+        /**
+         * [discardAll] by path: delete [directory] and everything in it, never
+         * following a link or junction. `true` once it is gone. Never throws.
+         */
+        fun deleteDirectory(directory: Path): Boolean = SpoolDirectories.deleteTree(directory)
     }
 }

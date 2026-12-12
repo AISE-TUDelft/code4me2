@@ -116,7 +116,9 @@ class PluginStartupActivity : ProjectActivity {
                 if (e.statusCode == 401) {
                     // The backend explicitly rejected the stored token — it's genuinely invalid
                     // (expired/revoked), so there's nothing to gain by keeping it around.
-                    thisLogger().error("Stored token rejected (401) — signing out", e)
+                    // Not an error report: a login that expired is an expected state, and
+                    // the participant is told by the notification below.
+                    thisLogger().info("Stored token rejected (HTTP 401): signing out")
                     project.showTokenInvalidationNotification()
                     ApplicationManager.getApplication().executeOnPooledThread {
                         try {

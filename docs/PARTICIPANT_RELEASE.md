@@ -66,7 +66,7 @@ Run **Actions → Build participant plugin**:
 |---|---|
 | `serverUrl` | Backend origin baked into the plugin. Public HTTPS or `http://localhost:<port>` for a backend on each user's machine. Manual localhost builds require a prerelease version; stable tag releases also allow localhost. |
 | `version` | Plugin SemVer version. |
-| `serverRepository`, `serverTag` | Server repository and pushed tag supplying the shared proxy sources. No server GitHub Release is required. There is no default tag. The workflow validates the sources and resolves one commit for all four proxy builds. |
+| `serverRepository`, `serverTag` | Server repository and pushed tag supplying the shared proxy sources. No server GitHub Release is required. There is no default tag. The tag must contain `packaging/build_embedded_windows.py` (`runtime-v0.0.8-rc.1` or later). The workflow validates the sources and resolves one commit for all four proxy builds. |
 
 The server tag selects proxy source code independently of the study's agent. The build:
 
@@ -90,6 +90,25 @@ Tag-triggered releases read the server source tag from `CODE4ME_RELEASE_SERVER_T
 manual builds use the `serverTag` input. Neither requires you to supply a commit SHA.
 Ordinary plugin tests and all four native proxy checks always run and must pass
 before publishing. Installer fixture tests run within the ordinary plugin suite.
+
+**Release prerequisite (server tag).** `CODE4ME_RELEASE_SERVER_TAG` must name a server
+tag containing `packaging/build_embedded_windows.py` (`runtime-v0.0.8-rc.1` or later),
+which builds the Windows proxy on the signed embeddable Python. Set it before any `v*`
+tag and before any pull request into `main` whose branch has no same-named server
+branch. Its `packaging/requirements-runtime.lock` must also pin the same versions as
+`telemetry-acp-proxy/requirements-windows-bundle.txt` (the proxy tests check this). An
+older tag such as `runtime-v0.0.7` fails at "Validate and pin the server sources", before
+any platform builds, and nothing is published.
+
+CI builds (pushes to `feat/windows-signed-python`, pull requests into `main`) run the
+same proxy builds, proxy and plugin tests (also on Windows), ZIP build and ZIP check as a
+release, under version `0.0.1-ci.g<plugin SHA prefix>`, and never publish. They skip only
+`:verifyPluginStructure :verifyPlugin`, which runs for manual builds and release tags.
+Their server sources are the server repository's branch of the same name when it
+exists, so a change spanning both repositories is tested together; otherwise
+`CODE4ME_RELEASE_SERVER_TAG`. A failed branch lookup (network, token) fails the job
+rather than silently testing the tag. Merge the plugin pull request before deleting its
+server branch, or move the variable first.
 
 Gradle jobs restore dependencies, IDE artifacts and wrapper distributions with
 `gradle/actions/setup-gradle`. Builds save updated caches, including on tags;

@@ -4,9 +4,9 @@
   process, interleaved chats and answers to either side's requests never take
   another chat's id;
 * the proxy's final event says how the chat's process ended, for each
-  ``chat_lifecycle.PROXY_END_REASONS`` value (a real SIGTERM included); on a
-  signal it reaches the spool once, before the agent is stopped, so the host's
-  SIGKILL moments later cannot lose it;
+  ``chat_lifecycle.PROXY_END_REASONS`` value (a real SIGTERM included, and on
+  Windows a real Ctrl+Break); on a signal it reaches the spool once, before the
+  agent is stopped, so the host's hard kill moments later cannot lose it;
 * ``elicitation/create`` round-trips are forwarded byte for byte and only their
   method and parameter names are recorded.
 """
@@ -29,8 +29,12 @@ import pytest
 
 from conftest import (  # type: ignore[import-not-found]
     COMPONENT_DIR,
+    IS_WINDOWS,
+    ProcessWatch,
+    ensure_console,
     fixture_path,
     python_digest,
+    remove_shared_file,
     sha256_digest,
 )
 
@@ -314,6 +318,9 @@ def _stub_process(monkeypatch, agent_input, agent_output, *, returncode=0, on_te
                 on_terminate()
             agent_output.close()
 
+        def hand_tree_to_agent(self):
+            return None  # no process tree to hand over
+
         def wait(self, timeout=None):
             return self.returncode
 
@@ -412,7 +419,7 @@ def test_a_stale_research_session_ends_the_chat_as_session_stale(monkeypatch, tm
         frame = encode_message(_prompt(3, "chat-1"))
         host_input.write(frame)
         assert host_output.read_line() == frame  # echoed: the chat is live
-        capability_file.unlink()  # the plugin tore the research session down
+        remove_shared_file(capability_file)  # the plugin tore the research session down
         assert _wait_closed(host_output)
     finally:
         host_input.close()
@@ -562,10 +569,15 @@ def _readline(stream, timeout: float = 15.0) -> bytes:
 
 
 def _launch_proxy(
-    spool: Path, agent_fixture: str, stderr=subprocess.PIPE, endpoint: str | None = None
+    spool: Path,
+    agent_fixture: str,
+    stderr=subprocess.PIPE,
+    endpoint: str | None = None,
+    creationflags: int = 0,
+    agent_args: tuple[str, ...] = (),
 ) -> subprocess.Popen:
-    """Start the proxy CLI around a Python fixture agent, with a file spool
-    unless [endpoint] names another."""
+    """Start the proxy CLI around a Python fixture agent (with ``agent_args``),
+    with a file spool unless [endpoint] names another."""
     environment = dict(os.environ)
     environment["PYTHONPATH"] = str(COMPONENT_DIR)
     return subprocess.Popen(
@@ -582,13 +594,42 @@ def _launch_proxy(
             "--agent-cmd",
             sys.executable,
             str(fixture_path(agent_fixture)),
+            *agent_args,
         ],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=stderr,
         cwd=str(COMPONENT_DIR),
         env=environment,
+        creationflags=creationflags,
     )
+
+
+#: How a hard kill shows in ``Popen.returncode``: SIGKILL on POSIX; on Windows
+#: ``Popen.kill()`` is ``TerminateProcess`` with exit code 1 (what the IDE does).
+HARD_KILL_RETURNCODE = 1 if IS_WINDOWS else -signal.SIGKILL
+
+windows_only = pytest.mark.skipif(not IS_WINDOWS, reason="Ctrl+Break and Job Objects are Windows-only")
+
+
+def _launch_proxy_in_its_own_group(spool: Path, agent_fixture: str, **kwargs) -> subprocess.Popen:
+    """Windows: a proxy in its own console process group, so a Ctrl+Break sent
+    to that group reaches the proxy, not this test process. The proxy starts its
+    agent in a group of its own, so the Ctrl+Break must not reach the agent
+    either (the agent fixtures do not handle it: it would kill them)."""
+    ensure_console()
+    return _launch_proxy(
+        spool, agent_fixture, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP, **kwargs
+    )
+
+
+def _wait_for_file(path: Path, timeout: float) -> bool:
+    deadline = time.monotonic() + timeout
+    while not path.exists():
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
 
 
 def _spool_holds_an_end(path: Path) -> bool:
@@ -661,16 +702,95 @@ def test_the_chat_end_survives_a_sigkill_soon_after_sigterm(tmp_path):
     ], diagnostics
 
 
-@pytest.mark.skipif(os.name != "posix", reason="SIGKILL delivery is POSIX-only")
+@windows_only
+def test_ctrl_break_to_the_proxy_process_reports_signal_terminated(tmp_path):
+    spool = tmp_path / "spool.jsonl"
+    saved = tmp_path / "saved"
+    log = tmp_path / "proxy.stderr"
+    with log.open("wb") as stderr:
+        proxy = _launch_proxy_in_its_own_group(
+            spool, "slow_exit_agent.py", stderr=stderr, agent_args=(str(saved),)
+        )
+    try:
+        frame = encode_message(_prompt(3, "chat-break"))
+        proxy.stdin.write(frame)
+        proxy.stdin.flush()
+        assert _readline(proxy.stdout) == frame  # forwarding is under way
+        proxy.send_signal(signal.CTRL_BREAK_EVENT)
+        proxy.wait(timeout=30)
+    finally:
+        if proxy.poll() is None:
+            proxy.kill()
+            proxy.wait(timeout=10)
+        for stream in (proxy.stdin, proxy.stdout):
+            stream.close()
+
+    diagnostics = log.read_text(encoding="utf-8", errors="replace")
+    assert proxy.returncode == proxy_main.EXIT_OK, diagnostics
+    assert "received a termination signal" in diagnostics, diagnostics
+    # The Ctrl+Break never reached the agent (it would have died at once): the
+    # proxy stopped it by closing its stdin and it finished its shutdown.
+    assert saved.exists(), "the Ctrl+Break reached the agent\n" + diagnostics
+    events = _spool_events(spool)
+    assert [event["payload"] for event in events if END_REASON_KEY in event["payload"]] == [
+        {END_REASON_KEY: END_REASON_SIGNAL_TERMINATED, "session_id": "chat-break"}
+    ], diagnostics
+    assert not any(event["event_type"] == "system.agent.crashed" for event in events)
+
+
+@windows_only
+def test_the_chat_end_survives_a_hard_kill_soon_after_ctrl_break(tmp_path):
+    # The Windows form of the SIGTERM-then-SIGKILL test above: the Ctrl+Break
+    # does not reach the agent (its own process group) and the agent needs 3 s
+    # after its stdin closes, so the proxy is still in its grace period when it
+    # is killed; the end must already be in the spool. The killed proxy must not
+    # take the agent with it: it was handed its job when its stdin closed.
+    spool = tmp_path / "spool.jsonl"
+    saved = tmp_path / "saved"
+    log = tmp_path / "proxy.stderr"
+    with log.open("wb") as stderr:
+        proxy = _launch_proxy_in_its_own_group(
+            spool, "slow_exit_agent.py", stderr=stderr, agent_args=(str(saved),)
+        )
+    try:
+        frame = encode_message(_prompt(3, "chat-break-kill"))
+        proxy.stdin.write(frame)
+        proxy.stdin.flush()
+        assert _readline(proxy.stdout) == frame
+        proxy.send_signal(signal.CTRL_BREAK_EVENT)
+        deadline = time.monotonic() + 0.8 * DEFAULT_TERMINATE_TIMEOUT_SECONDS
+        while time.monotonic() < deadline and not _spool_holds_an_end(spool):
+            time.sleep(0.01)
+        proxy.kill()  # TerminateProcess, as the IDE does
+        proxy.wait(timeout=30)
+    finally:
+        if proxy.poll() is None:
+            proxy.kill()
+            proxy.wait(timeout=10)
+        for stream in (proxy.stdin, proxy.stdout):
+            stream.close()
+
+    diagnostics = log.read_text(encoding="utf-8", errors="replace")
+    assert proxy.returncode == HARD_KILL_RETURNCODE, diagnostics
+    events = _spool_events(spool)
+    assert [event["payload"] for event in events if END_REASON_KEY in event["payload"]] == [
+        {END_REASON_KEY: END_REASON_SIGNAL_TERMINATED, "session_id": "chat-break-kill"}
+    ], diagnostics
+    assert _wait_for_file(saved, 20), "the agent did not finish after its proxy was killed\n" + diagnostics
+
+
 def test_the_chat_end_survives_a_sigkill_soon_after_the_host_closes_stdin(tmp_path):
     # IntelliJ 2026.2 deletes a chat by closing the agent's stdin and killing the
     # process ~70 ms later; its SIGTERM may not reach the proxy at all (the group
     # signal fails). This agent saves its state before exiting, so the end must
-    # be reported as soon as stdin closes, not once the agent has exited.
+    # be reported as soon as stdin closes, not once the agent has exited. The
+    # agent must still finish its save after the proxy is gone, on every OS
+    # (POSIX: its own session; Windows: it was handed its Job Object).
     spool = tmp_path / "spool.jsonl"
+    saved = tmp_path / "saved"
     log = tmp_path / "proxy.stderr"
     with log.open("wb") as stderr:
-        proxy = _launch_proxy(spool, "slow_exit_agent.py", stderr=stderr)
+        proxy = _launch_proxy(spool, "slow_exit_agent.py", stderr=stderr, agent_args=(str(saved),))
     try:
         frame = encode_message(_prompt(3, "chat-close"))
         proxy.stdin.write(frame)
@@ -690,11 +810,54 @@ def test_the_chat_end_survives_a_sigkill_soon_after_the_host_closes_stdin(tmp_pa
 
     diagnostics = log.read_text(encoding="utf-8", errors="replace")
     # Killed, not exited: the proxy was still waiting for the agent.
-    assert proxy.returncode == -signal.SIGKILL, diagnostics
+    assert proxy.returncode == HARD_KILL_RETURNCODE, diagnostics
     events = _spool_events(spool)
     assert [event["payload"] for event in events if END_REASON_KEY in event["payload"]] == [
         {END_REASON_KEY: END_REASON_HOST_CLOSED, "session_id": "chat-close"}
     ], diagnostics
+    assert _wait_for_file(saved, 20), "the agent did not finish after its proxy was killed\n" + diagnostics
+
+
+def test_after_the_host_ends_a_chat_a_killed_proxy_lets_the_agent_finish_and_end_its_tools(tmp_path):
+    # The host ends the chat (closes stdin) and kills the proxy moments later.
+    # The agent then takes 2 s to save and exits without stopping its child.
+    # Every OS: the agent finishes. Windows: once it has exited, the job it was
+    # handed ends the child it left behind (POSIX leaves it to the agent).
+    spool = tmp_path / "spool.jsonl"
+    saved = tmp_path / "saved"
+    log = tmp_path / "proxy.stderr"
+    with log.open("wb") as stderr:
+        proxy = _launch_proxy(spool, "saving_tree_agent.py", stderr=stderr, agent_args=(str(saved),))
+    watches: list[ProcessWatch] = []
+    try:
+        tree = json.loads(_readline(proxy.stdout, timeout=60))["params"]
+        watches = [ProcessWatch(tree["agent"]), ProcessWatch(tree["grandchild"])]
+        agent, grandchild = watches
+        proxy.stdin.write(encode_message(_prompt(3, "chat-tree")))
+        proxy.stdin.flush()
+        proxy.stdin.close()
+        # The end report follows the agent's stdin close (and so the hand-over).
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not _spool_holds_an_end(spool):
+            time.sleep(0.01)
+        assert _spool_holds_an_end(spool), log.read_text(encoding="utf-8", errors="replace")
+        proxy.kill()  # as the host does, long before the agent has saved
+        proxy.wait(timeout=30)
+
+        diagnostics = log.read_text(encoding="utf-8", errors="replace")
+        assert proxy.returncode == HARD_KILL_RETURNCODE, diagnostics
+        assert _wait_for_file(saved, 20), "the agent was killed before it saved\n" + diagnostics
+        assert agent.wait_gone(20), "the agent did not exit after saving\n" + diagnostics
+        if IS_WINDOWS:
+            assert grandchild.wait_gone(20), "the agent's child outlived the agent\n" + diagnostics
+    finally:
+        if proxy.poll() is None:
+            proxy.kill()
+            proxy.wait(timeout=10)
+        for watch in watches:
+            watch.kill()
+            watch.close()
+        proxy.stdout.close()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="SIGTERM delivery to a handler is POSIX-only")
@@ -703,6 +866,21 @@ def test_a_sigterm_while_the_host_closed_report_is_in_flight_waits_for_it(tmp_pa
     # later, often before its busy spool has acknowledged the end report. The
     # signal must wait for the report instead of aborting it (the report then
     # only survives as a queued retry that the host's SIGKILL cuts short).
+    _assert_a_stop_signal_waits_for_the_in_flight_report(
+        tmp_path, _launch_proxy, lambda proxy: proxy.send_signal(signal.SIGTERM)
+    )
+
+
+@windows_only
+def test_a_ctrl_break_while_the_host_closed_report_is_in_flight_waits_for_it(tmp_path):
+    _assert_a_stop_signal_waits_for_the_in_flight_report(
+        tmp_path,
+        _launch_proxy_in_its_own_group,
+        lambda proxy: proxy.send_signal(signal.CTRL_BREAK_EVENT),
+    )
+
+
+def _assert_a_stop_signal_waits_for_the_in_flight_report(tmp_path, launch, stop) -> None:
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     end_posts: list[str] = []
@@ -727,14 +905,16 @@ def test_a_sigterm_while_the_host_closed_report_is_in_flight_waits_for_it(tmp_pa
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), SlowSpool)
     threading.Thread(target=server.serve_forever, daemon=True).start()
+    saved = tmp_path / "saved"
     log = tmp_path / "proxy.stderr"
     try:
         with log.open("wb") as stderr:
-            proxy = _launch_proxy(
+            proxy = launch(
                 tmp_path / "unused.jsonl",
                 "slow_exit_agent.py",
                 stderr=stderr,
                 endpoint=f"http://127.0.0.1:{server.server_address[1]}/spool",
+                agent_args=(str(saved),),
             )
         try:
             frame = encode_message(_prompt(3, "chat-quit"))
@@ -746,7 +926,7 @@ def test_a_sigterm_while_the_host_closed_report_is_in_flight_waits_for_it(tmp_pa
             while time.monotonic() < deadline and not end_posts:
                 time.sleep(0.005)
             assert end_posts, "the host's stdin close was never reported"
-            proxy.send_signal(signal.SIGTERM)  # while the report awaits its answer
+            stop(proxy)  # while the report awaits its answer
             proxy.wait(timeout=30)
         finally:
             if proxy.poll() is None:
@@ -764,9 +944,12 @@ def test_a_sigterm_while_the_host_closed_report_is_in_flight_waits_for_it(tmp_pa
     # The held signal was honoured afterwards, not dropped.
     assert "received a termination signal" in diagnostics, diagnostics
     assert proxy.returncode == proxy_main.EXIT_OK, diagnostics
+    # The signal stopped the proxy, not the agent: it finished its shutdown.
+    assert saved.exists(), "the stop signal reached the agent\n" + diagnostics
 
 
-@pytest.mark.skipif(os.name != "posix", reason="raises a real SIGTERM in this process")
+# signal.raise_signal runs the C runtime's handler in this process on every OS
+# (on Windows too), so this needs no POSIX signal delivery.
 def test_main_turns_a_signal_into_a_clean_stop_and_restores_handlers(monkeypatch):
     before = (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT))
     seen: dict = {}
@@ -784,6 +967,40 @@ def test_main_turns_a_signal_into_a_clean_stop_and_restores_handlers(monkeypatch
     assert seen["handlers"][0] is seen["handlers"][1]
     assert seen["handlers"][0] not in before
     assert (signal.getsignal(signal.SIGTERM), signal.getsignal(signal.SIGINT)) == before
+
+
+@pytest.mark.skipif(not hasattr(signal, "SIGBREAK"), reason="SIGBREAK (Ctrl+Break) exists on Windows only")
+def test_main_turns_sigbreak_into_a_clean_stop_and_restores_its_handler(monkeypatch):
+    before = signal.getsignal(signal.SIGBREAK)
+    seen: dict = {}
+
+    def fake_run_proxy(**_kwargs):
+        seen["handlers"] = (signal.getsignal(signal.SIGBREAK), signal.getsignal(signal.SIGTERM))
+        signal.raise_signal(signal.SIGBREAK)
+        return 99  # never reached: the handler raises ProxyTerminated
+
+    monkeypatch.setattr(proxy_main, "run_proxy", fake_run_proxy)
+
+    code = proxy_main.main(["--agent-digest", "sha256:" + "0" * 64, "--agent-cmd", "agent"])
+
+    assert code == proxy_main.EXIT_OK
+    assert seen["handlers"][0] is seen["handlers"][1]  # handled exactly like SIGTERM
+    assert signal.getsignal(signal.SIGBREAK) == before
+
+
+def test_termination_handlers_cover_the_signals_this_platform_has():
+    previous = proxy_main._install_termination_handlers()
+    try:
+        expected = {
+            getattr(signal, name)
+            for name in proxy_main.TERMINATION_SIGNAL_NAMES
+            if hasattr(signal, name)
+        }
+        assert set(previous) == expected
+        assert {signal.SIGTERM, signal.SIGINT} <= expected
+        assert (signal.SIGBREAK in expected) if IS_WINDOWS else not hasattr(signal, "SIGBREAK")
+    finally:
+        proxy_main._restore_signal_handlers(previous)
 
 
 # ---------------------------------------------------------------------------

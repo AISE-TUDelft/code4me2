@@ -623,9 +623,11 @@ val hostResearchOs: String =
         System.getProperty("os.name").startsWith("Linux", ignoreCase = true) -> "linux"
         else -> "unsupported"
     }
+// Windows on Arm builds and runs the x64 proxy (the embeddable Python is x64 and runs
+// under emulation), matching HostPlatform.arch() in the plugin (decision D5).
 val hostResearchArch: String =
     when (System.getProperty("os.arch").lowercase()) {
-        "aarch64", "arm64" -> "aarch64"
+        "aarch64", "arm64" -> if (hostResearchOs == "windows") "x64" else "aarch64"
         "amd64", "x86_64", "x64" -> "x64"
         else -> "unsupported"
     }
@@ -724,6 +726,9 @@ val stageResearchProxy =
                 source: File,
                 destination: File,
                 skipDirectoryNames: Set<String> = emptySet(),
+                // Only the development source fallback drops bytecode. A prebuilt bundle is
+                // copied whole: the embedded Windows bundle ships its code as sourceless .pyc.
+                skipCompiledPython: Boolean = false,
             ) {
                 if (!source.exists()) return
                 source.walkTopDown().forEach { file ->
@@ -732,7 +737,7 @@ val stageResearchProxy =
                     val target = File(destination, relative)
                     if (file.isDirectory) {
                         target.mkdirs()
-                    } else if (!file.name.endsWith(".pyc")) {
+                    } else if (!(skipCompiledPython && file.name.endsWith(".pyc"))) {
                         target.parentFile?.mkdirs()
                         file.copyTo(target, overwrite = true)
                     }
@@ -824,7 +829,19 @@ val stageResearchProxy =
                     copyTree(prebuilt, platformDirectory)
                     val executableRelative = platformPrefix + executableName
                     File(staging, executableRelative).setExecutable(true, false)
-                    entrypoint = listOf(executableRelative)
+                    // An embedded-Python bundle (Windows) is a renamed signed python.exe
+                    // and names the arguments that start the proxy module.
+                    val launchArgs =
+                        File(prebuilt, "code4me-launch.json").takeIf { it.isFile }?.let { descriptor ->
+                            val document = JsonSlurper().parse(descriptor) as? Map<*, *>
+                            val args = document?.get("args") as? List<*>
+                            require(
+                                document?.get("schema_version") == 1 && args != null && args.size in 1..16 &&
+                                    args.all { it is String && it.isNotEmpty() },
+                            ) { "Proxy $platformId has an invalid code4me-launch.json" }
+                            args.map { it as String }
+                        }.orEmpty()
+                    entrypoint = listOf(executableRelative) + launchArgs
                     platformDirectory
                         .walkTopDown()
                         .filter { it.isFile }
@@ -848,6 +865,7 @@ val stageResearchProxy =
                         File(sourceRootFile, "telemetry_acp_proxy"),
                         File(staging, "py/telemetry_acp_proxy"),
                         skipDirectoryNames = setOf("__pycache__"),
+                        skipCompiledPython = true,
                     )
                     val launcher = File(staging, "run.py")
                     launcher
@@ -1048,7 +1066,10 @@ val buildResearchProxyBundle =
             logger.lifecycle("Research proxy builder using Python interpreter: $python")
             val (pyinstallerCode, pyinstallerOutput) =
                 runCommand(listOf(python, "-c", "import PyInstaller"), proxyDirFile)
-            if (pyinstallerCode != 0) {
+            // Windows Smart App Control blocks the unsigned PyInstaller executable, so the
+            // Windows proxy runs on the PSF-signed embeddable python.exe instead.
+            val embedded = targetOs == "windows"
+            if (!embedded && pyinstallerCode != 0) {
                 throw GradleException(
                     "PyInstaller is not installed for $python. Install it with:\n" +
                         "  $python -m pip install pyinstaller\n" +
@@ -1095,11 +1116,73 @@ val buildResearchProxyBundle =
                     "research",
                     "packaging/pyinstaller_entry.py",
                 )
-            val (code, output) = runCommand(command, proxyDirFile)
-            if (code != 0) {
-                throw GradleException("PyInstaller failed with exit code $code:\n$output")
-            }
-            val built = File(workDist, "telemetry-acp-proxy")
+            val built =
+                if (embedded) {
+                    val serverRootFile = serverSrcFile.parentFile
+                    val assembler = File(serverRootFile, "packaging/build_embedded_windows.py")
+                    if (!assembler.isFile) {
+                        throw GradleException(
+                            "The selected server sources lack packaging/build_embedded_windows.py; " +
+                                "build the Windows proxy from a server tag that has it.",
+                        )
+                    }
+                    // The assembler always unpacks the amd64 embeddable python.exe but installs the
+                    // wheels with this interpreter's pip and no --platform. An arm64 Python (the
+                    // default on a Windows on Arm host, which hostResearchArch reports as x64) would
+                    // put win_arm64 extension modules into a bundle labelled windows-x64 that the x64
+                    // python.exe cannot load on any host. Only an x64 interpreter may assemble it.
+                    val (platformCode, platformOutput) =
+                        runCommand(listOf(python, "-c", "import sysconfig; print(sysconfig.get_platform())"), proxyDirFile)
+                    val interpreterPlatform =
+                        platformOutput.lines().map { it.trim() }.lastOrNull { it.isNotEmpty() }.orEmpty()
+                    if (platformCode != 0 || interpreterPlatform != "win-amd64") {
+                        throw GradleException(
+                            "The Windows research proxy bundle (windows-x64) must be assembled with an x64 (win-amd64) " +
+                                "Python 3.13, but $python reports platform '$interpreterPlatform'" +
+                                (if (platformCode != 0) " (exit code $platformCode)" else "") + ". On Windows on Arm, " +
+                                "install the x64 Python 3.13 and pass PYTHON=<path to its python.exe> or " +
+                                "-PresearchProxyPython=<path>.",
+                        )
+                    }
+                    // The proxy imports only pydantic (and its four dependencies) beyond the
+                    // standard library and `research`, so it installs that pinned set alone
+                    // (decision D6): no agent lock, no pywin32. The versions match the agent
+                    // lock, so they are the wheels Microsoft's reputation was checked for.
+                    // `research` is copied whole: the proxy imports research.canonical,
+                    // research.telemetry and research.study.agents, some of them lazily, and
+                    // pruning would not shorten the longest path (telemetry/normalization).
+                    val bundleRequirements = File(proxyDirFile, "requirements-windows-bundle.txt")
+                    if (!bundleRequirements.isFile) {
+                        throw GradleException(
+                            "The Windows research proxy bundle needs the proxy-only pinned requirements file " +
+                                "$bundleRequirements, which is missing. It lists pydantic, pydantic-core, " +
+                                "annotated-types, typing-extensions and typing-inspection at the agent lock's versions.",
+                        )
+                    }
+                    val output = File(workDist, "telemetry-acp-proxy")
+                    val (code, log) =
+                        runCommand(
+                            listOf(
+                                python, assembler.absolutePath,
+                                "--output", output.absolutePath,
+                                "--exe-name", "telemetry-acp-proxy.exe",
+                                "--module", "telemetry_acp_proxy",
+                                "--requirements", bundleRequirements.absolutePath,
+                                "--copy-package", File(serverSrcFile, "research").absolutePath,
+                                "--copy-package", File(proxyDirFile, "telemetry_acp_proxy").absolutePath,
+                                "--cache", File(buildDirFile, "embedded-python-cache").absolutePath,
+                            ),
+                            proxyDirFile,
+                        )
+                    if (code != 0) throw GradleException("Embedded-Python proxy assembly failed with exit code $code:\n$log")
+                    output
+                } else {
+                    val (code, output) = runCommand(command, proxyDirFile)
+                    if (code != 0) {
+                        throw GradleException("PyInstaller failed with exit code $code:\n$output")
+                    }
+                    File(workDist, "telemetry-acp-proxy")
+                }
             if (!built.isDirectory) throw GradleException("PyInstaller did not produce $built")
             val target = File(distRootFile, "$targetOs-$targetArch")
             if (target.exists()) target.deleteRecursively()
