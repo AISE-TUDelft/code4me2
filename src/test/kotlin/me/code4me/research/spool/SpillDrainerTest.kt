@@ -1,6 +1,7 @@
 package me.code4me.research.spool
 
 import com.intellij.openapi.project.Project
+import com.sun.nio.file.ExtendedOpenOption
 import me.code4me.research.IdSequence
 import me.code4me.research.actions.ResearchEnrollmentSettings
 import me.code4me.research.bootstrap.BootstrapTransport
@@ -25,6 +26,8 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Assumptions.assumeTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.condition.EnabledOnOs
+import org.junit.jupiter.api.condition.OS
 import org.mockito.kotlin.mock
 import java.nio.file.FileSystemException
 import java.nio.file.Files
@@ -794,6 +797,40 @@ class SpillDrainerTest {
         assertTrue(restarted.pending().isEmpty(), "nothing imported after the restart")
     }
 
+    /**
+     * A real sharing violation instead of an injected one: another handle holds the import record
+     * open the way CPython or a virus scanner does (without delete sharing, then without write
+     * sharing either) while importability is revoked. Whatever the revocation manages on this
+     * machine, nothing is importable, in this IDE run or after a restart.
+     */
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `a record another handle really holds open is never importable after a revocation on Windows`() {
+        val sharings =
+            listOf(
+                setOf(StandardOpenOption.READ, ExtendedOpenOption.NOSHARE_DELETE),
+                setOf(StandardOpenOption.READ, ExtendedOpenOption.NOSHARE_DELETE, ExtendedOpenOption.NOSHARE_WRITE),
+            )
+        for (sharing in sharings) {
+            val live = SpillDrainer.ensureInbox(spool.directory)
+            assertNotNull(live, "$sharing: a fresh inbox is recorded once nothing holds the record")
+            Files.writeString(live!!.resolve("0909090909090909.jsonl"), line(listOf(event())) + "\n")
+            val record = spool.directory.resolve(SpillDrainer.RECORD_FILE)
+
+            val outcome =
+                Files.newByteChannel(record, sharing).use {
+                    val revoked = SpillDrainer.revokeImportability(spool.directory, retryDelaysMs = listOf(1L, 1L))
+                    assertNull(SpillDrainer.importableInboxOf(spool.directory), "$sharing: refused while held ($revoked)")
+                    assertNull(SpillDrainer.importableInboxOf(afterRestart().directory), "$sharing: refused after a restart ($revoked)")
+                    revoked
+                }
+
+            assertNotEquals(SpillRevocation.REMOVED, outcome, "$sharing: Windows refuses to delete a held record")
+            assertTrue(neverReadingDrainer().drain(previous).isEmpty, "$sharing: nothing is imported once it is released")
+            assertTrue(spool.pending().isEmpty())
+        }
+    }
+
     @Test
     fun `the tombstone is removed only after a fresh inbox is recorded`() {
         val held = HeldSpillFile()
@@ -1009,6 +1046,40 @@ class SpillDrainerTest {
         assertFalse(Files.exists(spool.directory))
         assertTrue(Files.exists(precious))
         assertEquals(listOf(precious), Files.list(outside).use { it.toList() })
+    }
+
+    /**
+     * A real junction, which any Windows user can create (`mklink /J` needs no privilege, unlike
+     * the symbolic links of the test above, which is skipped on most Windows machines).
+     */
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `removing the inbox or erasing the spool unlinks a real junction, never what it points at`() {
+        val outside = Files.createDirectories(root.resolve("outside"))
+        val precious = Files.writeString(outside.resolve("precious.txt"), "not the spool's")
+        createJunction(inbox.resolve("x"), outside)
+        createJunction(spool.directory.resolve("z"), outside)
+        assertTrue(Files.exists(inbox.resolve("x").resolve("precious.txt")), "the junction leads to the outside directory")
+        assertFalse(SpoolDirectories.isPlainDirectory(inbox.resolve("x")), "a junction is never taken for a plain directory")
+
+        SpillDrainer.revokeImportability(spool.directory)
+        assertTrue(SpillDrainer.removeGarbage(spool.directory))
+        assertFalse(Files.exists(inbox))
+        assertTrue(Files.exists(precious))
+
+        assertTrue(spool.discardAll())
+        assertFalse(Files.exists(spool.directory))
+        assertTrue(Files.exists(precious))
+        assertEquals(listOf(precious), Files.list(outside).use { it.toList() })
+    }
+
+    private fun createJunction(
+        link: Path,
+        target: Path,
+    ) {
+        val mklink = ProcessBuilder("cmd.exe", "/c", "mklink", "/J", link.toString(), target.toString()).redirectErrorStream(true).start()
+        val output = String(mklink.inputStream.readAllBytes())
+        check(mklink.waitFor() == 0) { "mklink /J failed: $output" }
     }
 
     @Test
