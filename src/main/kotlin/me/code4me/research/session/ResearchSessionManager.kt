@@ -17,6 +17,8 @@ import me.code4me.research.bootstrap.ManifestValidationReason
 import me.code4me.research.bootstrap.PluginCompatibility
 import me.code4me.research.bootstrap.parseInstant
 import me.code4me.research.telemetry.CanonicalEvent
+import me.code4me.research.telemetry.CanonicalEventTypes
+import me.code4me.research.telemetry.EventSource
 import me.code4me.research.telemetry.FieldClass
 import me.code4me.research.telemetry.canonicalJson
 import me.code4me.research.telemetry.parseCanonicalJson
@@ -55,6 +57,9 @@ import me.code4me.research.proxy.writeFrozenTelemetryPolicy
 import me.code4me.research.proxy.writeInferenceCredentialFile
 import me.code4me.research.spool.DurableSpool
 import me.code4me.research.spool.ResearchSpoolIpcServer
+import me.code4me.research.spool.SpillDrainer
+import me.code4me.research.spool.SpillInboxFiles
+import me.code4me.research.spool.SpillRevocation
 import me.code4me.research.spool.SpoolEventContext
 import me.code4me.research.spool.SpoolDelivery
 import me.code4me.research.spool.SpoolIpcServer
@@ -67,6 +72,7 @@ import me.code4me.research.session.SpoolDeliveryState
 import me.code4me.research.session.StudyBlockReason
 import me.code4me.research.session.StudyComponentState
 import me.code4me.services.agent.LockedFileRetry
+import me.code4me.services.agent.ManagedRuntimeInstaller
 import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -103,6 +109,18 @@ sealed interface ResearchActivationResult {
 
     /** An unexpected research failure; ordinary plugin behaviour is unaffected. */
     data class Failed(val detail: String? = null) : ResearchActivationResult
+}
+
+/** Outcome of renewing the backend sign-in after a refused capability refresh or rotation. */
+enum class ReauthenticationResult {
+    /** A backend session was acquired: the bootstrap may be retried at once. */
+    RENEWED,
+
+    /** The server refused the stored login (HTTP 401), or there is none: only a new sign-in helps. */
+    REFUSED,
+
+    /** Anything else (network, server error): retried on the next maintenance tick. */
+    FAILED,
 }
 
 /** Typed result of a session lifecycle operation; never thrown. */
@@ -409,17 +427,27 @@ class ResearchSessionManager(
     /**
      * Renews the backend sign-in when a capability refresh or session rotation
      * is refused as `NOT_AUTHENTICATED`/`NOT_PERMITTED` (the session cookie
-     * expires long before the login token). `true` means a session was acquired
-     * and the bootstrap may be retried in the same tick. `null` disables the
-     * in-tick retry; the refusal then stays retryable on later ticks.
+     * expires long before the login token). [ReauthenticationResult.RENEWED]
+     * means a session was acquired and the bootstrap may be retried in the same
+     * tick; only [ReauthenticationResult.REFUSED] closes the refresh retry gate
+     * (see [reacquireManifest]). `null` disables the in-tick retry; the refusal
+     * then stays retryable on later ticks.
      */
-    private val reauthenticate: (() -> Boolean)? = null,
+    private val reauthenticate: (() -> ReauthenticationResult)? = null,
     /**
      * How long refresh authentication may keep failing *after the held
      * capability expired* before the typed `AUTHENTICATION_REQUIRED` block is
      * shown. The runtime stays registered either way.
      */
     private val authRetryBlockAfterMs: Long = AUTH_RETRY_BLOCK_AFTER_MS,
+    /**
+     * After a refresh or rotation refusal that survived re-authentication (an
+     * expired login), no bootstrap or re-authentication request is made for this
+     * long. The delay doubles on every further surviving refusal, up to
+     * [authRetryMaxDelayMs]; see [reacquireManifest].
+     */
+    private val authRetryInitialDelayMs: Long = AUTH_RETRY_INITIAL_DELAY_MS,
+    private val authRetryMaxDelayMs: Long = AUTH_RETRY_MAX_DELAY_MS,
     /**
      * Starts the resolved packaged proxy once (`--help`) before its ACP entry is
      * registered, so a proxy that Windows Application Control blocks, or that
@@ -428,12 +456,29 @@ class ResearchSessionManager(
      * (pure tests and builds without a packaged runtime).
      */
     private val proxyPreflight: ProxyPreflight? = null,
+    /**
+     * Where this context's spool lives for a spool key (`<enrollment>::<context>`),
+     * without opening or creating it. Teardown paths use it to reach the spill
+     * inbox of a context this manager never activated (after a restart, a
+     * sign-in or an account switch). `null` derives the directory from
+     * [spoolProvider], which opens (and so creates) the spool.
+     */
+    private val spoolDirectoryProvider: ((String) -> Path)? = null,
+    /**
+     * File operations of the spill import record, inbox removal and the spool
+     * quarantine; tests simulate a file Windows keeps open.
+     */
+    private val spillInboxFiles: SpillInboxFiles = SpillInboxFiles.SYSTEM,
+    /** Builds a spill drainer for a spool and its frozen policy digest; `null` builds the default one. */
+    private val spillDrainerFactory: ((DurableSpool, String?) -> SpillDrainer)? = null,
 ) {
     init {
         require(projectKey.isNotBlank()) { "projectKey must not be blank" }
         require(defaultResumeGraceMs > 0) { "defaultResumeGraceMs must be positive" }
         require(defaultIdleTimeoutMs > 0) { "defaultIdleTimeoutMs must be positive" }
         require(authRetryBlockAfterMs >= 0) { "authRetryBlockAfterMs must not be negative" }
+        require(authRetryInitialDelayMs > 0) { "authRetryInitialDelayMs must be positive" }
+        require(authRetryMaxDelayMs >= authRetryInitialDelayMs) { "authRetryMaxDelayMs must not be below authRetryInitialDelayMs" }
     }
 
     private val log = thisLogger()
@@ -492,6 +537,54 @@ class ResearchSessionManager(
 
     @Volatile private var uploader: SpoolDelivery? = null
 
+    /**
+     * Imports what this context's proxies spilled when they could not reach the
+     * IPC endpoint ([SpillDrainer]); set by a successful activation, cleared on
+     * teardown. [spillPreviousContext] is the session the previous activation
+     * left (read before this one replaced its record): spilled events of
+     * earlier runs belong to it. [spillRunId] is the run this activation's proxy
+     * entry stamps, whose spilled events belong to the live session.
+     */
+    @Volatile private var spillDrainer: SpillDrainer? = null
+
+    @Volatile private var spillPreviousContext: SpoolEventContext? = null
+
+    @Volatile private var spillRunId: String? = null
+
+    /**
+     * The drainer of an activation in progress: its import runs before the
+     * activation takes [lock], so every teardown closes it like [spillDrainer].
+     */
+    @Volatile private var activationDrainer: SpillDrainer? = null
+
+    /**
+     * Bumped under [lock] by every teardown that closes the spill drainers
+     * ([closeSpillDrainers]). An activation's import registers its drainer only
+     * while the generation it started under is current, and appends only while
+     * it still is, so a revocation, a block or a stop that lands at any
+     * point of the import fences it, registered or not.
+     */
+    private val spillGeneration = java.util.concurrent.atomic.AtomicLong()
+
+    /**
+     * Enrollments the server accepted a bootstrap for in this manager, so the
+     * signed-in account's own: a manager lives for one sign-in (the service
+     * replaces it on sign-out), so this never names another account's
+     * enrollment. An erase deletes their context spools ([eraseAccountSpools]).
+     */
+    private val accountEnrollments = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    /**
+     * The enrollment whose context spool this manager answers for: the one it
+     * last activated or tried to activate, else the one the service named
+     * ([adoptSpoolEnrollment]). Teardown reaches that spool by path, so a
+     * manager that never activated still revokes and removes or moves aside its inbox.
+     */
+    @Volatile private var spoolEnrollmentId: String? = null
+
+    /** Spool directories derived per enrollment ([contextSpoolDirectory]), derived once. */
+    private val derivedSpoolDirectories = java.util.concurrent.ConcurrentHashMap<String, Path>()
+
     @Volatile private var maintenanceHandle: MaintenanceHandle? = null
 
     @Volatile private var scheduledHeartbeatMs: Long? = null
@@ -502,6 +595,17 @@ class ResearchSessionManager(
      * periodic liveness heartbeats never set it (ISSUE-06).
      */
     @Volatile private var pendingActivityReport = false
+
+    /**
+     * True when a qualifying participant action (an IDE event or a prompt)
+     * arrived after the session it would have refreshed had ended: idle past
+     * the timeout, or ended with a rotation pending. [adoptRotatedManifest] then
+     * starts the session that replaces it, exactly once, and reports it once;
+     * without this an agent-only participant's new session stayed NOT_STARTED
+     * until their next prompt. Guarded by [lock]; cleared on adoption and on
+     * every teardown ([clearTransientConditions]).
+     */
+    @Volatile private var startOnAdopt = false
 
     @Volatile private var activePrivacyPolicy: PrivacyPolicy = PrivacyPolicy.default()
 
@@ -542,6 +646,32 @@ class ResearchSessionManager(
 
     /** When refresh authentication first failed, for the [authRetryBlockAfterMs] timer. */
     @Volatile private var authFailureSinceMs: Long? = null
+
+    /**
+     * The retry gate after an authentication refusal that survived
+     * re-authentication: until [AuthRetryGate.notBeforeMs] the remembered
+     * refusal is answered without any bootstrap or re-authentication request.
+     * `null` when the last answer was not such a refusal, after
+     * [authenticationRestored] and on teardown ([clearTransientConditions]).
+     */
+    private val authRetryGate = java.util.concurrent.atomic.AtomicReference<AuthRetryGate?>(null)
+
+    /**
+     * Bumped by every clear of the gate ([authenticationRestored],
+     * [clearTransientConditions], an answer that is not an authentication
+     * refusal) under [authRetryLock], so an attempt that was in flight across a
+     * clear never closes the gate afterwards.
+     */
+    private val authRetryGeneration = java.util.concurrent.atomic.AtomicLong()
+
+    /** Orders explicit clears against [closeAuthRetryGate]; never held across I/O, and [lock] is never taken inside it. */
+    private val authRetryLock = Any()
+
+    private class AuthRetryGate(
+        val notBeforeMs: Long,
+        val delayMs: Long,
+        val refusal: BootstrapResult,
+    )
 
     @Volatile private var active = false
 
@@ -649,26 +779,35 @@ class ResearchSessionManager(
         if (stopped || !isCurrent()) {
             return ResearchActivationResult.Blocked(StudyBlockReason.REVOKED, "research session manager is stopped")
         }
-        // Membership first (plan 05.5 step 1): a terminal enrollment never
-        // reaches the bootstrap or session endpoints.
-        val discovery = safeDiscovery()
-        if (discovery is EnrollmentDiscovery.Terminal) {
-            val detail = "This enrollment is ${discovery.status.lowercase()}; it cannot be activated."
-            markBlocked(StudyBlockReason.REVOKED, detail)
-            return ResearchActivationResult.Blocked(StudyBlockReason.REVOKED, detail)
-        }
-        // Host preflight (A-03): without a usable AI Assistant the research entry
-        // can never be launched, so block with a participant-actionable reason
-        // before any bootstrap request is made.
-        when (val preflight = runHostPreflight()) {
-            is HostPreflightResult.Blocked -> {
-                markBlocked(preflight.reason, preflight.detail)
-                return ResearchActivationResult.Blocked(preflight.reason, preflight.detail)
-            }
-            is HostPreflightResult.Ok, null -> Unit
-        }
+        // One activation at a time. A losing concurrent activation changes nothing:
+        // not the spool an erase reaches, not the runtime the winner is preparing.
         if (!activationInProgress.compareAndSet(false, true)) return ResearchActivationResult.Retryable("Agent preparation is already running.")
         return try {
+            // From here on this context's spool (and spill inbox) is this enrollment's,
+            // whether or not the activation succeeds: a definitive end below revokes it by path.
+            spoolEnrollmentId = enrollmentId
+            // A revocation from here on (a sign-out, an erase, an ended enrollment racing
+            // this activation) wins: the activation then records no spill inbox.
+            val spillEpoch = contextSpoolDirectory(enrollmentId)?.let { SpillDrainer.revocationEpoch(it) }
+            // Membership first (plan 05.5 step 1): a terminal enrollment never
+            // reaches the bootstrap or session endpoints.
+            val discovery = safeDiscovery()
+            if (discovery is EnrollmentDiscovery.Terminal) {
+                val detail = "This enrollment is ${discovery.status.lowercase()}; it cannot be activated."
+                // The server says the enrollment is over: what its proxies spilled is never imported.
+                markBlocked(StudyBlockReason.REVOKED, detail, endsCollection = true)
+                return ResearchActivationResult.Blocked(StudyBlockReason.REVOKED, detail)
+            }
+            // Host preflight (A-03): without a usable AI Assistant the research entry
+            // can never be launched, so block with a participant-actionable reason
+            // before any bootstrap request is made.
+            when (val preflight = runHostPreflight()) {
+                is HostPreflightResult.Blocked -> {
+                    markBlocked(preflight.reason, preflight.detail)
+                    return ResearchActivationResult.Blocked(preflight.reason, preflight.detail)
+                }
+                is HostPreflightResult.Ok, null -> Unit
+            }
             deactivateRuntime()
             var preparation: AgentPreparation? = null
             var preparedAgent: PackagedAgentInstall.Ready? = null
@@ -705,13 +844,13 @@ class ResearchSessionManager(
                 }
                 is BootstrapTransportResult.Failure -> {
                     val reason = response.rejection?.let { blockReasonFor(it) } ?: StudyBlockReason.TRANSPORT_FAILED
-                    markBlocked(reason, response.message)
+                    markBlocked(reason, response.message, endsCollection = endsCollection(response.rejection, discovery, enrollmentId))
                     return if (response.retryable) ResearchActivationResult.Retryable(response.message)
                     else ResearchActivationResult.Blocked(reason, response.message, response.rejection)
                 }
                 is BootstrapTransportResult.Revoked -> {
                     val reason = blockReasonFor(response.rejection)
-                    markBlocked(reason, response.reason)
+                    markBlocked(reason, response.reason, endsCollection = endsCollection(response.rejection, discovery, enrollmentId))
                     return ResearchActivationResult.Blocked(reason, response.reason, response.rejection)
                 }
                 null -> Unit // In-process/legacy transports retain their existing bootstrap contract.
@@ -721,6 +860,8 @@ class ResearchSessionManager(
             when (result.status) {
                 BootstrapStatus.OK -> {
                     val validManifest = result.manifest
+                    // The server accepted the signed-in account for this enrollment.
+                    if (validManifest != null) accountEnrollments += enrollmentId
                     if (validManifest == null) {
                         markBlocked(StudyBlockReason.MANIFEST_INVALID, "validated manifest was not returned")
                         ResearchActivationResult.Blocked(StudyBlockReason.MANIFEST_INVALID, "validated manifest was not returned")
@@ -731,7 +872,13 @@ class ResearchSessionManager(
                         }
                         if (!current()) return ResearchActivationResult.Blocked(StudyBlockReason.PREPARATION_CANCELLED, "Agent preparation cancelled.")
                         preparedAgent?.let { ready ->
-                            packagedAgentInstaller.validate(ready)?.let { detail ->
+                            // Cancellable like the proxy preflight below: on Windows the self-check
+                            // can run for two minutes, and Cancel, sign-out or stop() must end it.
+                            packagedAgentInstaller.validate(ready, current)?.let { detail ->
+                                // A check stopped by a cancellation decided nothing: not a failure.
+                                if (!current() || detail == ManagedRuntimeInstaller.SELF_CHECK_CANCELLED) {
+                                    return ResearchActivationResult.Blocked(StudyBlockReason.PREPARATION_CANCELLED, "Agent preparation cancelled.")
+                                }
                                 markBlocked(StudyBlockReason.PREPARATION_FAILED, detail)
                                 return ResearchActivationResult.Blocked(StudyBlockReason.PREPARATION_FAILED, detail)
                             }
@@ -754,6 +901,15 @@ class ResearchSessionManager(
                                     return ResearchActivationResult.Blocked(StudyBlockReason.PREPARATION_CANCELLED, "Agent preparation cancelled.")
                             }
                         if (!current()) return ResearchActivationResult.Blocked(StudyBlockReason.PREPARATION_CANCELLED, "Agent preparation cancelled.")
+                        // Import what proxies spilled while the IDE could not take it,
+                        // before the uploader starts but outside the lock: the import
+                        // reads and fsyncs files, and stop() (the UI thread at project
+                        // close) must never wait for it. Every append re-checks that
+                        // this activation is still current (the caller's check first,
+                        // then this manager's state, so a stop() that lands during the
+                        // caller's check is still seen) and that its drainer is open.
+                        val spillImport =
+                            importSpillBeforeStart(enrollmentId, validManifest) { isCurrent() && !stopped && !preparationCancelled }
                         // Serialize the resource-producing half of activation
                         // with stop(). If logout won while bootstrap was in
                         // flight, this old manager must never register a late
@@ -771,6 +927,9 @@ class ResearchSessionManager(
                                     discoveryActive = discovery is EnrollmentDiscovery.Active,
                                     preparedAgent = preparedAgent,
                                     preResolvedProxy = preResolvedProxy,
+                                    spillImport = spillImport,
+                                    storedRevocationConfirmed = confirmsRevocation(discovery, enrollmentId),
+                                    spillEpoch = spillEpoch,
                                 )
                             }
                         }
@@ -778,7 +937,11 @@ class ResearchSessionManager(
                 }
                 BootstrapStatus.BLOCKED -> {
                     val reason = blockReasonFor(result)
-                    markBlocked(reason, result.reason)
+                    markBlocked(
+                        reason,
+                        result.reason,
+                        endsCollection = result.validationReason == null && endsCollection(result.rejection, discovery, enrollmentId),
+                    )
                     ResearchActivationResult.Blocked(reason, result.reason, result.rejection)
                 }
                 BootstrapStatus.REFRESH_REQUIRED -> {
@@ -923,10 +1086,18 @@ class ResearchSessionManager(
         if (stopped || !isActive || afterRefresh == null || afterRefresh.isTerminal || held == null) {
             return ResearchMaintenanceResult.Inactive("research session is no longer active")
         }
+        // An expired login: while the retry gate is closed and the held capability
+        // has expired, the activity report could only be refused, so it is not
+        // sent and stays pending (it is only consumed when sent). The heartbeat is
+        // still sent: the server checks the study and the session before the
+        // capability, so a stopped study still ends collection on this tick, and
+        // its expired-capability answer leads to the forced refresh below, which
+        // the gate answers without a request.
+        val deferActivity = closedAuthRetryGate() != null && capabilityExpired(held)
         // Real qualifying activity observed locally is reported explicitly; a
         // plain heartbeat is liveness only and must never fabricate activity.
         var activitySeconds: Long? = null
-        when (val activity = flushPendingActivityReport(held, afterRefresh)) {
+        when (val activity = if (deferActivity) null else flushPendingActivityReport(held, afterRefresh)) {
             null, is SessionHeartbeat.ExpiredCapability, is SessionHeartbeat.Retryable -> Unit
             is SessionHeartbeat.Paused -> {
                 markPaused(activity.detail)
@@ -961,11 +1132,15 @@ class ResearchSessionManager(
                         serverCode = serverStateCode(stateBlock),
                     )
                 } else {
+                    drainSpillAfterAcceptedTick()
                     ResearchMaintenanceResult.Maintained(heartbeat.heartbeatSeconds ?: activitySeconds, capabilityRefreshed)
                 }
             }
             is SessionHeartbeat.ExpiredCapability -> when (val forced = refreshCapabilityIfNeeded(force = true)) {
-                is CapabilityRefresh.Refreshed -> ResearchMaintenanceResult.Maintained(null, true)
+                is CapabilityRefresh.Refreshed -> {
+                    drainSpillAfterAcceptedTick()
+                    ResearchMaintenanceResult.Maintained(null, true)
+                }
                 is CapabilityRefresh.Rotated -> maintenanceResultOf(finishRotation(forced.manifest, forced.session))
                 is CapabilityRefresh.Blocked -> terminalMaintenance(forced.reason, forced.detail, forced.rejection?.name)
                 is CapabilityRefresh.Paused -> {
@@ -981,6 +1156,24 @@ class ResearchSessionManager(
             }
             is SessionHeartbeat.Terminal -> terminalMaintenance(heartbeat.reason, heartbeat.detail, heartbeat.detail)
             is SessionHeartbeat.Retryable -> ResearchMaintenanceResult.Retryable(heartbeat.detail)
+        }
+    }
+
+    /**
+     * The participant's sign-in works again (a new sign-in, or membership
+     * discovery answered with the current login): open the refresh retry gate
+     * so the next maintenance tick re-bootstraps at once. Safe at any time,
+     * from any thread and any number of times: it starts, restarts and tears
+     * down nothing, and leaves the [StudyBlockReason.AUTHENTICATION_REQUIRED]
+     * timer to the next bootstrap answer.
+     */
+    fun authenticationRestored() = clearAuthRetryGate()
+
+    /** Forget the retry gate and its delay; an attempt in flight cannot close it again. */
+    private fun clearAuthRetryGate() {
+        synchronized(authRetryLock) {
+            authRetryGeneration.incrementAndGet()
+            authRetryGate.set(null)
         }
     }
 
@@ -1009,17 +1202,12 @@ class ResearchSessionManager(
     }
 
     /**
-     * Withdrawal/confirmed server revocation: terminal, no further events,
-     * proxy torn down, `REVOKED` persisted so a restart cannot resume it.
-     */
-    fun onRevoked(): ResearchSessionResult = revoke(persistRevoked = true, detail = "study enrollment was revoked")
-
-    /**
      * A server answer that names the enrollment as revoked/inactive/stopped (or
      * any other refusal that maps to [StudyBlockReason.REVOKED]). Only a
      * *confirmed* revocation is persisted as `REVOKED`: the server code must be
      * exactly `REVOKED` or `ENROLLMENT_NOT_ACTIVE` and, when membership
-     * discovery is wired, `participants/me` must agree (Terminal/None). Every
+     * discovery is wired, `participants/me` must agree (Terminal, None, or
+     * another enrollment active). Every
      * other code (a stopped or closed study, an unknown refusal, a revocation
      * discovery does not confirm) blocks in memory and suspends the local
      * session instead, so the next activation re-checks the server rather than
@@ -1033,6 +1221,10 @@ class ResearchSessionManager(
         val persist = revocationCode && revocationConfirmed()
         revoke(
             persistRevoked = persist,
+            // Only a definitive end revokes what proxies spilled: a confirmed
+            // revocation or a stopped or closed study. Any other refusal is temporary
+            // (D-04, see [endsCollection]): the record stays for the next activation.
+            endsCollection = persist || serverCode == STUDY_STOPPED_CODE || serverCode == STUDY_CLOSED_CODE,
             detail =
                 detail
                     ?: when (serverCode) {
@@ -1042,20 +1234,25 @@ class ResearchSessionManager(
         )
     }
 
-    /** True when no discovery is wired (bootstrap is the authority) or discovery agrees the enrollment is over. */
+    /**
+     * True when no discovery is wired (bootstrap is the authority) or discovery
+     * agrees the enrollment this manager answers for is over (see [confirmsRevocation]).
+     */
     private fun revocationConfirmed(): Boolean {
         if (enrollmentDiscoveryProvider == null) return true
-        return when (safeDiscovery()) {
-            is EnrollmentDiscovery.Terminal, EnrollmentDiscovery.None -> true
-            is EnrollmentDiscovery.Active, is EnrollmentDiscovery.Unavailable, null -> false
-        }
+        return confirmsRevocation(safeDiscovery(), manifest?.enrollmentId ?: spoolEnrollmentId)
     }
 
     private fun revoke(
         persistRevoked: Boolean,
+        endsCollection: Boolean,
         detail: String,
     ): ResearchSessionResult {
         val current = session
+        // Collection ended for good: nothing a proxy spilled is imported later,
+        // and the endpoint refuses deliveries before it closes ([endCollection]).
+        if (endsCollection) endCollection()
+        // Closes the spill drainers too: nothing is imported from here on.
         deactivateRuntime()
         synchronized(lock) {
             active = false
@@ -1084,30 +1281,6 @@ class ResearchSessionManager(
             sessionStore.save(next)
         }
         return ResearchSessionResult.Applied(session?.state ?: SessionState.REVOKED)
-    }
-
-    /** Consent pause: collectors/proxy stop, no new events, session is suspended. */
-    fun onConsentPaused(): ResearchSessionResult {
-        val current = session
-        deactivateRuntime()
-        synchronized(lock) {
-            active = false
-            consentState = StudyComponentState.PAUSED
-            blockReasonDetail = "participant consent is paused"
-        }
-        if (current != null && !current.isTerminal) {
-            val now = clock()
-            val currentMachine = machine
-            val suspended =
-                if (currentMachine != null && currentMachine.canTransition(current.state, SessionState.SUSPENDED)) {
-                    currentMachine.suspend(current, now)
-                } else {
-                    current
-                }
-            session = suspended
-            sessionStore.save(suspended)
-        }
-        return ResearchSessionResult.Applied(session?.state ?: SessionState.NOT_STARTED)
     }
 
     /** Start an agent run inside the live session; a prior live run is cancelled. */
@@ -1170,8 +1343,147 @@ class ResearchSessionManager(
      */
     fun quarantineSpool(): Path? {
         deactivateRuntime()
-        return runCatching { spool?.quarantine() }.getOrNull()
+        val activated = spool
+        val owned = ownedSpoolDirectory()
+        if (activated != null && (owned == null || activated.directory == owned)) {
+            return runCatching { activated.quarantine(spillInboxFiles.move) }.getOrNull()
+        }
+        // Not activated by this manager (a restart, a sign-in or an account switch
+        // before any activation), or activated for an earlier enrollment: the
+        // context's spool, spill inbox included, is moved aside by path.
+        val earlier = activated?.let { runCatching { it.quarantine(spillInboxFiles.move) }.getOrNull() }
+        return owned?.let { DurableSpool.quarantineDirectory(it, clock(), spillInboxFiles.move) } ?: earlier
     }
+
+    /**
+     * Name the enrollment whose context spool this manager answers for when it
+     * has not tried to activate one yet (the service's project-local hint), so
+     * a sign-out, an erase or an ended enrollment reaches its spill inbox by
+     * path. An enrollment this manager activated or tried to activate wins.
+     */
+    fun adoptSpoolEnrollment(enrollmentId: String?) {
+        if (enrollmentId.isNullOrBlank()) return
+        if (spoolEnrollmentId == null) spoolEnrollmentId = enrollmentId
+    }
+
+    /**
+     * Collection ended for a reason other than the IDE or the
+     * project simply going away (see [endsCollection]): consent required or
+     * withdrawn, a stopped study, an ended or revoked enrollment, an erase, a
+     * sign-out, an account or server switch, no membership. Nothing this
+     * context's proxies spilled, before or from now on, is ever imported, also
+     * when a file operation fails, when Windows keeps a directory that holds an
+     * open spill file, and after a restart. In this order, each step best
+     * effort and never throwing:
+     *
+     * 1. importability is revoked ([SpillDrainer.revokeImportability]) for every
+     *    spool directory this manager answers for, also one it never activated
+     *    (derived from [spoolEnrollmentId]); no drainer of any manager appends
+     *    from those inboxes once this step returns;
+     * 2. the IPC endpoint answers new deliveries with a 4xx, which the proxies
+     *    take as a rejection: neither appended to the durable spool nor spilled;
+     * 3. this manager's drainers are closed (an activation's import is fenced);
+     * 4. the inboxes are deleted; one Windows keeps is garbage, deleted by a
+     *    later pass and never read.
+     *
+     * The caller then closes the endpoint (or stops the manager) and
+     * quarantines or erases as before. `true` once no inbox is left.
+     */
+    fun endCollection(): Boolean {
+        val directories = revokeSpillImport()
+        runCatching { ipcServer?.refuseDeliveries() }
+        closeSpillDrainers()
+        return directories.all { directory -> SpillDrainer.removeGarbage(directory, spillInboxFiles) }
+    }
+
+    /**
+     * The server reports [enrollmentIds] as ended for this account: nothing this
+     * context's proxies spilled for any of them is imported. The enrollment
+     * this manager answers for ends collection ([endCollection]); for the
+     * others importability is revoked and the inbox deleted, by path. Never throws.
+     */
+    fun endEnrollments(enrollmentIds: Collection<String>) {
+        val ended = enrollmentIds.filter { it.isNotBlank() }.toSet()
+        if (ended.isEmpty()) return
+        val answering = manifest?.enrollmentId ?: spoolEnrollmentId
+        if (answering != null && answering in ended) endCollection()
+        for (enrollmentId in ended) {
+            val directory = contextSpoolDirectory(enrollmentId) ?: continue
+            revokeSpillImport(listOf(directory))
+            SpillDrainer.removeGarbage(directory, spillInboxFiles)
+        }
+    }
+
+    /**
+     * Step 1 of [endCollection]: revoke
+     * importability of [directories]. A record that could be neither deleted
+     * nor overwritten is refused for the rest of this IDE run and, where its
+     * tombstone could be created, after a restart too ([SpillDrainer.TOMBSTONE_FILE]),
+     * with one warning. Returns [directories].
+     */
+    private fun revokeSpillImport(directories: List<Path> = spillDirectories()): List<Path> {
+        val deniedInMemory =
+            directories.count { directory -> SpillDrainer.revokeImportability(directory, spillInboxFiles) == SpillRevocation.DENIED_IN_MEMORY }
+        if (deniedInMemory > 0) {
+            log.warn("Research spill import record could not be removed; import is refused in memory and by its tombstone where one could be written")
+        }
+        return directories
+    }
+
+    /** The spool directories whose spill inbox this manager answers for: activated, derived, or read by a drainer. */
+    private fun spillDirectories(): List<Path> =
+        listOfNotNull(spool?.directory, ownedSpoolDirectory(), spillDrainer?.spoolDirectory, activationDrainer?.spoolDirectory).distinct()
+
+    /**
+     * Privacy erase of what this context holds for the signed-in account
+     * beyond the spool [spoolEnrollmentId] names (the caller deletes that one):
+     * for each enrollment this manager can attribute to the account
+     * ([accountEnrollments] plus [enrollmentIds], which must be attributed the
+     * same way), this context's spool directory with its spill inbox, and the
+     * copies of it a sign-out moved aside. Spools of other contexts (other
+     * projects) are left to their own erase; an enrollment never attributed to
+     * this account is never touched. Never throws; returns what could not be
+     * deleted (empty once nothing of those spools is left).
+     */
+    fun eraseAccountSpools(enrollmentIds: Collection<String> = emptyList()): List<Path> {
+        val owned = ownedSpoolDirectory()
+        val left = ArrayList<Path>()
+        for (enrollmentId in (accountEnrollments + enrollmentIds).filter { it.isNotBlank() }.toSortedSet()) {
+            val directory = contextSpoolDirectory(enrollmentId) ?: continue
+            if (directory != owned) {
+                // Importability first: what cannot be deleted now is never imported.
+                revokeSpillImport(listOf(directory))
+                if (!DurableSpool.deleteDirectory(directory)) {
+                    left.add(directory)
+                    // A partial delete may have taken the tombstone but not a held record: revoke again.
+                    revokeSpillImport(listOf(directory))
+                }
+            }
+            for (copy in quarantinedCopiesOf(directory)) {
+                if (!DurableSpool.deleteDirectory(copy)) left.add(copy)
+            }
+        }
+        if (left.isNotEmpty()) log.warn("Research spools of earlier enrollments could not be deleted completely")
+        return left
+    }
+
+    /** What [DurableSpool.quarantine] moved [directory] aside to (`<name>-quarantine-<stamp>[-n]`). */
+    private fun quarantinedCopiesOf(directory: Path): List<Path> {
+        val parent = directory.parent ?: return emptyList()
+        val prefix = "${directory.fileName}-quarantine-"
+        return runCatching {
+            java.nio.file.Files.list(parent).use { stream -> stream.filter { it.fileName.toString().startsWith(prefix) }.toList() }
+        }.getOrDefault(emptyList())
+    }
+
+    /**
+     * True while this context's spool directory is still on disk where an
+     * activation would open it (a privacy erase checks that nothing was left
+     * behind). Never throws.
+     */
+    fun spoolRemainsOnDisk(): Boolean =
+        runCatching { ownedSpoolDirectory()?.let { java.nio.file.Files.exists(it, java.nio.file.LinkOption.NOFOLLOW_LINKS) } ?: false }
+            .getOrDefault(false)
 
     /**
      * Stop the manager: optionally ship the spool tail with one bounded
@@ -1241,14 +1553,24 @@ class ResearchSessionManager(
         discoveryActive: Boolean,
         preparedAgent: PackagedAgentInstall.Ready? = null,
         preResolvedProxy: PreResolvedProxy? = null,
+        spillImport: SpillImport? = null,
+        storedRevocationConfirmed: Boolean = false,
+        spillEpoch: Long? = null,
     ): ResearchActivationResult {
         val now = clock()
         val policy = policyFor(validManifest)
         val newMachine = SessionStateMachine(policy.resumeGraceMs, policy.idleTimeoutMs)
+        // The session the previous activation left, read before this activation
+        // resolves (and later overwrites) it: what that activation's proxies
+        // spilled belongs to it, never to a session opened now. The spill import
+        // (outside the lock) already read it.
+        val previousRecord =
+            if (spillImport != null) spillImport.previousRecord else runCatching { sessionStore.load(sessionKey(enrollmentId)) }.getOrNull()
         val resolution = resolveSession(enrollmentId, newMachine, now, discoveryActive)
         val blocked = resolution.blockedReason
         if (blocked != null) {
-            markBlocked(blocked, resolution.blockedDetail)
+            // A stored revocation the server does not contradict is a definitive end.
+            markBlocked(blocked, resolution.blockedDetail, endsCollection = blocked == StudyBlockReason.REVOKED && storedRevocationConfirmed)
             return ResearchActivationResult.Blocked(blocked, resolution.blockedDetail)
         }
         val resolvedSession =
@@ -1270,15 +1592,27 @@ class ResearchSessionManager(
             )
         val resumed = resolution.resumed && !adoptedManifestId
         val resolvedSpool =
-            try {
-                // Context-scoped spool: two windows of the same enrollment never
-                // share a spool directory/queue.
-                spoolProvider("${validManifest.enrollmentId}::$contextId")
-            } catch (exception: Exception) {
-                markFailed(StudyBlockReason.TRANSPORT_FAILED, exception.message)
-                return ResearchActivationResult.Failed(exception.message)
-            }
+            spillImport?.spool
+                ?: try {
+                    // Context-scoped spool: two windows of the same enrollment never
+                    // share a spool directory/queue.
+                    spoolProvider(contextSpoolKey(validManifest.enrollmentId))
+                } catch (exception: Exception) {
+                    markFailed(StudyBlockReason.TRANSPORT_FAILED, exception.message)
+                    return ResearchActivationResult.Failed(exception.message)
+                }
         val resolvedPolicy = privacyPolicyFor(validManifest).withComputedDigest()
+
+        // What proxies spilled while the IDE could not take it (a crash, a kill,
+        // a power-off) was imported before the lock was taken, under the frozen
+        // policy and attributed to the previous session ([importSpillBeforeStart]),
+        // so it is in the spool before the uploader starts below. A drainer a
+        // teardown closed or made stale meanwhile is never installed: the
+        // maintenance tick imports through a fresh one instead.
+        val drainer =
+            spillImport?.drainer?.takeIf { !it.isClosed && spillGeneration.get() == spillImport.generation }
+                ?: newSpillDrainer(resolvedSpool, resolvedPolicy)
+        val previousSpillContext = spillImport?.previousContext ?: spillContextOf(previousRecord, validManifest)
 
         // D-2/TA-01: exactly one native agent run per activation. It is minted
         // before the IPC endpoint and the ACP entry so both carry the same id
@@ -1300,7 +1634,7 @@ class ResearchSessionManager(
                 ipcServerFactory?.invoke(resolvedSpool)
                     ?: ResearchSpoolIpcServer(
                         resolvedSpool,
-                        onEventAppended = { noteAgentActivity() },
+                        onEventAppended = { event -> noteAgentActivity(event) },
                         eventContext = SpoolEventContext(
                             validManifest.studyId,
                             validManifest.enrollmentId,
@@ -1317,7 +1651,18 @@ class ResearchSessionManager(
 
         // The ACP entry must point the proxy at the live IPC endpoint and hand
         // it that server's capability (never the server session capability).
-        val runtimeSetup = prepareProxyRuntime(startedIpc, validManifest, resolvedPolicy, agentRun.runId, preparedAgent, preResolvedProxy)
+        val runtimeSetup =
+            prepareProxyRuntime(
+                startedIpc,
+                validManifest,
+                resolvedPolicy,
+                agentRun.runId,
+                preparedAgent,
+                preResolvedProxy,
+                spoolDirectory = resolvedSpool.directory,
+                // No epoch (the context's directory could not be derived): nothing is recorded.
+                spillEpoch = spillEpoch ?: -1L,
+            )
         if (runtimeSetup is RuntimeSetup.Failed) {
             markBlocked(runtimeSetup.reason, runtimeSetup.detail)
             return ResearchActivationResult.Blocked(runtimeSetup.reason, runtimeSetup.detail)
@@ -1345,6 +1690,10 @@ class ResearchSessionManager(
             currentRun = agentRun
             spool = resolvedSpool
             uploader = (uploaderStart as? UploaderStart.Started)?.delivery
+            spillDrainer = drainer
+            activationDrainer = null
+            spillPreviousContext = previousSpillContext
+            spillRunId = agentRun.runId
             activePrivacyPolicy = resolvedPolicy
             privacyFilter = PrivacyFilter(resolvedPolicy)
             consentState = StudyComponentState.AVAILABLE
@@ -1577,43 +1926,113 @@ class ResearchSessionManager(
      * [authRetryBlockAfterMs] does the participant see
      * [StudyBlockReason.AUTHENTICATION_REQUIRED] (a transient block: the
      * runtime stays registered and the next successful refresh clears it).
+     *
+     * An expired login closes a retry gate: the bootstrap answered
+     * `NOT_AUTHENTICATED` and the [reauthenticate] hook reported the stored
+     * login itself refused ([ReauthenticationResult.REFUSED]). Until the gate's
+     * not-before time the remembered refusal is answered without any bootstrap
+     * or re-authentication request. The delay starts at
+     * [authRetryInitialDelayMs] and doubles on every further such refusal up to
+     * [authRetryMaxDelayMs]. Nothing else closes it: a `NOT_PERMITTED` answer
+     * (an untyped 403, possibly from in front of the backend), a renewal that
+     * failed for another reason ([ReauthenticationResult.FAILED]), a renewed
+     * session the bootstrap still refuses, or no hook at all retry on the next
+     * tick as before. Any answer that is not an authentication refusal (a
+     * manifest, a transport failure, another refusal) clears the gate and its
+     * delay, as do [authenticationRestored] and a teardown. The
+     * [authRetryBlockAfterMs] timer runs on gated answers too.
      * Never holds the manager lock (network).
      */
     private fun reacquireManifest(held: BootstrapManifest): BootstrapResult {
+        // Read before the gate and before any request: an explicit clear from
+        // here on keeps this attempt from closing the gate ([closeAuthRetryGate]).
+        val generation = authRetryGeneration.get()
+        val gate = authRetryGate.get()
+        if (gate != null && clock() < gate.notBeforeMs) {
+            noteAuthenticationFailure(held)
+            return gate.refusal
+        }
         bootstrap.invalidate(held.enrollmentId)
         var result = bootstrap.acquire(held.enrollmentId)
+        var reauthentication: ReauthenticationResult? = null
         if (result.status == BootstrapStatus.BLOCKED && result.rejection.isAuthenticationRefusal()) {
-            val renew = reauthenticate
-            val renewed =
-                renew != null &&
+            reauthentication =
+                reauthenticate?.let { renew ->
                     try {
                         renew()
                     } catch (_: Exception) {
-                        false
+                        ReauthenticationResult.FAILED
                     }
-            if (renewed) {
+                }
+            if (reauthentication == ReauthenticationResult.RENEWED) {
                 bootstrap.invalidate(held.enrollmentId)
                 result = bootstrap.acquire(held.enrollmentId)
             }
         }
         if (result.status == BootstrapStatus.BLOCKED && result.rejection.isAuthenticationRefusal()) {
             noteAuthenticationFailure(held)
-        } else if (result.status == BootstrapStatus.OK) {
-            authFailureSinceMs = null
-            clearTransient(StudyBlockReason.AUTHENTICATION_REQUIRED)
+            if (result.rejection == BootstrapRejection.NOT_AUTHENTICATED && reauthentication == ReauthenticationResult.REFUSED) {
+                closeAuthRetryGate(gate, generation, result)
+            }
+        } else {
+            // Through the generation too: a slower refused attempt that started
+            // before this answer must not close the gate after it.
+            clearAuthRetryGate()
+            if (result.status == BootstrapStatus.OK) {
+                authFailureSinceMs = null
+                clearTransient(StudyBlockReason.AUTHENTICATION_REQUIRED)
+            }
         }
         return result
     }
 
+    /**
+     * Close the retry gate after an expired-login refusal, with the delay
+     * doubled from [previous] (the gate this attempt started from). Left alone
+     * when it was cleared explicitly since the attempt read [generation]
+     * ([authenticationRestored], a teardown) or when another attempt changed it
+     * meanwhile. Logged once per closing.
+     */
+    private fun closeAuthRetryGate(
+        previous: AuthRetryGate?,
+        generation: Long,
+        refusal: BootstrapResult,
+    ) {
+        val delayMs =
+            previous?.let { (it.delayMs * 2).coerceAtMost(authRetryMaxDelayMs) } ?: authRetryInitialDelayMs
+        val remembered = BootstrapResult(BootstrapStatus.BLOCKED, reason = refusal.reason, rejection = refusal.rejection)
+        val closed =
+            synchronized(authRetryLock) {
+                if (authRetryGeneration.get() != generation || authRetryGate.get() !== previous) {
+                    false
+                } else {
+                    authRetryGate.set(AuthRetryGate(clock() + delayMs, delayMs, remembered))
+                    true
+                }
+            }
+        if (closed) {
+            log.info(
+                "Research sign-in was refused (${refusal.rejection?.name}) and the stored login was refused too; " +
+                    "the next bootstrap and sign-in attempt waits ${delayMs / SECONDS_TO_MILLIS} s.",
+            )
+        }
+    }
+
+    /** The retry gate while it is closed, else `null`. */
+    private fun closedAuthRetryGate(): AuthRetryGate? = authRetryGate.get()?.takeIf { clock() < it.notBeforeMs }
+
     private fun BootstrapRejection?.isAuthenticationRefusal(): Boolean =
         this == BootstrapRejection.NOT_AUTHENTICATED || this == BootstrapRejection.NOT_PERMITTED
+
+    private fun capabilityExpired(held: BootstrapManifest): Boolean {
+        val expires = parseInstant(held.sessionCapability.expiresAt)
+        return expires != null && !instantClock().isBefore(expires)
+    }
 
     private fun noteAuthenticationFailure(held: BootstrapManifest) {
         val now = clock()
         val since = authFailureSinceMs ?: now.also { authFailureSinceMs = it }
-        val expires = parseInstant(held.sessionCapability.expiresAt)
-        val heldExpired = expires != null && !instantClock().isBefore(expires)
-        if (heldExpired && now - since >= authRetryBlockAfterMs) {
+        if (capabilityExpired(held) && now - since >= authRetryBlockAfterMs) {
             setTransient(StudyBlockReason.AUTHENTICATION_REQUIRED, AUTHENTICATION_REQUIRED_DETAIL)
         }
     }
@@ -2111,6 +2530,10 @@ class ResearchSessionManager(
      * rotation would be refused as a run mismatch. The uploader capability and
      * the inference credential are applied by the caller after the lock is
      * released ([applyRefreshedCredentials]).
+     *
+     * A participant action that arrived while the ended session was being
+     * replaced ([startOnAdopt]) starts the adopted session here, once; its
+     * activity is reported on the next maintenance tick.
      */
     private fun adoptRotatedManifest(fresh: BootstrapManifest): ResearchSession {
         val rotated =
@@ -2123,7 +2546,8 @@ class ResearchSessionManager(
                 contextId = contextId,
             )
         val policy = policyFor(fresh)
-        machine = SessionStateMachine(policy.resumeGraceMs, policy.idleTimeoutMs)
+        val rotatedMachine = SessionStateMachine(policy.resumeGraceMs, policy.idleTimeoutMs)
+        machine = rotatedMachine
         manifest = fresh
         val refreshedPolicy = privacyPolicyFor(fresh).withComputedDigest()
         if (refreshedPolicy.policyDigest != activePrivacyPolicy.policyDigest) {
@@ -2145,13 +2569,16 @@ class ResearchSessionManager(
                 SpoolEventContext(fresh.studyId, fresh.enrollmentId, rotated.sessionId, agentRunId = currentRun?.runId),
             )
         }.onFailure { log.warn("The spool IPC context could not follow the rotated session: ${it.message ?: "unexpected error"}") }
-        session = rotated
-        pendingActivityReport = false
+        val startNow = startOnAdopt
+        startOnAdopt = false
+        val adopted = if (startNow) rotatedMachine.onQualifyingActivity(rotated, clock()) else rotated
+        session = adopted
+        pendingActivityReport = startNow
         rotationPending = false
         pendingRotationReason = null
         clearTransient(StudyBlockReason.SESSION_ROTATING)
-        sessionStore.save(rotated)
-        return rotated
+        sessionStore.save(adopted)
+        return adopted
     }
 
     /** Open the adopted session on the server and reschedule the loop; never under the lock. */
@@ -2210,7 +2637,16 @@ class ResearchSessionManager(
         }
     }
 
-    /** Operator kill switch: keep session and runtime, show the typed pause, keep retrying. */
+    /**
+     * Operator kill switch: keep session and runtime, show the typed pause, keep
+     * retrying. D-04: the kill switch is a retryable pause, not an end of
+     * collection: the endpoint keeps taking deliveries into the durable spool,
+     * the server answers the batches as retryable and stores them once the
+     * switch lifts. So the spill import record is kept here and at activation
+     * ([endsCollection], [markBlocked]): what proxies spill meanwhile is
+     * imported like a late delivery once a tick is accepted again
+     * ([performMaintenance]) or by the next activation.
+     */
     private fun markPaused(detail: String?) {
         if (stopped || !active) return
         setTransient(StudyBlockReason.KILL_SWITCH_ENGAGED, detail ?: "the study team paused collection")
@@ -2225,7 +2661,9 @@ class ResearchSessionManager(
             transientBlockDetail = null
             rotationPending = false
             pendingRotationReason = null
+            startOnAdopt = false
             authFailureSinceMs = null
+            clearAuthRetryGate()
         }
     }
 
@@ -2352,6 +2790,220 @@ class ResearchSessionManager(
             resumed = resumed,
         )
 
+    /**
+     * Where the previous activation's spilled events belong: its stored session,
+     * when it is this enrollment's and study's and was not revoked. `null` means
+     * nothing to attribute them to, so they are discarded.
+     */
+    private fun spillContextOf(
+        record: ResearchSession?,
+        validManifest: BootstrapManifest,
+    ): SpoolEventContext? {
+        if (record == null || record.state == SessionState.REVOKED) return null
+        if (record.enrollmentId != null && record.enrollmentId != validManifest.enrollmentId) return null
+        if (record.studyId != null && record.studyId != validManifest.studyId) return null
+        if (record.contextId.isNotEmpty() && record.contextId != contextId) return null
+        return SpoolEventContext(validManifest.studyId, validManifest.enrollmentId, record.sessionId, agentRunId = null)
+    }
+
+    /**
+     * A transient endpoint outage recovers without a restart: what this run's
+     * proxies spilled meanwhile joins the live session, like a late IPC
+     * delivery; a file an activation could not claim yet keeps the previous
+     * session. Only once this tick's server call (the heartbeat, or the
+     * refresh it forced) answered OK for a live session: a tick whose call
+     * failed or was refused, a pause included, imports nothing, so a terminal
+     * answer is always seen before anything is imported. Cheap when the inbox
+     * is empty; never throws.
+     */
+    private fun drainSpillAfterAcceptedTick() {
+        val live = session ?: return
+        if (stopped || !isActive || live.isTerminal) return
+        drainSpillInbox(live)
+    }
+
+    /**
+     * One maintenance-tick pass of the spill inbox ([drainSpillAfterAcceptedTick]);
+     * never throws. It holds no manager lock: a teardown closes the drainer
+     * ([closeSpillDrainers]), which fences every later append, and the pass
+     * re-checks that collection is still active before each append.
+     */
+    private fun drainSpillInbox(live: ResearchSession) {
+        val drainer = spillDrainer ?: return
+        val held = manifest ?: return
+        val current = SpoolEventContext(held.studyId, held.enrollmentId, live.sessionId, agentRunId = spillRunId)
+        runCatching { drainer.drain(spillPreviousContext, current, isCurrent = { isActive && spillDrainer === drainer }) }
+    }
+
+    /** What [importSpillBeforeStart] resolved, handed to [startSession]. */
+    private class SpillImport(
+        val spool: DurableSpool,
+        val drainer: SpillDrainer,
+        val previousRecord: ResearchSession?,
+        val previousContext: SpoolEventContext?,
+        /** The [spillGeneration] the import ran under; a teardown since then makes [drainer] stale. */
+        val generation: Long,
+    )
+
+    private fun newSpillDrainer(
+        resolvedSpool: DurableSpool,
+        resolvedPolicy: PrivacyPolicy,
+    ): SpillDrainer =
+        spillDrainerFactory?.invoke(resolvedSpool, resolvedPolicy.policyDigest)
+            ?: SpillDrainer(
+                resolvedSpool,
+                resolvedPolicy.policyDigest,
+                diagnostics = { message -> log.info(message) },
+                clock = clock,
+                files = spillInboxFiles,
+            )
+
+    /**
+     * The activation's import of the spill inbox, run *before* the activation
+     * takes [lock] and before the uploader starts: it reads and fsyncs up to
+     * [SpillDrainer.MAX_FILES_PER_PASS] files, which must never keep [stop]
+     * (the UI thread at project close) waiting. Each append re-checks
+     * [isCurrent] (this manager not stopped, the preparation not cancelled,
+     * the caller still current) and the [spillGeneration] the import started
+     * under, under the drainer's fence. The drainer is registered
+     * ([activationDrainer]) under [lock] only while that generation is current,
+     * so every teardown either closes it or finds it already stale: a teardown
+     * that lands before the registration (a revocation, a block, a stop)
+     * leaves a drainer that is closed at once and never appends. It imports
+     * only the inbox the record names, which [ensureInbox][SpillDrainer.ensureInbox]
+     * replaces afterwards with a fresh one. `null`
+     * when the spool cannot be opened ([startSession] then fails as before).
+     * Never throws.
+     */
+    private fun importSpillBeforeStart(
+        enrollmentId: String,
+        validManifest: BootstrapManifest,
+        isCurrent: () -> Boolean,
+    ): SpillImport? =
+        try {
+            val generation = spillGeneration.get()
+            val fenced = { spillGeneration.get() == generation && isCurrent() }
+            val resolvedSpool = spoolProvider(contextSpoolKey(validManifest.enrollmentId))
+            val resolvedPolicy = privacyPolicyFor(validManifest).withComputedDigest()
+            val previousRecord = runCatching { sessionStore.load(sessionKey(enrollmentId)) }.getOrNull()
+            val previousContext = spillContextOf(previousRecord, validManifest)
+            val drainer = newSpillDrainer(resolvedSpool, resolvedPolicy)
+            val registered =
+                synchronized(lock) {
+                    (spillGeneration.get() == generation).also { current -> if (current) activationDrainer = drainer }
+                }
+            if (!registered) {
+                // A teardown ran since the import started: this drainer never appends.
+                drainer.close()
+            } else if (fenced()) {
+                runCatching { drainer.drain(previousContext, isCurrent = fenced) }
+            }
+            SpillImport(resolvedSpool, drainer, previousRecord, previousContext, generation)
+        } catch (_: Exception) {
+            null
+        }
+
+    /**
+     * Close every drainer of this manager (no append after this returns) and
+     * forget them; returns them. Bumps [spillGeneration] first, under [lock],
+     * so an activation's import that has not registered its drainer yet never
+     * does, and one that has stops appending.
+     */
+    private fun closeSpillDrainers(): List<SpillDrainer> {
+        val drainers =
+            synchronized(lock) {
+                spillGeneration.incrementAndGet()
+                listOfNotNull(spillDrainer, activationDrainer).distinct().also {
+                    spillDrainer = null
+                    activationDrainer = null
+                }
+            }
+        drainers.forEach { drainer -> runCatching { drainer.close() } }
+        return drainers
+    }
+
+    /** The context-scoped spool key: two windows of one enrollment never share a spool. */
+    private fun contextSpoolKey(enrollmentId: String): String = "$enrollmentId::$contextId"
+
+    /** This context's spool directory for [enrollmentId], derived without opening the spool when the IDE can. */
+    private fun contextSpoolDirectory(enrollmentId: String): Path? =
+        derivedSpoolDirectories[enrollmentId]
+            ?: runCatching {
+                val key = contextSpoolKey(enrollmentId)
+                spoolDirectoryProvider?.invoke(key) ?: spoolProvider(key).directory
+            }.getOrNull()?.also { derivedSpoolDirectories[enrollmentId] = it }
+
+    /**
+     * The spool directory this manager answers for: the activated one, or the
+     * one derived from [spoolEnrollmentId] for a manager that has not (yet, or
+     * not for that enrollment) activated.
+     */
+    private fun ownedSpoolDirectory(): Path? {
+        val enrollment = spoolEnrollmentId
+        val activated = spool
+        if (activated != null && (enrollment == null || manifest?.enrollmentId == enrollment)) return activated.directory
+        return enrollment?.let { contextSpoolDirectory(it) }
+    }
+
+    /**
+     * True when membership discovery is not wired (bootstrap is the authority)
+     * or [discovery] agrees that [enrollmentId] is over: the account's
+     * enrollment is terminal, it has none, or its active enrollment is another
+     * one (the participant withdrew from [enrollmentId] and joined another
+     * study; an account has one active enrollment at a time).
+     */
+    private fun confirmsRevocation(
+        discovery: EnrollmentDiscovery?,
+        enrollmentId: String?,
+    ): Boolean =
+        enrollmentDiscoveryProvider == null ||
+            discovery is EnrollmentDiscovery.Terminal ||
+            discovery == EnrollmentDiscovery.None ||
+            (discovery is EnrollmentDiscovery.Active && enrollmentId != null && discovery.enrollmentId != enrollmentId)
+
+    /**
+     * True for a server refusal that ends collection, so importability of what
+     * proxies spilled is revoked ([endCollection]): a stopped or closed study,
+     * withdrawn or missing consent, or a revocation / inactive enrollment that
+     * discovery does not contradict. The kill switch is a pause, not an end
+     * (D-04, see [markPaused]).
+     *
+     * The spill import policy, decided here: importability is revoked on every
+     * end of collection other than the IDE or project going away (the
+     * service adds sign-out, account and server switch, no membership, an
+     * ended enrollment and an erase). A plain project close, an IDE shutdown, a
+     * plugin unload or a crash keep the record: collection was allowed when
+     * those events were produced, and the next activation imports them. A
+     * temporary or unknown refusal (an unknown or missing code,
+     * `CAPABILITY_INVALID`, a network failure, a revocation discovery does not
+     * confirm, a study window not open yet, the kill switch) keeps the record
+     * too: it resolves later into a successful activation, which imports (the
+     * participant is enrolled and consenting), or a definitive end, which
+     * revokes and imports nothing.
+     */
+    private fun endsCollection(
+        rejection: BootstrapRejection?,
+        discovery: EnrollmentDiscovery?,
+        enrollmentId: String,
+    ): Boolean =
+        when (rejection) {
+            BootstrapRejection.STUDY_STOPPED,
+            // What the server's bootstrap answers for a stopped study or a closed
+            // window (which cannot be extended once a participant consented).
+            BootstrapRejection.STUDY_CLOSED,
+            BootstrapRejection.CONSENT_REQUIRED,
+            -> true
+            BootstrapRejection.REVOKED, BootstrapRejection.ENROLLMENT_NOT_ACTIVE -> confirmsRevocation(discovery, enrollmentId)
+            // Temporary: the record is kept. This relies on the server rule that an
+            // enrollment never returns to ACTIVE once it ended (only a new
+            // enrollment starts ACTIVE: participants/enums.py EnrollmentStatus,
+            // participants/identity.py _REUSABLE_ENROLLMENT_STATES) and that stopping
+            // a study is one-way, so a refusal classified temporary can only resolve
+            // into a successful activation while the participant is still enrolled
+            // and consenting, never into an import after the enrollment ended.
+            else -> false
+        }
+
     private fun startCollector(
         resolvedSession: ResearchSession,
         validManifest: BootstrapManifest,
@@ -2382,13 +3034,18 @@ class ResearchSessionManager(
      */
     private fun onCanonicalEvent(event: CanonicalEvent) {
         if (!active || stopped) return
+        dispatchEvent { processCanonicalEvent(event) }
+    }
+
+    /** Run [task] on the event executor, or inline when there is none (tests). */
+    private fun dispatchEvent(task: () -> Unit) {
         val executor = eventExecutor
         if (executor == null) {
-            processCanonicalEvent(event)
+            task()
             return
         }
         try {
-            executor.execute { processCanonicalEvent(event) }
+            executor.execute { task() }
         } catch (_: java.util.concurrent.RejectedExecutionException) {
             // The executor is shut down with the manager; a late event is dropped.
         }
@@ -2431,23 +3088,58 @@ class ResearchSessionManager(
             }
             // Only documented IDE activity qualifies as session activity; a
             // preserved-for-review lifecycle event is spooled but does not start
-            // or refresh the session. An ended (rotating) session is never advanced.
-            if (current.isTerminal || !isQualifyingActivity(event)) return
-            val now = clock()
-            val currentMachine = machine
-            val advanced =
-                when {
-                    current.state == SessionState.NOT_STARTED ->
-                        currentMachine?.onQualifyingActivity(current, now) ?: current
-                    current.state == SessionState.SUSPENDED -> current
-                    else -> currentMachine?.recordActivity(current, now) ?: current
-                }
-            session = advanced
-            sessionStore.save(advanced)
-            // This is real qualifying activity: report it to the server on the
-            // next maintenance tick. A heartbeat alone never sets this flag.
-            pendingActivityReport = true
+            // or refresh the session. An ended (rotating) session is never
+            // advanced: the action starts its replacement instead.
+            if (!isQualifyingActivity(event)) return
+            onQualifyingParticipantAction()
         }
+    }
+
+    /**
+     * One qualifying participant action, an IDE event or a prompt. Caller holds [lock].
+     *
+     * Nothing happens once the manager stopped or its runtime was torn down: a
+     * task still queued behind IDE events at project close must not overwrite
+     * the session [stop] saved, nor re-arm the activity report teardown cleared.
+     * A session already idle past the timeout is ended here, exactly as the next
+     * maintenance tick would end it, instead of being refreshed (after a wake
+     * from sleep the server ends it anyway). Neither it nor a session that ended
+     * with a rotation pending is reopened: the action starts the session that
+     * replaces it ([startOnAdopt]). Otherwise the session is started or refreshed.
+     */
+    private fun onQualifyingParticipantAction() {
+        if (stopped || !active) return
+        val current = session ?: return
+        if (current.isTerminal) {
+            if (rotationPending) startOnAdopt = true
+            return
+        }
+        if (expireIdleLocally()) {
+            startOnAdopt = true
+            return
+        }
+        advanceOnQualifyingActivity(current)
+    }
+
+    /**
+     * Start or refresh [current] for one qualifying participant action (an IDE
+     * event or a prompt); a suspended session is left as it is. Caller holds [lock].
+     */
+    private fun advanceOnQualifyingActivity(current: ResearchSession) {
+        val now = clock()
+        val currentMachine = machine
+        val advanced =
+            when {
+                current.state == SessionState.NOT_STARTED ->
+                    currentMachine?.onQualifyingActivity(current, now) ?: current
+                current.state == SessionState.SUSPENDED -> current
+                else -> currentMachine?.recordActivity(current, now) ?: current
+            }
+        session = advanced
+        sessionStore.save(advanced)
+        // This is real qualifying activity: report it to the server on the
+        // next maintenance tick. A heartbeat alone never sets this flag.
+        pendingActivityReport = true
     }
 
     @Volatile private var lastAgentActivityEpochMs: Long = 0L
@@ -2457,23 +3149,41 @@ class ResearchSessionManager(
      * without this, agent-only use never refreshed the session and the idle
      * timeout ended it in the middle of a chat. Throttled: the proxy appends one
      * event per streamed chunk.
+     *
+     * A participant prompt qualifies like an IDE event and may start the
+     * session, so it is handled before the throttle: the chunk just before it
+     * must not swallow it. Runs on the IPC server's thread.
      */
-    private fun noteAgentActivity() {
+    private fun noteAgentActivity(event: CanonicalEvent) {
+        if (isParticipantPrompt(event)) {
+            if (!active || stopped) return
+            dispatchEvent { notePromptActivity() }
+            return
+        }
         val now = clock()
         if (now - lastAgentActivityEpochMs < AGENT_ACTIVITY_THROTTLE_MS) return
         lastAgentActivityEpochMs = now
         if (!active || stopped) return
         synchronized(lock) {
+            if (!active || stopped) return
             val current = session ?: return
             if (current.isTerminal) return
             // Only refresh a session that participant activity already started:
             // agent processes also report at startup with no participant action.
             if (current.state == SessionState.NOT_STARTED || current.state == SessionState.SUSPENDED) return
+            // Nor one already idle past the timeout: the next tick, or the prompt
+            // still queued on the event executor, ends it as if it had run first.
+            if (machine?.expireIfIdle(current, now)?.isTerminal == true) return
             val advanced = machine?.recordActivity(current, now) ?: current
             session = advanced
             sessionStore.save(advanced)
             pendingActivityReport = true
         }
+    }
+
+    /** The queued half of a prompt ([noteAgentActivity]): everything is re-checked under [lock]. */
+    private fun notePromptActivity() {
+        synchronized(lock) { onQualifyingParticipantAction() }
     }
 
     /**
@@ -2493,6 +3203,11 @@ class ResearchSessionManager(
         stopMaintenance()
         pendingActivityReport = false
         clearTransientConditions()
+        // Fences the spill import first: a tick or an activation that already read
+        // a file appends nothing once this returns.
+        closeSpillDrainers()
+        spillPreviousContext = null
+        spillRunId = null
         val currentCollector = collector
         collector = null
         val currentUploader = uploader
@@ -2684,6 +3399,8 @@ class ResearchSessionManager(
         agentRunId: String?,
         preparedAgent: PackagedAgentInstall.Ready? = null,
         preResolvedProxy: PreResolvedProxy? = null,
+        spoolDirectory: Path? = null,
+        spillEpoch: Long? = null,
     ): RuntimeSetup {
         val resolver = proxyRuntimeResolver ?: return RuntimeSetup.Skipped
         val resolution =
@@ -2778,13 +3495,27 @@ class ResearchSessionManager(
                     } else {
                         null
                     }
+                // The spill inbox lives inside the context's spool directory, so an
+                // erase deletes it and an account switch moves it aside with the
+                // spool. Every activation that may collect creates a fresh one and
+                // records it as the only importable inbox, after it imported the
+                // inbox recorded before ([importSpillBeforeStart]); proxies of an
+                // earlier run only know an inbox that is no longer recorded. A
+                // revocation since this activation started records nothing. Without
+                // it the proxy drops and counts as before.
+                val spillDirectory =
+                    spoolDirectory?.let { directory ->
+                        SpillDrainer.ensureInbox(directory, spillInboxFiles, spillEpoch).also { inbox ->
+                            if (inbox == null) log.warn("Research spill inbox could not be created; telemetry a crashed IDE cannot take is dropped")
+                        }
+                    }
                 val environment =
                     mapOf(
-                        "CODE4ME_RESEARCH_PROXY" to runtime.proxyDigest,
+                        AcpHostRegistration.PROXY_MARKER_ENV_VAR to runtime.proxyDigest,
                         // Canonical research attribution for a managed agent
                         // running under a study (ISSUE-02). The proxy forwards
                         // these to its child; the server re-validates them.
-                        "CODE4ME_RESEARCH_ENROLLMENT_ID" to validManifest.enrollmentId,
+                        AcpHostRegistration.ENROLLMENT_ID_ENV_VAR to validManifest.enrollmentId,
                         "CODE4ME_RESEARCH_SESSION_ID" to
                             validManifest.researchSession.researchSessionId,
                     )
@@ -2816,6 +3547,7 @@ class ResearchSessionManager(
                             statusFile = telemetryStatusFile,
                             agentEnv = ready.agentEnv,
                             inferenceCredentialFile = credentialFile,
+                            spillDirectory = spillDirectory,
                         )
                     } catch (exception: Exception) {
                         Result.failure(exception)
@@ -3257,17 +3989,43 @@ class ResearchSessionManager(
         }
     }
 
+    /**
+     * A blocked or refused activation (or a later block): delete this context's
+     * capability file of [spoolEnrollmentId] by path. A crashed run's capability
+     * was never staged by this manager, so [deactivateRuntime] does not reach
+     * it; once it is gone, the stale-session guard of every chat that run left
+     * (or that the leftover ACP entry started before this activation) ends the
+     * chat, so nothing keeps spilling during the refusal. The ACP entry itself
+     * is removed by [deactivateRuntime]. Never throws.
+     */
+    private fun removeLeftoverCapability() {
+        val enrollmentId = spoolEnrollmentId ?: return
+        runCatching { capabilityFileFor(enrollmentId)?.let { AcpHostRegistration.cleanupCapabilityFile(it) } }
+    }
+
     private fun onSessionEnded() {
         deactivateRuntime()
         synchronized(lock) { active = false }
     }
 
+    /**
+     * @param endsCollection the block ends collection ([endsCollection]: an
+     * ended, withdrawn or confirmed-revoked enrollment, a stopped or closed
+     * study, missing consent): importability of what proxies spilled is revoked
+     * first, also when this manager never activated. A temporary refusal and
+     * the kill switch (D-04, see [markPaused]) keep the record for the next
+     * activation.
+     */
     private fun markBlocked(
         reason: StudyBlockReason,
         detail: String?,
+        endsCollection: Boolean = reason == StudyBlockReason.CONSENT_REQUIRED,
     ) {
         log.warn("Research session blocked (reason=${reason.value}): ${detail ?: "no detail"}")
+        // Revoked before the IPC endpoint closes, and the endpoint refuses first ([endCollection]).
+        if (endsCollection) endCollection()
         deactivateRuntime()
+        removeLeftoverCapability()
         synchronized(lock) {
             active = false
             consentState =
@@ -3297,6 +4055,7 @@ class ResearchSessionManager(
     ) {
         log.warn("Research session failed (reason=${reason.value}): ${detail ?: "no detail"}")
         deactivateRuntime()
+        removeLeftoverCapability()
         synchronized(lock) {
             active = false
             compatibilityState = StudyComponentState.FAILED
@@ -3318,6 +4077,20 @@ class ResearchSessionManager(
     /** True only for the documented IDE activity types that may start/refresh a session. */
     private fun isQualifyingActivity(event: CanonicalEvent): Boolean =
         event.unknownEventType == null && event.eventType in QUALIFYING_EVENT_TYPES
+
+    /**
+     * A participant prompt as the server counts one: the `agent.message.started`
+     * the proxy maps from the host's ACP `session/prompt` request. Streamed agent
+     * chunks and the prompt's content copy carry `message_kind` and lifecycle
+     * `started`; start-up traffic (initialize, session/new) and tool events have
+     * other types.
+     */
+    private fun isParticipantPrompt(event: CanonicalEvent): Boolean =
+        event.source == EventSource.ACP &&
+            event.unknownEventType == null &&
+            event.eventType == CanonicalEventTypes.AGENT_MESSAGE_STARTED &&
+            event.payload["message_kind"] == null &&
+            event.lifecycleState != "started"
 
     private fun sessionComponentOf(state: SessionState?): StudyComponentState =
         when (state) {
@@ -3429,6 +4202,12 @@ class ResearchSessionManager(
          */
         const val AUTH_RETRY_BLOCK_AFTER_MS: Long = 30L * 60_000L
 
+        /** First wait after a refresh refusal that survived re-authentication (an expired login). */
+        const val AUTH_RETRY_INITIAL_DELAY_MS: Long = 60_000L
+
+        /** Cap of the doubling wait between bootstrap attempts while the login stays expired. */
+        const val AUTH_RETRY_MAX_DELAY_MS: Long = 10L * 60_000L
+
         /** Participant text for [StudyBlockReason.AUTHENTICATION_REQUIRED]. */
         const val AUTHENTICATION_REQUIRED_DETAIL: String = "Sign in again to continue the study"
 
@@ -3463,6 +4242,7 @@ class ResearchSessionManager(
         private const val REVOKED_CODE = "REVOKED"
         private const val ENROLLMENT_NOT_ACTIVE_CODE = "ENROLLMENT_NOT_ACTIVE"
         private const val STUDY_STOPPED_CODE = "STUDY_STOPPED"
+        private const val STUDY_CLOSED_CODE = "STUDY_CLOSED"
         private const val KILL_SWITCH_CODE = "KILL_SWITCH_ENGAGED"
         private const val SESSION_TERMINAL_CODE = "SESSION_TERMINAL"
 

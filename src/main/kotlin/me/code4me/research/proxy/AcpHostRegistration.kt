@@ -1,15 +1,22 @@
 package me.code4me.research.proxy
 
+import com.intellij.openapi.diagnostic.Logger
 import me.code4me.research.runtime.ContentHasher
 import me.code4me.research.telemetry.canonicalJson
 import me.code4me.services.agent.AcpRegistryWriter
 import me.code4me.services.agent.LockedFileRetry
+import me.code4me.services.agent.isWindowsHost
+import java.io.FileInputStream
+import java.io.FileNotFoundException
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFilePermission
+import java.time.temporal.ChronoUnit
 import java.util.UUID
 
 /**
@@ -26,9 +33,10 @@ import java.util.UUID
  * (so a launch can start while the file cannot be read) and written, atomically
  * and owner-only where the filesystem supports it, to [capabilityFile]. The file
  * is plugin-owned: it is rewritten on every activation (the ACP entry is
- * persistent, so the proxy may be launched repeatedly), removed at teardown, and
- * only read by the proxy. A running proxy treats a removed or rewritten file as
- * the end of its chat's session: it refuses further requests and stops the
+ * persistent, so the proxy may be launched repeatedly), removed at teardown (or
+ * emptied when Windows keeps refusing the delete, [removeSecretFile]), and only
+ * read by the proxy. A running proxy treats a removed, emptied or rewritten file
+ * as the end of its chat's session: it refuses further requests and stops the
  * agent, so no agent keeps working after its telemetry path is gone.
  *
  * The study privacy policy and the selected adapter are passed as CLI flags
@@ -50,6 +58,8 @@ class AcpHostRegistration internal constructor(
     private val capabilityWriter: (Path, String) -> Unit,
     private val capabilityFactory: () -> String,
     private val digestFactory: (Path) -> String,
+    /** The owner marker every registration carries in its env ([registeringProcessMarker]). */
+    private val ownerMarker: () -> Map<String, String> = ::registeringProcessMarker,
 ) {
     /** Production constructor: the default registry, capability, and hashing. */
     constructor(
@@ -110,6 +120,12 @@ class AcpHostRegistration internal constructor(
      * carried in the entry `env` as [STATUS_FILE_ENV_VAR] so the participant
      * status surface can read the proxy's local telemetry loss. Content-free:
      * the path travels, never any payload.
+     * @param spillDirectory the plugin-owned inbox inside the context's spool
+     * directory, where the proxy appends the telemetry it cannot deliver because
+     * the spool endpoint is unreachable (the IDE died) for the plugin's next
+     * activation to import. Emitted as `--spill-dir` and carried in the entry
+     * `env` as [SPILL_DIR_ENV_VAR]; `null` keeps the proxy's drop-and-count
+     * behaviour. The proxy never creates the directory.
      * @param agentEnv release-declared BYOA configuration overrides for the
      * agent child, emitted as repeated `--agent-env KEY=VALUE`. Blank when the
      * release declares none. Never carries a credential.
@@ -136,6 +152,7 @@ class AcpHostRegistration internal constructor(
         statusFile: Path? = null,
         agentEnv: Map<String, String> = emptyMap(),
         inferenceCredentialFile: Path? = null,
+        spillDirectory: Path? = null,
     ): Result<Unit> =
         runCatching {
             require(resolved.proxyArgv.isNotEmpty()) { "resolved proxy argv must not be empty" }
@@ -155,13 +172,20 @@ class AcpHostRegistration internal constructor(
             // signal of a running chat.
             // The adapter identity travels the same way as a durable, non-secret
             // marker; the effective selection is the `--adapter` argv flag.
+            // The owner marker (this IDE process's PID and start instant) lets a
+            // later sweep remove the entry once that process is provably gone: a
+            // killed or powered-off IDE never ran its teardown. Every
+            // (re-)registration refreshes it. The proxy ignores it, and its
+            // allowlisted child environment never receives it.
             val entryEnv =
                 buildMap {
                     putAll(env)
+                    putAll(ownerMarker())
                     adapterId?.takeIf { it.isNotBlank() }?.let { put(ADAPTER_ID_ENV_VAR, it) }
                     adapterVersion?.takeIf { it.isNotBlank() }?.let { put(ADAPTER_VERSION_ENV_VAR, it) }
                     agentRunId?.takeIf { it.isNotBlank() }?.let { put(RUN_ID_ENV_VAR, it) }
                     statusFile?.let { put(STATUS_FILE_ENV_VAR, it.toAbsolutePath().normalize().toString()) }
+                    spillDirectory?.let { put(SPILL_DIR_ENV_VAR, it.toAbsolutePath().normalize().toString()) }
                     inferenceCredentialFile?.let {
                         put(INFERENCE_CREDENTIAL_FILE_ENV_VAR, it.toAbsolutePath().normalize().toString())
                     }
@@ -199,6 +223,10 @@ class AcpHostRegistration internal constructor(
                     }
                     statusFile?.let {
                         add(STATUS_FILE_FLAG)
+                        add(it.toAbsolutePath().normalize().toString())
+                    }
+                    spillDirectory?.let {
+                        add(SPILL_DIR_FLAG)
                         add(it.toAbsolutePath().normalize().toString())
                     }
                     adapterId?.takeIf { it.isNotBlank() }?.let {
@@ -319,6 +347,13 @@ class AcpHostRegistration internal constructor(
          */
         const val STATUS_FILE_FLAG: String = "--status-file"
 
+        /**
+         * The plugin-owned spill inbox inside the context's spool directory: the
+         * proxy appends telemetry it cannot deliver because the spool endpoint is
+         * unreachable there, for [me.code4me.research.spool.SpillDrainer].
+         */
+        const val SPILL_DIR_FLAG: String = "--spill-dir"
+
         /** Allowlisted adapter id the proxy resolves for enrichment. */
         const val ADAPTER_FLAG: String = "--adapter"
 
@@ -355,6 +390,18 @@ class AcpHostRegistration internal constructor(
          */
         const val CAPABILITY_ENV_VAR: String = "CODE4ME_RESEARCH_CAPABILITY"
 
+        /** The ACP entry env key marking a research proxy entry of this plugin (the proxy digest). */
+        const val PROXY_MARKER_ENV_VAR: String = "CODE4ME_RESEARCH_PROXY"
+
+        /** The ACP entry env key carrying the enrollment the entry was registered for. */
+        const val ENROLLMENT_ID_ENV_VAR: String = "CODE4ME_RESEARCH_ENROLLMENT_ID"
+
+        /** The ACP entry env key carrying the PID of the IDE process that registered the entry. */
+        const val OWNER_PID_ENV_VAR: String = "CODE4ME_RESEARCH_OWNER_PID"
+
+        /** The ACP entry env key carrying that process's start instant (ISO-8601, milliseconds). */
+        const val OWNER_STARTED_AT_ENV_VAR: String = "CODE4ME_RESEARCH_OWNER_STARTED_AT"
+
         /**
          * The ACP entry env key carrying the allowlisted adapter id. Non-secret
          * and advisory: an unknown/absent id falls back to generic normalization.
@@ -377,49 +424,195 @@ class AcpHostRegistration internal constructor(
          */
         const val STATUS_FILE_ENV_VAR: String = "CODE4ME_RESEARCH_STATUS_FILE"
 
+        /** The ACP entry env key carrying the spill inbox path; the proxy's fallback when `--spill-dir` is absent. */
+        const val SPILL_DIR_ENV_VAR: String = "CODE4ME_RESEARCH_SPILL_DIR"
+
         /** The default JetBrains ACP registry the AI Assistant reads. */
         fun defaultRegistryPath(): Path = Path.of(System.getProperty("user.home"), ".jetbrains", "acp.json")
 
-        /** Delete a leftover capability file; best effort, never throws. */
+        /**
+         * Delete a leftover capability file, or empty it when it cannot be deleted
+         * ([removeSecretFile]); never throws.
+         */
         fun cleanupCapabilityFile(path: Path?) {
             if (path == null) return
-            runCatching { Files.deleteIfExists(path) }
+            removeSecretFile(path, "one-time capability")
         }
 
-        /** Delete the plugin-owned inference credential file; best effort, never throws. */
-        fun cleanupInferenceCredentialFile(path: Path?) = cleanupCapabilityFile(path)
+        /**
+         * Delete the plugin-owned inference credential file, or empty it when it cannot be
+         * deleted ([removeSecretFile]); never throws.
+         */
+        fun cleanupInferenceCredentialFile(path: Path?) {
+            if (path == null) return
+            removeSecretFile(path, "inference credential")
+        }
+    }
+}
+
+/** What [removeSecretFile] achieved. */
+internal enum class SecretFileRemoval {
+    /** The file is gone. */
+    REMOVED,
+
+    /** The file holds another value by now (a new activation wrote it) and was left alone. */
+    REPLACED,
+
+    /** The delete was refused; the file was emptied in place. */
+    EMPTIED,
+
+    /** The file could not be deleted, nor emptied (or not read to check it first): it may still hold its value. */
+    LEFT,
+}
+
+/**
+ * The waits between delete attempts of a secret file at teardown, on Windows only: 350 ms per
+ * file, so the two files a teardown removes cost well under a second on the thread running it
+ * (the UI thread when a project closes).
+ */
+internal fun secretFileTeardownDelaysMs(): List<Long> = if (isWindowsHost()) listOf(50L, 100L, 200L) else emptyList()
+
+/**
+ * The owner marker of an entry this IDE process registers: its PID and, when the platform tells,
+ * its start instant; nothing else. [sweepStaleResearchEntries] removes a live-looking entry once
+ * that process is provably gone. Empty when the platform does not expose the current process.
+ */
+internal fun registeringProcessMarker(): Map<String, String> =
+    try {
+        val self = ProcessHandle.current()
+        val startedAt = self.info().startInstant().orElse(null)
+        buildMap {
+            put(AcpHostRegistration.OWNER_PID_ENV_VAR, self.pid().toString())
+            startedAt?.let { put(AcpHostRegistration.OWNER_STARTED_AT_ENV_VAR, it.truncatedTo(ChronoUnit.MILLIS).toString()) }
+        }
+    } catch (_: Exception) {
+        emptyMap()
+    }
+
+/**
+ * Remove a plugin-owned secret file at teardown (the one-time capability or the inference
+ * credential); never throws.
+ *
+ * Windows refuses the delete while another process has the file open without delete sharing,
+ * which is how CPython opens it while a proxy reads it, so the delete is retried briefly
+ * ([delaysMs]). When it is still refused the file is emptied in place, once (writing needs no
+ * delete access), so neither the token nor the credential remains: a running proxy's
+ * stale-session guard treats an empty capability file as the end of its chat, and a proxy launch
+ * refuses an empty credential file.
+ *
+ * A new activation of the same enrollment writes the same path, and teardown is not serialized
+ * with it, so a retry and the emptying only go ahead while the file still holds the value this
+ * teardown read at its start. That check is not atomic with the delete, but it narrows the
+ * overlap to the moment of one check. When the file cannot be read at the start, only the first
+ * delete is made. An interrupted wait stops the retries; the emptying still happens (it does not
+ * wait) and the interrupt status is restored. A link is never followed. Only the path and the
+ * error are logged, never the content.
+ */
+internal fun removeSecretFile(
+    path: Path,
+    description: String,
+    delaysMs: List<Long> = secretFileTeardownDelaysMs(),
+    sleep: (Long) -> Unit = { Thread.sleep(it) },
+    read: (Path) -> ByteArray = ::readUninterruptibly,
+    delete: (Path) -> Unit = { Files.deleteIfExists(it) },
+    empty: (Path) -> Unit = {
+        Files.newByteChannel(it, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING, LinkOption.NOFOLLOW_LINKS).close()
+    },
+    warn: (String, Throwable) -> Unit = { message, error ->
+        Logger.getInstance(AcpHostRegistration::class.java).warn(message, error)
+    },
+): SecretFileRemoval {
+    val tornDown =
+        try {
+            read(path)
+        } catch (_: NoSuchFileException) {
+            return SecretFileRemoval.REMOVED
+        } catch (_: Exception) {
+            null
+        }
+    var interrupted = false
+    try {
+        var refused: Exception? = null
+        for (attempt in 0..delaysMs.size) {
+            if (attempt > 0) {
+                if (tornDown == null || !LockedFileRetry.isTransient(refused!!)) break
+                try {
+                    sleep(delaysMs[attempt - 1])
+                } catch (_: InterruptedException) {
+                    interrupted = true
+                    break
+                }
+                when (val now = changedFrom(tornDown, path, read)) {
+                    null -> Unit
+                    SecretFileRemoval.LEFT -> break
+                    else -> return now
+                }
+            }
+            try {
+                delete(path)
+                return SecretFileRemoval.REMOVED
+            } catch (error: Exception) {
+                refused = error
+            }
+        }
+        val failure = refused!!
+        val cut = if (interrupted) " before teardown was interrupted" else ""
+        if (tornDown == null) {
+            warn("The $description file $path could not be read or deleted and may still hold its value", failure)
+            return SecretFileRemoval.LEFT
+        }
+        val outcome =
+            changedFrom(tornDown, path, read)
+                ?: try {
+                    empty(path)
+                    SecretFileRemoval.EMPTIED
+                } catch (_: NoSuchFileException) {
+                    SecretFileRemoval.REMOVED
+                } catch (error: Exception) {
+                    failure.addSuppressed(error)
+                    SecretFileRemoval.LEFT
+                }
+        when (outcome) {
+            SecretFileRemoval.EMPTIED -> warn("The $description file $path could not be deleted$cut; it was emptied instead", failure)
+            SecretFileRemoval.LEFT -> warn("The $description file $path could neither be deleted nor emptied$cut and may still hold its value", failure)
+            else -> Unit
+        }
+        return outcome
+    } finally {
+        if (interrupted) Thread.currentThread().interrupt()
     }
 }
 
 /**
- * Write [value] to [path] with owner-only permissions where the filesystem
- * supports POSIX permissions (Windows relies on the user ACL).
- *
- * Used for the frozen telemetry policy: plugin-owned, rewritten on every
- * activation, and read but never deleted by the proxy.
+ * `null` while [path] still holds [value]; otherwise [SecretFileRemoval.REMOVED] when it is gone,
+ * [SecretFileRemoval.REPLACED] when it holds something else, [SecretFileRemoval.LEFT] when it
+ * cannot be read to tell. The content is compared, never kept or logged.
  */
-internal fun writeOwnerOnlyFile(
+private fun changedFrom(
+    value: ByteArray,
     path: Path,
-    value: String,
-) {
-    val absolute = path.toAbsolutePath().normalize()
-    absolute.parent?.let { Files.createDirectories(it) }
-    Files.writeString(
-        absolute,
-        value,
-        StandardOpenOption.CREATE,
-        StandardOpenOption.TRUNCATE_EXISTING,
-        StandardOpenOption.WRITE,
-    )
+    read: (Path) -> ByteArray,
+): SecretFileRemoval? =
     try {
-        Files.setPosixFilePermissions(
-            absolute,
-            setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
-        )
-    } catch (_: UnsupportedOperationException) {
-        // Windows and non-POSIX filesystems: the ACL keeps the file user-scoped.
+        if (read(path).contentEquals(value)) null else SecretFileRemoval.REPLACED
+    } catch (_: NoSuchFileException) {
+        SecretFileRemoval.REMOVED
+    } catch (_: Exception) {
+        SecretFileRemoval.LEFT
     }
-}
+
+/**
+ * The bytes of [path] read through `java.io`, which still works on an interrupted thread (a
+ * channel read fails there with `ClosedByInterruptException`); a missing file is reported as
+ * [NoSuchFileException].
+ */
+private fun readUninterruptibly(path: Path): ByteArray =
+    try {
+        FileInputStream(path.toFile()).use { it.readAllBytes() }
+    } catch (missing: FileNotFoundException) {
+        if (Files.notExists(path, LinkOption.NOFOLLOW_LINKS)) throw NoSuchFileException(path.toString())
+        throw missing
+    }
 
 private val ENV_KEY_PATTERN = Regex("[A-Za-z_][A-Za-z0-9_]*")
 
@@ -429,9 +622,11 @@ private val ENV_KEY_PATTERN = Regex("[A-Za-z_][A-Za-z0-9_]*")
  * any byte is written) and moved into place with `ATOMIC_MOVE`, so a reader
  * never observes a partial or group-readable document. Used for the inference
  * credential file, which is rewritten on every manifest refresh while a
- * launch may be reading it (the proxy retries a briefly unreadable file), and
- * for the one-time capability file, which a running proxy re-reads as its
- * session-liveness signal.
+ * launch may be reading it (the proxy retries a briefly unreadable file), for
+ * the one-time capability file, which a running proxy re-reads as its
+ * session-liveness signal, and for the frozen telemetry policy, which every
+ * activation of the enrollment rewrites while a launch may be reading it
+ * ([writeFrozenTelemetryPolicy]).
  */
 internal fun writeOwnerOnlyFileAtomically(
     path: Path,

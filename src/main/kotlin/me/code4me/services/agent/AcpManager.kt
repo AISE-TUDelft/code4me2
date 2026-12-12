@@ -249,6 +249,42 @@ internal class AcpRegistryWriter(private val registryPath: java.nio.file.Path) {
             }
         }
 
+    /**
+     * The `agent_servers` entries that are JSON objects, read under the registry lock so the
+     * snapshot is never a half-replaced file. A missing registry has none; one that cannot be
+     * parsed is a failure. Nothing is written.
+     */
+    fun entries(): Result<Map<String, JsonObject>> =
+        runCatching {
+            if (!Files.exists(registryPath)) return@runCatching emptyMap()
+            withRegistryLock {
+                val servers = readRootOrThrow()["agent_servers"] as? JsonObject ?: return@withRegistryLock emptyMap()
+                servers.entries.mapNotNull { (name, entry) -> (entry as? JsonObject)?.let { name to it } }.toMap()
+            }
+        }
+
+    /**
+     * Remove every `agent_servers` entry [predicate] selects, preserving every other entry and
+     * field, and return the removed names. Reading, deciding and writing share one registry lock,
+     * so a concurrent registration (another window or IDE) is never decided on a stale read or
+     * lost. Entries that are not JSON objects are never offered to [predicate]. The lock is
+     * JVM-wide and also taken on the UI thread (unregister at project close), so [predicate] must
+     * not do file or network I/O: decide on what was read before, as [entries] gives it.
+     */
+    fun removeEntriesWhere(predicate: (name: String, entry: JsonObject) -> Boolean): Result<List<String>> =
+        runCatching {
+            if (!Files.exists(registryPath)) return@runCatching emptyList()
+            withRegistryLock {
+                val root = readRootOrThrow()
+                val servers = root["agent_servers"] as? JsonObject ?: return@withRegistryLock emptyList()
+                val removed = servers.filter { (name, entry) -> entry is JsonObject && predicate(name, entry) }.keys
+                if (removed.isNotEmpty()) {
+                    writeAtomic(JsonObject(root.toMutableMap().also { it["agent_servers"] = JsonObject(servers - removed) }))
+                }
+                removed.toList()
+            }
+        }
+
     /** Whether `agent_servers[name]` exists. Never throws; an unreadable file is `false`. */
     fun hasEntry(name: String): Boolean =
         try {

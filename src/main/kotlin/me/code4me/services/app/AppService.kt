@@ -717,9 +717,17 @@ class AppService {
         return acquireSession(authToken, publishReady = true)
     }
 
+    /**
+     * @param unauthorizedIsExpected true only for the reconciliation re-acquire with
+     * the stored token: a 401 there means the server does not accept the stored
+     * login, an expected state, so it is logged as one line without a stack trace.
+     * Every other failure, and every failure of the interactive path, keeps the
+     * full warning.
+     */
     private fun acquireSession(
         authToken: String?,
         publishReady: Boolean,
+        unauthorizedIsExpected: Boolean = false,
     ): AcquireSessionGetResponse {
         authToken?.let { token ->
             require(token.isNotBlank()) { "Auth token cannot be blank" }
@@ -731,7 +739,11 @@ class AppService {
             LOG.info("Session acquired successfully with auth token")
             response
         } catch (e: Exception) {
-            LOG.warn("Failed to acquire session with auth token", e)
+            if (unauthorizedIsExpected && e is ClientException && e.statusCode == 401) {
+                LOG.info("Session acquisition with the stored auth token was refused (HTTP 401): the stored login is not valid on the server")
+            } else {
+                LOG.warn("Failed to acquire session with auth token", e)
+            }
             throw e
         }
     }
@@ -763,7 +775,9 @@ class AppService {
         val storedToken = authSettings.getToken()
 
         return if (storedToken?.isNotBlank() ?: false) {
-            acquireSession(storedToken, publishReady)
+            // Only the reconciliation re-acquire (no readiness broadcast) treats a
+            // refused stored login as expected; the interactive path logs as before.
+            acquireSession(storedToken, publishReady, unauthorizedIsExpected = !publishReady)
         } else {
             LOG.info("No stored auth token found, using default token for session acquisition")
             acquireSession("auth_token", publishReady)

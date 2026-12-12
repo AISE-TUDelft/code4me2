@@ -636,29 +636,6 @@ class ResearchSessionManagerTest {
     // Revocation
     // ------------------------------------------------------------------
 
-    @Test
-    fun `revocation stops collection and emits nothing further`() {
-        val source = FakeIdeSource()
-        val spool = DurableSpool(root.resolve("revoke-spool"))
-        val manager = manager(validTransport(), source = source, spoolProvider = { spool })
-        manager.activate("enrollment-1")
-        source.push(activity())
-        val emittedBeforeRevocation = spool.pending().size
-        assertTrue(emittedBeforeRevocation >= 1)
-
-        val result = manager.onRevoked()
-
-        assertEquals(SessionState.REVOKED, (result as ResearchSessionResult.Applied).sessionState)
-        assertFalse(manager.isCollecting)
-        assertFalse(manager.isActive)
-        assertEquals(StudyComponentState.BLOCKED, manager.state().consentState)
-        assertEquals(StudyBlockReason.REVOKED, manager.state().blockReason)
-
-        source.push(activity())
-        assertEquals(emittedBeforeRevocation, spool.pending().size)
-    }
-
-    
     // ------------------------------------------------------------------
     // Stop / idle / offline
     // ------------------------------------------------------------------
@@ -1906,6 +1883,11 @@ class ResearchSessionSpoolWiringTest {
         override val endpointUrl: String = "http://127.0.0.1:1/spool"
         override val capability: String = "ipc-capability"
         var closed = false
+        var refusing = false
+
+        override fun refuseDeliveries() {
+            refusing = true
+        }
 
         override fun close() {
             closed = true
@@ -3406,6 +3388,42 @@ class ResearchSessionMaintenanceTest {
     }
 
     @Test
+    fun `revocation stops collection and emits nothing further`() {
+        // The real path: the server answers the heartbeat REVOKED (bootstrap is the authority).
+        var revoked = false
+        val http =
+            MaintenanceHttp { request ->
+                when {
+                    revoked && request.url.encodedPath.endsWith("/heartbeat") -> jsonResponse(request, 403, terminalBody("REVOKED"))
+                    request.url.encodedPath.endsWith("/heartbeat") -> jsonResponse(request, 200, heartbeatBody(30L))
+                    else -> jsonResponse(request, 201, createBody(30L))
+                }
+            }
+        val source = FakeIdeSource()
+        val spool = DurableSpool(root.resolve("spool"))
+        val manager = manager(http, singleManifestTransport(), FakeDelivery(), FakeScheduler(), source = source)
+        assertTrue(manager.activate("enrollment-1") is ResearchActivationResult.Activated)
+        val opened = IdeActivitySignal(kind = "opened", projectKey = "project-under-test", metadata = mapOf("file_extension" to "kt"))
+        source.push(opened)
+        val emittedBeforeRevocation = spool.pending().size
+        assertTrue(emittedBeforeRevocation >= 1)
+        revoked = true
+
+        val result = manager.performMaintenance()
+
+        assertEquals(StudyBlockReason.REVOKED, (result as ResearchMaintenanceResult.Ended).reason)
+        assertEquals(SessionState.REVOKED, manager.currentSession?.state)
+        assertFalse(manager.isCollecting)
+        assertFalse(manager.isActive)
+        assertEquals(StudyComponentState.BLOCKED, manager.state().consentState)
+        assertEquals(StudyBlockReason.REVOKED, manager.state().blockReason)
+
+        source.push(opened)
+        assertEquals(emittedBeforeRevocation, spool.pending().size)
+    }
+
+    
+    @Test
     fun `a local stop or revocation is terminal and the maintenance loop never retries`() {
         // Explicit stop: the scheduled loop is cancelled and later ticks are inert.
         val http = sessionsHttp { 30L }
@@ -3421,12 +3439,21 @@ class ResearchSessionMaintenanceTest {
         }
         assertEquals(requestsAfterStop, http.requests.size, "a stopped session must never retry")
 
-        // Local revocation: same terminal contract, no further heartbeat.
-        val revokedHttp = sessionsHttp { 30L }
+        // Revocation (the server answers REVOKED): same terminal contract, no further heartbeat.
+        var revoked = false
+        val revokedHttp =
+            MaintenanceHttp { request ->
+                when {
+                    revoked && request.url.encodedPath.endsWith("/heartbeat") -> jsonResponse(request, 403, terminalBody("REVOKED"))
+                    request.url.encodedPath.endsWith("/heartbeat") -> jsonResponse(request, 200, heartbeatBody(30L))
+                    else -> jsonResponse(request, 201, createBody(30L))
+                }
+            }
         val revokedScheduler = FakeScheduler()
         val revokedManager = manager(revokedHttp, singleManifestTransport(), FakeDelivery(), revokedScheduler)
         assertTrue(revokedManager.activate("enrollment-1") is ResearchActivationResult.Activated)
-        revokedManager.onRevoked()
+        revoked = true
+        assertTrue(revokedManager.performMaintenance() is ResearchMaintenanceResult.Ended)
 
         assertTrue(revokedScheduler.cancelled.isNotEmpty(), "revocation must cancel the maintenance loop")
         val requestsAfterRevoke = revokedHttp.requests.size

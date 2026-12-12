@@ -232,6 +232,117 @@ class AcpRegistryWriterTest {
         }
     }
 
+    @Test
+    fun `a predicate removal decides under the registry lock and preserves foreign entries and unknown fields`() {
+        val registry = Files.createTempDirectory("acp-registry-remove-where").resolve("acp.json")
+        Files.writeString(
+            registry,
+            """
+            {"custom":{"nested":[1,{"deep":true}]},"agent_servers":{
+              "Other":{"command":"other","extra":{"kept":1}},
+              "Code4Me Research Proxy · stale":{"command":"/proxy","env":{"CODE4ME_RESEARCH_PROXY":"digest"},"future":"field"},
+              "Code4Me Research Proxy · unmarked":{"command":"/proxy","env":{}},
+              "Not An Object":"text"
+            },"version":3}
+            """.trimIndent(),
+        )
+        val before = Json.parseToJsonElement(Files.readString(registry)).jsonObject
+        val offered = mutableListOf<String>()
+        val lockHeldWhileDeciding = mutableListOf<Boolean>()
+
+        val removed =
+            AcpRegistryWriter(registry).removeEntriesWhere { name, entry ->
+                offered += name
+                lockHeldWhileDeciding += registryLockIsHeld(registry)
+                entry["env"]?.jsonObject?.containsKey("CODE4ME_RESEARCH_PROXY") == true
+            }
+
+        assertEquals(listOf("Code4Me Research Proxy · stale"), removed.getOrThrow())
+        assertEquals(listOf("Other", "Code4Me Research Proxy · stale", "Code4Me Research Proxy · unmarked"), offered)
+        assertTrue(lockHeldWhileDeciding.all { it }, "every decision is made while the registry lock is held")
+        val after = Json.parseToJsonElement(Files.readString(registry)).jsonObject
+        assertEquals(before.getValue("custom"), after.getValue("custom"))
+        assertEquals(before.getValue("version"), after.getValue("version"))
+        val servers = after.getValue("agent_servers").jsonObject
+        assertEquals(setOf("Other", "Code4Me Research Proxy · unmarked", "Not An Object"), servers.keys)
+        assertEquals(before.getValue("agent_servers").jsonObject.getValue("Other"), servers.getValue("Other"))
+        assertEquals(before.getValue("agent_servers").jsonObject.getValue("Not An Object"), servers.getValue("Not An Object"))
+        assertOwnerOnly(registry)
+    }
+
+    @Test
+    fun `a registration racing a predicate removal waits for it and is kept`() {
+        val registry = Files.createTempDirectory("acp-registry-remove-race").resolve("acp.json")
+        val writer = AcpRegistryWriter(registry)
+        assertTrue(writer.registerProxyEntry("Code4Me Research Proxy · stale", "/proxy", emptyList(), emptyMap()).isSuccess)
+        val worker = Executors.newSingleThreadExecutor()
+        try {
+            var registration: java.util.concurrent.Future<Result<Unit>>? = null
+            val removed =
+                writer.removeEntriesWhere { name, _ ->
+                    registration =
+                        worker.submit<Result<Unit>> {
+                            AcpRegistryWriter(registry).registerProxyEntry("Code4Me Research Proxy · new", "/proxy", emptyList(), emptyMap())
+                        }
+                    Thread.sleep(200)
+                    assertFalse(registration!!.isDone, "a concurrent registration must wait for the decision and the write")
+                    name == "Code4Me Research Proxy · stale"
+                }
+
+            assertEquals(listOf("Code4Me Research Proxy · stale"), removed.getOrThrow())
+            assertTrue(registration!!.get(10, TimeUnit.SECONDS).isSuccess)
+            assertEquals(setOf("Code4Me Research Proxy · new"), servers(registry).keys)
+        } finally {
+            worker.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `a predicate removal never rewrites a registry it cannot parse or creates a missing one`() {
+        val directory = Files.createTempDirectory("acp-registry-remove-invalid")
+        val registry = directory.resolve("acp.json")
+
+        assertEquals(emptyList<String>(), AcpRegistryWriter(registry).removeEntriesWhere { _, _ -> true }.getOrThrow())
+        assertFalse(Files.exists(registry))
+
+        Files.writeString(registry, "{not json")
+        assertTrue(AcpRegistryWriter(registry).removeEntriesWhere { _, _ -> true }.isFailure)
+        assertEquals("{not json", Files.readString(registry))
+    }
+
+    @Test
+    fun `the entry snapshot lists object entries, writes nothing and fails on a registry it cannot parse`() {
+        val directory = Files.createTempDirectory("acp-registry-entries")
+        val registry = directory.resolve("acp.json")
+        assertEquals(emptyMap<String, Any>(), AcpRegistryWriter(registry).entries().getOrThrow())
+        assertFalse(Files.exists(registry))
+
+        val document = """{"agent_servers":{"Agent":{"command":"agent","env":{"K":"V"}},"Not An Object":"text"},"version":3}"""
+        Files.writeString(registry, document)
+        val entries = AcpRegistryWriter(registry).entries().getOrThrow()
+
+        assertEquals(setOf("Agent"), entries.keys)
+        assertEquals(Json.parseToJsonElement(document).jsonObject.getValue("agent_servers").jsonObject.getValue("Agent"), entries.getValue("Agent"))
+        assertEquals(document, Files.readString(registry))
+
+        Files.writeString(registry, "{not json")
+        assertTrue(AcpRegistryWriter(registry).entries().isFailure)
+        assertEquals("{not json", Files.readString(registry))
+    }
+
+    /** Whether this JVM holds the registry's file lock (a second lock in the same JVM overlaps). */
+    private fun registryLockIsHeld(registry: Path): Boolean =
+        java.nio.channels.FileChannel
+            .open(registry.resolveSibling("${registry.fileName}.lock"), java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE)
+            .use { channel ->
+                try {
+                    channel.tryLock()?.release()
+                    false
+                } catch (_: java.nio.channels.OverlappingFileLockException) {
+                    true
+                }
+            }
+
     /**
      * Owner-only means mode 0600 where the file system has POSIX permissions. Windows has
      * no mode bits: `~/.jetbrains/acp.json` stays private through the per-user ACL it

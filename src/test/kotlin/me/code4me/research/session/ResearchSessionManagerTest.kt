@@ -10,6 +10,8 @@ import me.code4me.research.proxy.PackagedAgentInstaller
 import me.code4me.research.proxy.PackagedAgentInstall
 import me.code4me.research.telemetry.canonicalJson
 import me.code4me.research.telemetry.parseCanonicalJson
+import me.code4me.services.agent.ManagedRuntimeInstaller
+import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
@@ -109,6 +111,80 @@ class ResearchSessionManagerLoginRaceTest {
         manager.retryPreparation()
         assertTrue(manager.activate("enrollment-1") is ResearchActivationResult.Activated)
         assertTrue(installs == 1 && bootstraps == 1)
+        manager.stop()
+    }
+
+    /**
+     * On Windows the agent self-check can run for two minutes. Cancel (or sign-out, or stop())
+     * reaches it like the proxy preflight, and what it returns afterwards is not a failure.
+     */
+    @Test
+    fun `cancelling Prepare reaches a running agent self-check and ends activation as cancelled`() {
+        for (returned in listOf(ManagedRuntimeInstaller.SELF_CHECK_CANCELLED, ManagedRuntimeInstaller.SELF_CHECK_SLOW_START)) {
+            val document = parseCanonicalJson(manifestJson()) as Map<*, *>
+            val metadata = canonicalJson(document.filterKeys { it in listOf("enrollment_id", "study_id", "assignment", "agent_release") })
+            lateinit var manager: ResearchSessionManager
+            val seen = mutableListOf<Boolean>()
+            manager = ResearchSessionManager(
+                projectKey = "cancelled-self-check", compatibility = compatibility(),
+                transport = object : BootstrapTransport {
+                    override fun prepare(enrollmentId: String, contextId: String) = BootstrapTransportResult.Success(metadata)
+                    override fun fetch(enrollmentId: String, contextId: String) = BootstrapTransportResult.Success(manifestJson())
+                },
+                packagedAgentInstaller = object : PackagedAgentInstaller {
+                    override fun install(pin: String) = PackagedAgentInstall.Ready(listOf("/agent", "--managed"), "a".repeat(64))
+
+                    override fun validate(ready: PackagedAgentInstall.Ready): String? = error("the activation's cancellation check must be passed")
+
+                    override fun validate(
+                        ready: PackagedAgentInstall.Ready,
+                        isCurrent: () -> Boolean,
+                    ): String? {
+                        seen += isCurrent()
+                        // The participant clicks Cancel while the self-check runs.
+                        manager.cancelPreparation()
+                        seen += isCurrent()
+                        return returned
+                    }
+                },
+                clock = { VALID_NOW.toEpochMilli() }, instantClock = { VALID_NOW },
+            )
+
+            val result = manager.activate("enrollment-1") as ResearchActivationResult.Blocked
+
+            assertEquals(listOf(true, false), seen, "the self-check sees the cancellation while it runs")
+            assertEquals(StudyBlockReason.PREPARATION_CANCELLED, result.reason, returned)
+            assertEquals(StudyBlockReason.PREPARATION_CANCELLED, manager.state().blockReason, "not marked as a failed preparation")
+            assertFalse(manager.isActive)
+            manager.stop()
+        }
+    }
+
+    @Test
+    fun `an agent self-check stopped by an interrupt is not reported as a failure`() {
+        val document = parseCanonicalJson(manifestJson()) as Map<*, *>
+        val metadata = canonicalJson(document.filterKeys { it in listOf("enrollment_id", "study_id", "assignment", "agent_release") })
+        val manager = ResearchSessionManager(
+            projectKey = "interrupted-self-check", compatibility = compatibility(),
+            transport = object : BootstrapTransport {
+                override fun prepare(enrollmentId: String, contextId: String) = BootstrapTransportResult.Success(metadata)
+                override fun fetch(enrollmentId: String, contextId: String) = BootstrapTransportResult.Success(manifestJson())
+            },
+            packagedAgentInstaller = object : PackagedAgentInstaller {
+                override fun install(pin: String) = PackagedAgentInstall.Ready(listOf("/agent", "--managed"), "a".repeat(64))
+
+                override fun validate(
+                    ready: PackagedAgentInstall.Ready,
+                    isCurrent: () -> Boolean,
+                ): String? = ManagedRuntimeInstaller.SELF_CHECK_CANCELLED
+            },
+            clock = { VALID_NOW.toEpochMilli() }, instantClock = { VALID_NOW },
+        )
+
+        val result = manager.activate("enrollment-1") as ResearchActivationResult.Blocked
+
+        assertEquals(StudyBlockReason.PREPARATION_CANCELLED, result.reason)
+        assertFalse(manager.state().blockReason == StudyBlockReason.PREPARATION_FAILED)
         manager.stop()
     }
 

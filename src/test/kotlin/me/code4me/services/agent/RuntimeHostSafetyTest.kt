@@ -1,10 +1,13 @@
 package me.code4me.services.agent
 
 import me.code4me.research.proxy.HostPlatform
+import me.code4me.research.proxy.SecretFileRemoval
+import me.code4me.research.proxy.removeSecretFile
 import me.code4me.research.proxy.writeOwnerOnlyFileAtomically
 import me.code4me.research.session.ResearchSessionService
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertSame
 import org.junit.jupiter.api.Assertions.assertThrows
 import org.junit.jupiter.api.Assertions.assertTrue
@@ -12,8 +15,11 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
 import java.io.FileInputStream
+import java.io.IOException
+import java.io.UncheckedIOException
 import java.nio.file.AccessDeniedException
 import java.nio.file.AtomicMoveNotSupportedException
+import java.nio.file.DirectoryNotEmptyException
 import java.nio.file.FileAlreadyExistsException
 import java.nio.file.FileSystemException
 import java.nio.file.Files
@@ -94,6 +100,63 @@ class RuntimeHostSafetyTest {
         assertEquals(isWindowsHost(), LockedFileRetry.defaultDelays().isNotEmpty(), "only Windows retries by default")
     }
 
+    @Test
+    fun `a cleanup refused for a moment is retried and reports no failure`() {
+        val sleeps = mutableListOf<Long>()
+        var attempts = 0
+
+        val failure =
+            LockedFileRetry.cleanUp(LockedFileRetry.WINDOWS_DELAYS_MS, sleep = { sleeps += it }) {
+                if (++attempts < 3) {
+                    throw FileSystemException("staging", null, "The process cannot access the file because it is being used by another process")
+                }
+            }
+
+        assertNull(failure)
+        assertEquals(3, attempts)
+        assertEquals(listOf(50L, 100L), sleeps)
+    }
+
+    @Test
+    fun `a cleanup that keeps failing returns its last failure instead of throwing`() {
+        val sleeps = mutableListOf<Long>()
+        val locked = AccessDeniedException("staging")
+
+        val stillLocked = LockedFileRetry.cleanUp(LockedFileRetry.WINDOWS_DELAYS_MS, sleep = { sleeps += it }) { throw locked }
+
+        assertSame(locked, stillLocked)
+        assertEquals(LockedFileRetry.WINDOWS_DELAYS_MS, sleeps)
+        // Failures that are not a locked file are returned at once, unchecked ones included.
+        for (failure in listOf(DirectoryNotEmptyException("staging"), UncheckedIOException(IOException("walk")), IllegalStateException("x"))) {
+            var attempts = 0
+            val returned =
+                LockedFileRetry.cleanUp(LockedFileRetry.WINDOWS_DELAYS_MS, sleep = { error("must not sleep") }) {
+                    attempts++
+                    throw failure
+                }
+            assertSame(failure, returned)
+            assertEquals(1, attempts, failure.javaClass.simpleName)
+        }
+    }
+
+    @Test
+    fun `an interrupted cleanup stops retrying and keeps the interrupt status`() {
+        var attempts = 0
+
+        val returned =
+            try {
+                LockedFileRetry.cleanUp(LockedFileRetry.WINDOWS_DELAYS_MS, sleep = { throw InterruptedException("shutdownNow") }) {
+                    attempts++
+                    throw AccessDeniedException("staging")
+                }
+            } finally {
+                assertTrue(Thread.interrupted(), "the interrupt status is restored (and cleared here)")
+            }
+
+        assertTrue(returned is InterruptedException, returned.toString())
+        assertEquals(1, attempts)
+    }
+
     /**
      * The real Windows case: a reader (here a [FileInputStream], which like Python's `open()` does
      * not share delete access) holds the capability file and the ACP registry open while the plugin
@@ -134,6 +197,45 @@ class RuntimeHostSafetyTest {
         }
         assertEquals("new", Files.readString(capability))
         assertTrue(Files.readString(registryPath).contains("--version"))
+    }
+
+    /**
+     * Teardown while a proxy reads the capability file (a [FileInputStream], like Python's
+     * `open()`, does not share delete access): a short read is waited out and the file is deleted;
+     * a reader that outlasts the retry leaves an emptied file, so no token remains in it, and the
+     * teardown stays well under a second.
+     */
+    @Test
+    @EnabledOnOs(OS.WINDOWS)
+    fun `teardown deletes a capability file a reader holds briefly and empties one it keeps holding on Windows`() {
+        val directory = Files.createTempDirectory("locked-teardown")
+        for ((holdMs, expected) in listOf(120L to SecretFileRemoval.REMOVED, 3_000L to SecretFileRemoval.EMPTIED)) {
+            val capability = directory.resolve("capability-$holdMs.txt")
+            writeOwnerOnlyFileAtomically(capability, "live-capability")
+            val opened = CountDownLatch(1)
+            val reader =
+                Thread {
+                    FileInputStream(capability.toFile()).use {
+                        opened.countDown()
+                        Thread.sleep(holdMs)
+                    }
+                }
+            reader.start()
+            assertTrue(opened.await(5, TimeUnit.SECONDS))
+
+            val started = System.nanoTime()
+            val outcome = removeSecretFile(capability, "one-time capability", warn = { _, _ -> })
+            val tookMs = (System.nanoTime() - started) / 1_000_000
+
+            reader.join(10_000)
+            assertEquals(expected, outcome, "held for $holdMs ms")
+            assertTrue(tookMs < 1_000, "teardown took $tookMs ms")
+            if (expected == SecretFileRemoval.REMOVED) {
+                assertFalse(Files.exists(capability))
+            } else {
+                assertEquals(0L, Files.size(capability))
+            }
+        }
     }
 
     @Test
@@ -240,5 +342,55 @@ class RuntimeHostSafetyTest {
         assertEquals(listOf(plain, tagged), WindowsLoadProbe.candidates(root, "_pydantic_core"))
         assertEquals(emptyList<Path>(), WindowsLoadProbe.candidates(root, "_rust"))
         assertEquals(emptyList<Path>(), WindowsLoadProbe.candidates(root.resolve("missing"), "_pydantic_core"))
+    }
+
+    /** A stand-in that starts a child process and then waits itself; both run until stopped. */
+    private fun parentWithChild(dir: Path): Path =
+        StandInExecutable.write(
+            dir, "parent-with-child",
+            posix = """
+                sleep 30 &
+                echo started
+                sleep 30
+            """,
+            windows = """
+                start /b ping -n 30 127.0.0.1 >nul
+                echo started
+                ping -n 30 127.0.0.1 >nul
+            """,
+        )
+
+    @Test
+    fun `stopping a process tree waits for its children too`() {
+        val process = ProcessBuilder(parentWithChild(Files.createTempDirectory("tree-stop")).toString()).redirectErrorStream(true).start()
+        val output = BoundedOutput(process.inputStream, name = "tree-stop")
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        while (process.descendants().count() == 0L && System.nanoTime() < deadline) Thread.sleep(20)
+        val descendants = process.descendants().toList()
+        assertTrue(descendants.isNotEmpty(), "the stand-in started a child")
+
+        destroyProcessTree(process)
+
+        assertFalse(process.isAlive)
+        assertTrue(descendants.none { it.isAlive }, "children still alive: ${descendants.filter { it.isAlive }.map { it.pid() }}")
+        output.text(waitMs = 500)
+    }
+
+    @Test
+    fun `an interrupted thread still stops the process tree and keeps its interrupt`() {
+        val process = ProcessBuilder(parentWithChild(Files.createTempDirectory("tree-stop-interrupted")).toString()).redirectErrorStream(true).start()
+        val output = BoundedOutput(process.inputStream, name = "tree-stop-interrupted")
+        val started = System.nanoTime()
+        Thread.currentThread().interrupt()
+        try {
+            destroyProcessTree(process)
+            // Collecting output on an interrupted thread returns what was read, without waiting.
+            output.text()
+            assertTrue(Thread.currentThread().isInterrupted, "the interrupt status is kept")
+        } finally {
+            Thread.interrupted()
+        }
+        assertTrue(process.waitFor(5, TimeUnit.SECONDS), "the process was stopped")
+        assertTrue((System.nanoTime() - started) / 1_000_000 < 4_000, "no wait on an interrupted thread")
     }
 }
