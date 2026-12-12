@@ -3,6 +3,7 @@ package me.code4me.services.state
 import com.intellij.credentialStore.CredentialAttributes
 import com.intellij.credentialStore.generateServiceName
 import com.intellij.ide.passwordSafe.PasswordSafe
+import com.intellij.openapi.application.Application
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.BaseState
 import com.intellij.openapi.components.Service
@@ -17,6 +18,7 @@ import me.code4me.services.project.getProjectMultiFileContextService
 import me.code4me.services.state.AuthState.Companion.getAuthToken
 import java.beans.PropertyChangeListener
 import java.beans.PropertyChangeSupport
+import java.util.concurrent.CancellationException
 
 /**
  * Service identifier for authentication state management.
@@ -175,6 +177,43 @@ class AuthState : SimplePersistentStateComponent<AuthSettings>(AuthSettings()) {
         }
 
         /**
+         * Writes the credential store to disk now, on a pooled thread, instead of at the platform's
+         * next periodic settings save.
+         *
+         * On Windows [PasswordSafe] defaults to the KeePass store (`c.kdbx` in the IDE config
+         * directory). Removing a value there only changes it in memory and marks the database
+         * dirty; the file is written when the application's settings are saved. An IDE that was
+         * killed before that save started the next time with the removed token. The platform has
+         * no public API to save the password safe alone, so the application's settings are saved
+         * ([Application.saveSettings]): only what changed is written, project settings and open
+         * documents are not. Never on the UI thread, where that save runs under a modal progress.
+         * Other credential stores (the macOS Keychain, the Linux Secret Service) are written at once
+         * and the save only finds nothing to do. While the IDE does not allow saving, nothing is
+         * saved now; a failure or a cancellation is logged. The periodic save remains either way.
+         */
+        internal fun saveCredentialStoreSoon(application: Application? = ApplicationManager.getApplication()) {
+            val app = application ?: return
+            app.executeOnPooledThread(
+                Runnable {
+                    // saveSettings() does nothing while the IDE does not allow saving; a later
+                    // settings save then writes the removal.
+                    if (!app.isSaveAllowed) {
+                        LOG.info("Saving is not allowed now; the removed sign-in data is written at the next settings save")
+                        return@Runnable
+                    }
+                    try {
+                        app.saveSettings()
+                        LOG.info("Application settings saved after the sign-in data was removed")
+                    } catch (_: CancellationException) {
+                        LOG.info("Saving the removed sign-in data was cancelled; it is written at the next settings save")
+                    } catch (e: Exception) {
+                        LOG.warn("Could not save the removed sign-in data; it is written at the next settings save", e)
+                    }
+                },
+            )
+        }
+
+        /**
          * Checks if the user is verified.
          *
          * @return True if the user is verified, false otherwise
@@ -219,13 +258,15 @@ class AuthSettings internal constructor(
     initialUserName: String?,
     initialUserEmail: String?,
     initialToken: String?,
+    private val secureDataRemover: (String) -> Unit = { AuthState.removeSecureData(it) },
+    private val persistRemoval: () -> Unit = { AuthState.saveCredentialStoreSoon() },
     private val tokenWriter: (String) -> Unit,
 ) : BaseState() {
     constructor() : this(
         AuthState.getUserInfo(USER_NAME_PROPERTY),
         AuthState.getUserInfo(USER_EMAIL_PROPERTY),
         AuthState.getAuthToken(TOKEN_PROPERTY),
-        { token -> AuthState.setAuthToken(TOKEN_PROPERTY, token) },
+        tokenWriter = { token -> AuthState.setAuthToken(TOKEN_PROPERTY, token) },
     )
 
     companion object {
@@ -403,6 +444,10 @@ class AuthSettings internal constructor(
 
     /**
      * Clears all user authentication data, cache, and notifies listeners.
+     *
+     * When a token, name or email was removed, the credential store is then written to disk
+     * at once ([AuthState.saveCredentialStoreSoon]), so a crash or a forced kill right after a
+     * sign-out (or an account deletion) cannot bring the old sign-in back.
      */
     @Synchronized
     fun clearUserData() {
@@ -414,28 +459,31 @@ class AuthSettings internal constructor(
         try {
             // Clear all secure data
             if (oldToken != null) {
-                AuthState.removeSecureData(TOKEN_PROPERTY)
+                secureDataRemover(TOKEN_PROPERTY)
                 cachedToken = null
                 tokenGeneration++
                 propertyChangeSupport.firePropertyChange(TOKEN_PROPERTY, oldToken, null)
             }
 
             if (oldName != null) {
-                AuthState.removeSecureData(USER_NAME_PROPERTY)
+                secureDataRemover(USER_NAME_PROPERTY)
                 cachedUserName = null
                 propertyChangeSupport.firePropertyChange(USER_NAME_PROPERTY, oldName, null)
             }
 
             if (oldEmail != null) {
-                AuthState.removeSecureData(USER_EMAIL_PROPERTY)
+                secureDataRemover(USER_EMAIL_PROPERTY)
                 cachedUserEmail = null
                 propertyChangeSupport.firePropertyChange(USER_EMAIL_PROPERTY, oldEmail, null)
             }
 
             if (oldVerified != null) {
-                AuthState.removeSecureData(IS_VERIFIED_PROPERTY)
+                secureDataRemover(IS_VERIFIED_PROPERTY)
                 isVerified = false
                 propertyChangeSupport.firePropertyChange(IS_VERIFIED_PROPERTY, oldVerified, false)
+            }
+            if (oldToken != null || oldName != null || oldEmail != null) {
+                runCatching(persistRemoval).onFailure { LOG.warn("Could not request a save of the removed sign-in data", it) }
             }
             ProjectManager.getInstance().openProjects.forEach { project ->
                 try {
