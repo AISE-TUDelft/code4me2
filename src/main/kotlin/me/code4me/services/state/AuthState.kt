@@ -289,11 +289,11 @@ class AuthSettings internal constructor(
     initialUserName: String?,
     initialUserEmail: String?,
     initialToken: String?,
+    /** Stores the name or the email under its key. */
+    private val userInfoWriter: (String, String) -> Unit = { key, value -> AuthState.setUserInfo(key, value) },
     private val secureDataRemover: (String) -> Unit = { AuthState.removeSecureData(it) },
     /** Asks for the credential store to be written to disk; runs after a removal and after a store. */
     private val persistRemoval: () -> Unit = { AuthState.saveCredentialStoreSoon() },
-    /** Stores the name or the email under its key. */
-    private val userInfoWriter: (String, String) -> Unit = { key, value -> AuthState.setUserInfo(key, value) },
     private val tokenWriter: (String) -> Unit,
 ) : BaseState() {
     constructor() : this(
