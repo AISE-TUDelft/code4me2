@@ -11,6 +11,7 @@ import me.code4me.services.project.ProjectTokenService
 import me.code4me.services.project.getProjectTokenService
 import me.code4me.services.state.AuthSettings
 import me.code4me.services.state.getAuthState
+import me.code4me.services.state.tokenRemovalReasonOf
 import me.code4me.utils.api.activateOrCreateProject
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
@@ -110,7 +111,8 @@ class AcpPreparationService(
                 when (error.statusCode) {
                     401 -> {
                         staleStateResetter()
-                        authState.clearUserData()
+                        // The server refused the stored login: a refused login, not a sign-out.
+                        authState.clearUserData(tokenRemovalReasonOf(error))
                         projectTokenService.setActivated(false)
                         throw AcpPreparationException(
                             "Your Code4Me login is no longer valid. Log in again and prepare the ACP agent session again.",
@@ -161,7 +163,8 @@ class AcpPreparationService(
             if (error.statusCode == 401 || error.statusCode == 404) {
                 LOG.warn("Project activation invalidated the stored login (status ${error.statusCode})")
                 staleStateResetter()
-                authState.clearUserData()
+                // Only the 401 is a refused login; a 404 still clears as a sign-out.
+                authState.clearUserData(tokenRemovalReasonOf(error))
                 projectTokenService.setActivated(false)
                 throw AcpPreparationException(
                     "Your Code4Me login is no longer valid. Log in again and prepare the ACP agent session again.",

@@ -13,6 +13,8 @@ import com.intellij.openapi.components.Storage
 import com.intellij.openapi.components.service
 import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.openapi.project.ProjectManager
+import me.code4me.api.generated.infrastructure.ClientException
+import me.code4me.research.spool.RestorableQuarantines
 import me.code4me.services.project.getProjectChatService
 import me.code4me.services.project.getProjectMultiFileContextService
 import me.code4me.services.state.AuthState.Companion.getAuthToken
@@ -35,6 +37,30 @@ const val TOKEN_PROPERTY = "authToken"
 const val USER_NAME_PROPERTY = "userName"
 const val USER_EMAIL_PROPERTY = "userEmail"
 const val IS_VERIFIED_PROPERTY = "isVerified"
+
+/**
+ * Why the stored login token was removed ([AuthSettings.clearUserData]).
+ *
+ * Only [LOGIN_REFUSED] lets the research telemetry the expired login could not
+ * upload be restored after the same participant signs in again; every other
+ * removal, and any doubt, is [SIGN_OUT].
+ */
+enum class TokenRemovalReason {
+    /** A deliberate sign-out, a server switch, an account deletion, or any removal not proven to be a refused login. */
+    SIGN_OUT,
+
+    /** An automatic removal after the server answered HTTP 401 for the stored login. */
+    LOGIN_REFUSED,
+}
+
+/**
+ * The reason an automatic removal of the stored login after [failure] records:
+ * [TokenRemovalReason.LOGIN_REFUSED] only for an HTTP 401 ([ClientException]),
+ * which says the server refused the stored login; a network error, a 5xx, a
+ * 404 or any other failure is [TokenRemovalReason.SIGN_OUT].
+ */
+fun tokenRemovalReasonOf(failure: Throwable?): TokenRemovalReason =
+    if (failure is ClientException && failure.statusCode == 401) TokenRemovalReason.LOGIN_REFUSED else TokenRemovalReason.SIGN_OUT
 
 /**
  * Helper function to access the current authentication settings.
@@ -294,6 +320,11 @@ class AuthSettings internal constructor(
     private val secureDataRemover: (String) -> Unit = { AuthState.removeSecureData(it) },
     /** Asks for the credential store to be written to disk; runs after a removal and after a store. */
     private val persistRemoval: () -> Unit = { AuthState.saveCredentialStoreSoon() },
+    /**
+     * Runs when a deliberate sign-out begins ([beginSignOut]) with the token generation then:
+     * nothing a refused login left may be restored any more ([RestorableQuarantines.endAll]).
+     */
+    private val onSignOutBegun: (Long) -> Unit = { generation -> RestorableQuarantines.endAll(generation) },
     private val tokenWriter: (String) -> Unit,
 ) : BaseState() {
     constructor() : this(
@@ -326,6 +357,37 @@ class AuthSettings internal constructor(
     private var tokenGeneration: Long = 0
 
     fun tokenGeneration(): Long = tokenGeneration
+
+    /** Why the token was last removed; recorded before the token event fires ([clearUserData]). */
+    @Volatile
+    private var lastTokenRemovalReason: TokenRemovalReason = TokenRemovalReason.SIGN_OUT
+
+    fun lastTokenRemovalReason(): TokenRemovalReason = lastTokenRemovalReason
+
+    /** Set by [beginSignOut] until the next [setToken]: every removal meanwhile is a sign-out. */
+    @Volatile
+    private var signOutBegun = false
+
+    /**
+     * A deliberate sign-out, an account deletion or a server switch begins. Call it before
+     * anything that can end the login on the server. Until the next [setToken] every removal
+     * of the token is recorded as [TokenRemovalReason.SIGN_OUT], whatever reason the caller
+     * passes: a background call that got an HTTP 401 because this sign-out already ended the
+     * login is not a refused login. Every restore a refused login left is ended at once, also
+     * when the token is already gone ([onSignOutBegun]). Waits for a token change in progress
+     * and, briefly, for a restore append in progress (the registry lock; accepted on the UI
+     * thread); never makes a network call.
+     *
+     * Not fixable here: a sign-out in one JetBrains IDE ends the login on the server, and a
+     * second IDE product sharing the stored token then gets an HTTP 401, records
+     * [TokenRemovalReason.LOGIN_REFUSED] and may restore its own blocked window at its next
+     * sign-in to the same account.
+     */
+    @Synchronized
+    fun beginSignOut() {
+        signOutBegun = true
+        runCatching { onSignOutBegun(tokenGeneration) }.onFailure { LOG.warn("Could not end the research restores on sign-out", it) }
+    }
 
     /** Keeps request interceptors on the same token while account deletion is in flight. */
     @Synchronized
@@ -379,6 +441,7 @@ class AuthSettings internal constructor(
         try {
             tokenWriter(token)
             cachedToken = token
+            signOutBegun = false
             tokenGeneration++
             // Listeners may immediately ask for the current auth state. Publish the
             // cache before the synchronous PropertyChangeSupport callback runs.
@@ -496,9 +559,16 @@ class AuthSettings internal constructor(
      * When a token, name or email was removed, the credential store is then written to disk
      * at once ([AuthState.saveCredentialStoreSoon]), so a crash or a forced kill right after a
      * sign-out (or an account deletion) cannot bring the old sign-in back.
+     *
+     * @param reason recorded as [lastTokenRemovalReason] before the token event fires, so its
+     * listeners read it; [TokenRemovalReason.LOGIN_REFUSED] only for an automatic removal after
+     * the server answered HTTP 401 for the stored login ([tokenRemovalReasonOf]); after
+     * [beginSignOut] and until the next [setToken] it is always [TokenRemovalReason.SIGN_OUT].
+     * The no-argument JVM signature is kept ([JvmOverloads]) for callers that look it up.
      */
     @Synchronized
-    fun clearUserData() {
+    @JvmOverloads
+    fun clearUserData(reason: TokenRemovalReason = TokenRemovalReason.SIGN_OUT) {
         val oldToken = cachedToken
         val oldName = cachedUserName
         val oldEmail = cachedUserEmail
@@ -509,6 +579,7 @@ class AuthSettings internal constructor(
             if (oldToken != null) {
                 secureDataRemover(TOKEN_PROPERTY)
                 cachedToken = null
+                lastTokenRemovalReason = if (signOutBegun) TokenRemovalReason.SIGN_OUT else reason
                 tokenGeneration++
                 propertyChangeSupport.firePropertyChange(TOKEN_PROPERTY, oldToken, null)
             }

@@ -26,6 +26,8 @@ import me.code4me.research.proxy.AcpHostRegistration
 import me.code4me.research.proxy.PackagedProxyRuntimeResolver
 import me.code4me.research.proxy.ProxyPreflight
 import me.code4me.research.spool.DurableSpool
+import me.code4me.research.spool.QuarantineRestoreClaim
+import me.code4me.research.spool.RestorableQuarantines
 import me.code4me.research.spool.SpoolUploadResult
 import me.code4me.research.session.ParticipantStudyStateV1
 import me.code4me.services.agent.runsX64Emulated
@@ -108,11 +110,20 @@ class ResearchSessionService internal constructor(
     private val endedStudyCleanup: EndedStudyCleanup? = null,
     /** The configured backend origin; `null` reads the IDE configuration. Tests switch servers here. */
     private val baseUrlOverride: (() -> String?)? = null,
+    /**
+     * The auth token generation, for a service whose manager a test builds
+     * ([managerFactoryOverride]); without it such a service never restores a
+     * quarantined spool. `null` reads the IDE's sign-in state.
+     */
+    private val tokenGenerationOverride: (() -> Long)? = null,
 ) : Disposable {
     constructor(project: Project) : this(project, null, null, null, EndedStudyCleanup.forProject(project))
 
     @Volatile private var manager: ResearchSessionManager? = null
     @Volatile private var managerOrigin: String? = null
+
+    /** The context id of the managers this service builds, once one was built ([contextIdOrNull]). */
+    @Volatile private var knownContextId: String? = null
     @Volatile private var eventExecutor: java.util.concurrent.ExecutorService? = null
     @Volatile private var disposed = false
 
@@ -141,10 +152,18 @@ class ResearchSessionService internal constructor(
     fun activate(enrollmentId: String, isCurrent: () -> Boolean = { true }): ResearchActivationResult {
         val currentManager = managerOrNull()
             ?: return ResearchActivationResult.Blocked(StudyBlockReason.REVOKED, "research session service has been disposed")
-        if (managerFactoryOverride != null) return currentManager.activate(enrollmentId, isCurrent)
+        if (managerFactoryOverride != null) {
+            val claim = tokenGenerationOverride?.let { generation -> restoreClaim(generation(), generation) }
+            return if (claim == null) {
+                currentManager.activate(enrollmentId, isCurrent)
+            } else {
+                currentManager.activate(enrollmentId, isCurrent, { _, _ -> }, claim)
+            }
+        }
         val auth = getAuthState()
         val generation = auth.tokenGeneration()
         val origin = getAppService().getAcpRuntimeBaseUrl()
+        val claim = restoreClaim(generation) { auth.tokenGeneration() }
         val progress = getAcpPreparationProgress(project)
         val lease = progress.acquire()
         var lastPercent = -1
@@ -161,12 +180,43 @@ class ResearchSessionService internal constructor(
                         progress.update("Downloading your study's agent: $percent%. You can keep working.", currentManager::cancelPreparation)
                     }
                 },
+                restoreClaim = claim,
             )
         } finally {
             lease.finish()
         }
     }
 
+
+    /**
+     * What an activation that starts under the token [generation] may claim of
+     * the quarantined spools a sign-out that was not deliberate left: grants
+     * bound to that generation and to the server configured now, used only
+     * while [currentGeneration] and the configured server are still those.
+     * `null` without a configured server.
+     */
+    private fun restoreClaim(
+        generation: Long,
+        currentGeneration: () -> Long,
+    ): QuarantineRestoreClaim? {
+        val origin = resolveConfiguredBaseUrl() ?: return null
+        return QuarantineRestoreClaim(generation, origin) {
+            runCatching { currentGeneration() == generation && resolveConfiguredBaseUrl() == origin }.getOrDefault(false)
+        }
+    }
+
+    /** This project's research context id, or `null` when it cannot be derived. */
+    private fun contextIdOrNull(): String? =
+        knownContextId ?: runCatching { ResearchSessionManager.opaqueContextId(projectKeyForSession()) }.getOrNull()
+
+    /**
+     * Revoke the restore grants of this context's quarantined spools, except
+     * those of [except]; collection ended for them or the account changed.
+     * Never throws.
+     */
+    private fun revokeRestore(except: String? = null) {
+        runCatching { contextIdOrNull()?.let { RestorableQuarantines.revokeContext(it, except) } }
+    }
 
     /**
      * Stop this context's live delivery and quarantine its spool so nothing can
@@ -236,16 +286,26 @@ class ResearchSessionService internal constructor(
         if (managerOrigin != null && managerOrigin != resolveConfiguredBaseUrl()) {
             // A server switch ends collection for this context like a sign-out.
             accountEnrollmentIds = emptySet()
+            revokeRestore()
             resetManager(quarantine = true, enrollmentHint = enrollmentSettings()?.enrollmentId())
         }
         val settings = enrollmentSettings()
         val discovery = discoverEnrollment()
         if (disposed || !isCurrent()) return ResearchReconciliationResult.Unavailable("research session service is no longer current")
         when (discovery) {
-            is EnrollmentDiscovery.Active ->
+            is EnrollmentDiscovery.Active -> {
                 accountEnrollmentIds = accountEnrollmentIds + discovery.enrollmentId + discovery.ended.map { it.enrollmentId }
-            is EnrollmentDiscovery.Terminal -> accountEnrollmentIds = accountEnrollmentIds + discovery.ended.map { it.enrollmentId }
-            EnrollmentDiscovery.None -> accountEnrollmentIds = emptySet()
+                // This account's active enrollment is another one: no quarantine of another may be restored.
+                revokeRestore(except = discovery.enrollmentId)
+            }
+            is EnrollmentDiscovery.Terminal -> {
+                accountEnrollmentIds = accountEnrollmentIds + discovery.ended.map { it.enrollmentId }
+                revokeRestore()
+            }
+            EnrollmentDiscovery.None -> {
+                accountEnrollmentIds = emptySet()
+                revokeRestore()
+            }
             is EnrollmentDiscovery.Unavailable -> Unit
         }
         // Every enrollment the server reports as ended for this account: nothing this
@@ -316,11 +376,28 @@ class ResearchSessionService internal constructor(
      * [signOutMayUpload] allows it, one bounded upload attempt first ships what is
      * still queued: an upload carries this context's own enrollment capability, so
      * nothing is filed under the next account. What is left is quarantined.
+     *
+     * @param restoreGeneration for a token change that was not a deliberate
+     * sign-out (a token replaced while one was stored, or a stored login the
+     * server refused), the token generation of the sign-in that may restore the
+     * quarantined copy once it proved it is the same participant
+     * ([RestorableQuarantines]); `null` (every other sign-out) revokes what this
+     * context could still restore.
      */
-    fun onLogout() {
+    fun onLogout(restoreGeneration: Long? = null) {
         accountEnrollmentIds = emptySet()
+        // Read before anything is decided: an erase that starts (and even ends) while this
+        // sign-out drains and quarantines makes it register no grant.
+        val eraseEpoch = RestorableQuarantines.eraseEpoch()
         val drain = signOutMayUpload(managerOrigin, resolveConfiguredBaseUrl(), ResearchLogoutHook.isEraseInFlight())
-        resetManager(quarantine = true, drainFirst = drain, enrollmentHint = enrollmentSettings()?.enrollmentId())
+        if (restoreGeneration == null) revokeRestore()
+        resetManager(
+            quarantine = true,
+            drainFirst = drain,
+            enrollmentHint = enrollmentSettings()?.enrollmentId(),
+            restoreGeneration = restoreGeneration,
+            restoreEraseEpoch = eraseEpoch,
+        )
     }
 
     /**
@@ -335,7 +412,10 @@ class ResearchSessionService internal constructor(
      * moved aside or deleted; the spool then stays on disk, quarantined when it
      * could be moved.
      */
-    fun onErase(): Boolean = resetManager(quarantine = true, discard = true, enrollmentHint = enrollmentSettings()?.enrollmentId())
+    fun onErase(): Boolean {
+        revokeRestore()
+        return resetManager(quarantine = true, discard = true, enrollmentHint = enrollmentSettings()?.enrollmentId())
+    }
 
     override fun dispose() {
         resetManager(quarantine = false, terminal = true)
@@ -365,11 +445,14 @@ class ResearchSessionService internal constructor(
     private fun buildManager(): ResearchSessionManager {
         managerFactoryOverride?.let { factory ->
             managerOrigin = resolveConfiguredBaseUrl()
-            return factory()
+            return factory().also { built ->
+                runCatching { built.contextId }.getOrNull()?.takeIf { it.isNotBlank() }?.let { knownContextId = it }
+            }
         }
         val origin = resolveConfiguredBaseUrl()
         managerOrigin = origin
         val contextId = ResearchSessionManager.opaqueContextId(projectKeyForSession())
+        knownContextId = contextId
         // IDE events are processed off the UI thread (see the manager's
         // eventExecutor): one daemon thread keeps their order.
         val executor =
@@ -458,6 +541,14 @@ class ResearchSessionService internal constructor(
      * activation) and the spool must be moved aside or deleted, one is built to
      * reach the hinted context's spool and spill inbox by path; otherwise that
      * inbox would be imported the next time the enrollment activates here.
+     * @param restoreGeneration a sign-out that may let the sign-in of this token
+     * generation restore the quarantined copy ([onLogout]). A grant is
+     * registered only when the sign-out could upload first ([drainFirst]),
+     * nothing is erased, the manager was activated in this IDE run (so the
+     * server origin it recorded under is known; a manager built only to reach
+     * a spool by path never grants, see [ResearchSessionManager.restoreTargetOf]),
+     * stopped cleanly and its own activated spool was moved aside, and no
+     * erase ran since [restoreEraseEpoch] was read.
      */
     private fun resetManager(
         quarantine: Boolean,
@@ -465,8 +556,14 @@ class ResearchSessionService internal constructor(
         discard: Boolean = false,
         drainFirst: Boolean = false,
         enrollmentHint: String? = null,
+        restoreGeneration: Long? = null,
+        restoreEraseEpoch: Long = 0L,
     ): Boolean {
+        // The origin of a manager that existed, read before it is cleared; a manager
+        // built below only to reach the hinted spool by path has none.
+        var origin: String? = null
         val (previous, executor) = synchronized(this) {
+            origin = if (manager != null) managerOrigin else null
             val existing = manager
             val current =
                 existing
@@ -503,6 +600,10 @@ class ResearchSessionService internal constructor(
         var discarded = true
         if (quarantine) {
             val quarantined = runCatching { previous.quarantineSpool() }.getOrNull()
+            val grantOrigin = origin
+            if (restoreGeneration != null && drainFirst && !discard && stop.isSuccess && quarantined != null && grantOrigin != null) {
+                grantRestore(previous, quarantined, grantOrigin, restoreGeneration, restoreEraseEpoch)
+            }
             if (discard) {
                 // A privacy erase deletes the spool it just moved aside. Moving first
                 // means a late append can no longer reach it; a context that did not
@@ -527,6 +628,25 @@ class ResearchSessionService internal constructor(
         // Queued events still append to the durable spool; the thread ends after them.
         executor?.shutdown()
         return discarded
+    }
+
+    /**
+     * Register the restore grant of [copy], the quarantined copy of [previous]'s
+     * own activated spool, for the sign-in of [generation] on [origin]
+     * ([RestorableQuarantines.grant] refuses it while an erase runs or when one
+     * started since [eraseEpoch]). Never throws.
+     */
+    private fun grantRestore(
+        previous: ResearchSessionManager,
+        copy: Path,
+        origin: String,
+        generation: Long,
+        eraseEpoch: Long,
+    ) {
+        runCatching {
+            val (enrollmentId, liveDirectory) = previous.restoreTargetOf(copy) ?: return
+            RestorableQuarantines.grant(copy, liveDirectory, enrollmentId, previous.contextId, origin, generation, eraseEpoch)
+        }
     }
 
     /** True when called on the IDE's event dispatch thread; `false` without an application (headless tests). */

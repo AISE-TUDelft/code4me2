@@ -102,6 +102,16 @@ internal fun publishSessionReady(
     listeners.forEach { listener -> runCatching(listener).onFailure(onFailure) }
 }
 
+/**
+ * A switch to another server signs out, also when nobody is signed in (no token, so no token
+ * event): the sign-out begins first, so nothing a refused login on the old server left can be
+ * restored after switching back ([AuthSettings.beginSignOut]), then the stored login goes.
+ */
+internal fun signOutForServerChange(authState: AuthSettings) {
+    authState.beginSignOut()
+    authState.clearUserData()
+}
+
 internal fun deleteAccountAndClearLocalSession(
     authState: AuthSettings,
     expectedGeneration: Long,
@@ -112,6 +122,10 @@ internal fun deleteAccountAndClearLocalSession(
     if (authState.tokenGeneration() != expectedGeneration) {
         throw IllegalStateException("Authentication changed before account deletion; try again")
     }
+    // Before the request: a deletion the server completes while this call fails (a timeout,
+    // a lost response) still began a sign-out. A refused deletion leaves it begun until the
+    // next sign-in, which only makes a later refused login count as a sign-out (fail closed).
+    authState.beginSignOut()
     // The HTTP interceptor reads AuthSettings.getToken() when it sends DELETE.
     // Hold the token lock through the response so another login cannot redirect
     // this irreversible request to a different account.
@@ -401,7 +415,7 @@ class AppService {
         serverConfig = effectiveServer
         apiBaseUrl = buildApiBaseUrl(effectiveServer.host, effectiveServer.port, effectiveServer.contextPath)
         if (previousBaseUrl != apiBaseUrl && !restoringSavedSelection) {
-            getAuthState().clearUserData()
+            signOutForServerChange(getAuthState())
             ProjectManager.getInstance().openProjects.forEach { project ->
                 getProjectTokenService(project).clearProjectToken()
                 getProjectTokenService(project).setActivated(false)
