@@ -120,6 +120,51 @@ class AuthSettingsTest {
         assertNull(settings.getToken())
     }
 
+    /**
+     * Seen on Windows: a sign-in at 09:33:54 reached `c.kdbx` only at 10:01:58, so an IDE killed
+     * in between would have started signed out. Storing the token asks for the save at once.
+     */
+    @Test
+    fun `signing in stores the token and then asks for it to be written to disk at once`() {
+        val events = mutableListOf<String>()
+        val settings =
+            AuthSettings(null, null, null, secureDataRemover = { }, persistRemoval = { events += "save" }) { events += "store $it" }
+
+        settings.setToken("new-token")
+
+        assertEquals(listOf("store new-token", "save"), events)
+        assertEquals("new-token", settings.getToken())
+    }
+
+    @Test
+    fun `a failed save request still signs in`() {
+        val settings =
+            AuthSettings(null, null, null, secureDataRemover = { }, persistRemoval = { error("no pooled thread") }) { }
+
+        settings.setToken("new-token")
+
+        assertEquals("new-token", settings.getToken())
+        assertEquals(1, settings.tokenGeneration())
+    }
+
+    @Test
+    fun `save requests waiting for a pooled thread share one save, and a later one gets its own`() {
+        val pooled = mutableListOf<Runnable>()
+        var saves = 0
+        val application = fakeApplication(pooled) { saves++ }
+
+        // A sign-in: token, name and email, one after the other.
+        repeat(3) { AuthState.saveCredentialStoreSoon(application) }
+        assertEquals(1, pooled.size)
+        pooled.removeAt(0).run()
+        assertEquals(1, saves)
+
+        AuthState.saveCredentialStoreSoon(application)
+        assertEquals(1, pooled.size)
+        pooled.removeAt(0).run()
+        assertEquals(2, saves)
+    }
+
     @Test
     fun `the credential store is saved through the application's settings save on a pooled thread`() {
         val pooled = mutableListOf<Runnable>()
