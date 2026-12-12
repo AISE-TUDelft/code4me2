@@ -64,7 +64,7 @@ class PluginCompletionProvider : CompletionProvider<CompletionParameters>() {
                 false,
             )
         if (wantsInlineCompletions) {
-            LOG.warn("Inline completions are disabled in preferences. Skipping completion provider.")
+            LOG.debug("Inline completions are disabled in preferences. Skipping completion provider.")
             return
         }
 
