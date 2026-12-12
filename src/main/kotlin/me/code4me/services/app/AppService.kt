@@ -1187,7 +1187,12 @@ class AppService {
             LOG.info("Current user retrieved successfully: ${response.user.email}")
             return response
         } catch (e: Exception) {
-            LOG.warn("Failed to retrieve current user", e)
+            if (e is ClientException && e.statusCode == 401) {
+                // An expected state (the login expired): one line, no stack trace.
+                LOG.info("Current user request was refused (HTTP 401): the stored login is not valid on the server")
+            } else {
+                LOG.warn("Failed to retrieve current user", e)
+            }
             throw e
         }
     }
