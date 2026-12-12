@@ -1,5 +1,6 @@
 package me.code4me.services.agent
 
+import com.sun.nio.file.ExtendedOpenOption
 import me.code4me.research.proxy.HostPlatform
 import me.code4me.research.proxy.SecretFileRemoval
 import me.code4me.research.proxy.removeSecretFile
@@ -14,7 +15,6 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.condition.EnabledOnOs
 import org.junit.jupiter.api.condition.OS
-import java.io.FileInputStream
 import java.io.IOException
 import java.io.UncheckedIOException
 import java.nio.file.AccessDeniedException
@@ -25,6 +25,7 @@ import java.nio.file.FileSystemException
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
+import java.nio.file.StandardOpenOption
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -34,6 +35,14 @@ import java.util.concurrent.TimeUnit
  * runtime platform is derived or reported.
  */
 class RuntimeHostSafetyTest {
+    /**
+     * Opens [path] for reading without delete sharing, as CPython's `open()` does on Windows. A
+     * `java.io` stream is no stand-in: on current JDKs it shares delete access, so a delete or a
+     * replace of the file it holds succeeds at once.
+     */
+    private fun openWithoutDeleteSharing(path: Path) =
+        Files.newByteChannel(path, StandardOpenOption.READ, ExtendedOpenOption.NOSHARE_DELETE)
+
     @Test
     fun `a locked file is retried with the bounded backoff and then succeeds`() {
         val sleeps = mutableListOf<Long>()
@@ -158,9 +167,9 @@ class RuntimeHostSafetyTest {
     }
 
     /**
-     * The real Windows case: a reader (here a [FileInputStream], which like Python's `open()` does
-     * not share delete access) holds the capability file and the ACP registry open while the plugin
-     * replaces them. Without the retry the replace fails at once.
+     * The real Windows case: a reader that does not share delete access, like Python's `open()`
+     * ([openWithoutDeleteSharing]), holds the capability file and the ACP registry open while the
+     * plugin replaces them. Without the retry the replace fails at once.
      */
     @Test
     @EnabledOnOs(OS.WINDOWS)
@@ -183,7 +192,7 @@ class RuntimeHostSafetyTest {
             val opened = CountDownLatch(1)
             val reader =
                 Thread {
-                    FileInputStream(target.toFile()).use {
+                    openWithoutDeleteSharing(target).use {
                         opened.countDown()
                         Thread.sleep(300)
                     }
@@ -200,8 +209,8 @@ class RuntimeHostSafetyTest {
     }
 
     /**
-     * Teardown while a proxy reads the capability file (a [FileInputStream], like Python's
-     * `open()`, does not share delete access): a short read is waited out and the file is deleted;
+     * Teardown while a proxy reads the capability file (Python's `open()` does not share delete
+     * access, [openWithoutDeleteSharing]): a short read is waited out and the file is deleted;
      * a reader that outlasts the retry leaves an emptied file, so no token remains in it, and the
      * teardown stays well under a second.
      */
@@ -215,7 +224,7 @@ class RuntimeHostSafetyTest {
             val opened = CountDownLatch(1)
             val reader =
                 Thread {
-                    FileInputStream(capability.toFile()).use {
+                    openWithoutDeleteSharing(capability).use {
                         opened.countDown()
                         Thread.sleep(holdMs)
                     }
