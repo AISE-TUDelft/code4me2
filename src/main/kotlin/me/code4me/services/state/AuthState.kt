@@ -292,6 +292,8 @@ class AuthSettings internal constructor(
     private val secureDataRemover: (String) -> Unit = { AuthState.removeSecureData(it) },
     /** Asks for the credential store to be written to disk; runs after a removal and after a store. */
     private val persistRemoval: () -> Unit = { AuthState.saveCredentialStoreSoon() },
+    /** Stores the name or the email under its key. */
+    private val userInfoWriter: (String, String) -> Unit = { key, value -> AuthState.setUserInfo(key, value) },
     private val tokenWriter: (String) -> Unit,
 ) : BaseState() {
     constructor() : this(
@@ -409,11 +411,11 @@ class AuthSettings internal constructor(
 
         val oldName = cachedUserName
         try {
-            AuthState.setUserInfo(USER_NAME_PROPERTY, name)
+            userInfoWriter(USER_NAME_PROPERTY, name)
             cachedUserName = name
             propertyChangeSupport.firePropertyChange(USER_NAME_PROPERTY, oldName, name)
             LOG.debug("User name updated successfully")
-            persistStoredSignIn()
+            if (oldName != name) persistStoredSignIn()
         } catch (e: Exception) {
             LOG.error("Failed to set user name", e)
             throw e
@@ -440,11 +442,11 @@ class AuthSettings internal constructor(
 
         val oldEmail = cachedUserEmail
         try {
-            AuthState.setUserInfo(USER_EMAIL_PROPERTY, email)
+            userInfoWriter(USER_EMAIL_PROPERTY, email)
             cachedUserEmail = email
             propertyChangeSupport.firePropertyChange(USER_EMAIL_PROPERTY, oldEmail, email)
             LOG.debug("User email updated successfully")
-            persistStoredSignIn()
+            if (oldEmail != email) persistStoredSignIn()
         } catch (e: Exception) {
             LOG.error("Failed to set user email", e)
             throw e
@@ -455,6 +457,8 @@ class AuthSettings internal constructor(
      * Asks for a stored token, name or email to be written to disk at once
      * ([AuthState.saveCredentialStoreSoon]): on Windows a sign-in otherwise stays in memory until
      * the next settings save, and an IDE killed before it starts signed out. Never throws.
+     * A name or email equal to the one already held asks for nothing: the settings pages store
+     * the fetched profile each time they open, which was two settings saves per opening.
      */
     private fun persistStoredSignIn() {
         runCatching(persistRemoval).onFailure { LOG.warn("Could not request a save of the stored sign-in data", it) }

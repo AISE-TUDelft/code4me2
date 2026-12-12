@@ -141,6 +141,36 @@ class AuthSettingsTest {
         assertEquals("new-token", settings.getToken())
     }
 
+    /**
+     * Seen on Windows: opening the profile page, which stores the name and email it has just
+     * fetched, was followed by two settings saves although nothing had changed.
+     */
+    @Test
+    fun `an unchanged name or email asks for no save, a changed one does`() {
+        var saves = 0
+        val stored = mutableListOf<String>()
+        val settings =
+            AuthSettings(
+                "Ada",
+                "ada@example.org",
+                "token",
+                secureDataRemover = { },
+                persistRemoval = { saves++ },
+                userInfoWriter = { _, value -> stored += value },
+            ) { }
+
+        settings.setUserName("Ada")
+        settings.setUserEmail("ada@example.org")
+        assertEquals(0, saves)
+
+        settings.setUserName("Ada L.")
+        assertEquals(1, saves)
+        settings.setUserEmail("ada@example.com")
+        assertEquals(2, saves)
+        // The value itself is stored every time, as before.
+        assertEquals(listOf("Ada", "ada@example.org", "Ada L.", "ada@example.com"), stored)
+    }
+
     @Test
     fun `a failed save request still signs in`() {
         val settings =
