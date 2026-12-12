@@ -26,6 +26,7 @@ __all__ = [
     "DEFAULT_ENV_ALLOWLIST",
     "ProxyProcess",
     "ProxyState",
+    "TOOLCHAIN_ENV_NAMES",
     "UnsafeAgentPathError",
     "WINDOWS_ENV_ALLOWLIST",
     "build_environment",
@@ -36,6 +37,35 @@ __all__ = [
 ]
 
 DIGEST_PREFIX = "sha256:"
+
+#: Where the participant's build toolchains are installed, so a command the
+#: agent runs (``gradlew``, ``mvn``, ``go``, ``cargo``) finds a JDK or SDK
+#: reachable only through these. Only install locations the agent's own command
+#: allowlist passes on (code4me2-server ``src/code4me2_agent/command_tools.py``,
+#: ``_ENV_EXACT`` and ``_ENV_PREFIXES``); a name the agent would strip is not
+#: added here. Never the options variables (``JAVA_TOOL_OPTIONS``,
+#: ``GRADLE_OPTS``, ``MAVEN_OPTS``) or the tokens those prefixes also match
+#: (``CARGO_REGISTRY_TOKEN``, ``NPM_CONFIG__AUTH``), nor ``*_PROXY``, ``SSH_*``
+#: or certificate variables. Activation state (``VIRTUAL_ENV``,
+#: ``CONDA_PREFIX``, ``NVM_DIR``) is not an install location: inherited from the
+#: IDE (conda's auto-activated ``base``, for example) it would redirect the
+#: agent's ``uv``/``conda``/``nvm`` commands, so it stays out.
+TOOLCHAIN_ENV_NAMES = (
+    "JAVA_HOME",
+    "JDK_HOME",
+    "KOTLIN_HOME",
+    "GRADLE_HOME",
+    "GRADLE_USER_HOME",
+    "M2_HOME",
+    "MAVEN_HOME",
+    "ANDROID_HOME",
+    "ANDROID_SDK_ROOT",
+    "GOROOT",
+    "GOPATH",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "DOTNET_ROOT",
+)
 
 # The child inherits only these environment variables (plus explicit overrides),
 # so provider credentials in the proxy's environment never leak to the agent.
@@ -57,7 +87,7 @@ DEFAULT_ENV_ALLOWLIST = (
     # the authorized account.
     "CODE4ME_RESEARCH_ENROLLMENT_ID",
     "CODE4ME_RESEARCH_SESSION_ID",
-)
+) + TOOLCHAIN_ENV_NAMES
 
 #: What Windows programs expect to find (the agent's tools: git, PowerShell,
 #: npx-based MCP servers, ``getpass``, the per-user data folders). None of them

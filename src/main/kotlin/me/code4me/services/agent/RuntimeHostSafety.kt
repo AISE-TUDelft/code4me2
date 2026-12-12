@@ -6,6 +6,9 @@ import java.io.InputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /** Whether [osName] (by default this JVM's `os.name`) names Windows. */
 internal fun isWindowsHost(osName: String? = System.getProperty("os.name")): Boolean =
@@ -30,8 +33,8 @@ private val ARM64_NAMES = setOf("aarch64", "arm64")
  * [java.nio.file.AccessDeniedException], and a bare [java.nio.file.FileSystemException], which is
  * how Java reports a sharing violation. A missing source, an existing target or an unsupported
  * atomic move are subclasses and still fail at once, exactly as before. The last failure is
- * rethrown unchanged, so callers keep their existing error handling. The success path does not
- * change, and other platforms do not retry by default.
+ * rethrown unchanged, so callers keep their existing error handling ([cleanUp] returns it
+ * instead). The success path does not change, and other platforms do not retry by default.
  */
 internal object LockedFileRetry {
     /** About 1.5 s in total: long enough for a scan or a reader's open handle, short enough for a UI flow. */
@@ -58,6 +61,26 @@ internal object LockedFileRetry {
             }
         }
     }
+
+    /**
+     * A best-effort cleanup (removing a temporary file or tree) with the same bounded retry. The
+     * last failure is returned for the caller to log instead of thrown, so a cleanup in a `finally`
+     * block can never replace the result or the error of the work it follows. An interrupted wait
+     * ends the retry: the [InterruptedException] is returned and the thread's interrupt status is
+     * restored.
+     */
+    fun cleanUp(
+        delaysMs: List<Long> = defaultDelays(),
+        sleep: (Long) -> Unit = { Thread.sleep(it) },
+        action: () -> Unit,
+    ): Exception? =
+        try {
+            run(delaysMs, sleep, action)
+            null
+        } catch (error: Exception) {
+            if (error is InterruptedException) Thread.currentThread().interrupt()
+            error
+        }
 }
 
 /**
@@ -98,6 +121,11 @@ internal object WindowsPathLimit {
      * credential files all live in the system directory. When even that folder would leave the
      * path too long, the message says the profile folder itself is too long instead.
      *
+     * The advice to move the directory is preceded by [STUDY_DATA_CAUTION]: the study's unsent
+     * telemetry and session state live there too, so a participant in a study contacts the
+     * research team before moving it. It is shown for the agent (ordinary and study) and the
+     * study's research proxy alike.
+     *
      * @param systemDirectory the IDE system directory; `null` when unknown (the advice is then
      * not projected).
      * @param userHome the user's profile folder (`user.home`).
@@ -126,9 +154,9 @@ internal object WindowsPathLimit {
                 "team. Do not move the IDE system directory out of your user folder, for example to the root of a " +
                 "drive: other users of this computer could then change the study's files."
         }
-        return "$found The IDE system directory is too deep. Move it to a short folder inside your user folder: " +
-            "choose Help > Edit Custom Properties, add the line idea.system.path=$advised, restart the IDE, then " +
-            "choose Prepare agent again."
+        return "$found The IDE system directory is too deep. $STUDY_DATA_CAUTION Otherwise, move it to a short " +
+            "folder inside your user folder: choose Help > Edit Custom Properties, add the line " +
+            "idea.system.path=$advised, restart the IDE, then choose Prepare agent again."
     }
 
     /**
@@ -162,6 +190,15 @@ internal object WindowsPathLimit {
         }
 
     private const val USER_HOME_MACRO = "\${user.home}"
+
+    /**
+     * Comes before the advice to move the system directory. The study's telemetry spool, its
+     * session store and the runtime caches live in it (`<system>/code4me/...`), and the IDE starts
+     * from an empty directory at the new path: unsent records would stay behind, never uploaded.
+     */
+    internal const val STUDY_DATA_CAUTION: String =
+        "If you are taking part in a study, contact the research team before you change it: Code4Me keeps " +
+            "the study's unsent records and session in that directory and would not find them after a move."
 
     /** `<home>\.jb\<IDE folder>` is 20 characters shorter than the default `<home>\AppData\Local\JetBrains\<IDE folder>`. */
     private const val PROFILE_SYSTEM_FOLDER = ".jb"
@@ -322,10 +359,15 @@ internal class BoundedOutput(
 
     /**
      * The text read so far. Waits at most [waitMs] for the stream to end: a killed child's own
-     * children can keep the pipe open, and the caller must not wait for them.
+     * children can keep the pipe open, and the caller must not wait for them. An interrupted
+     * thread does not wait: it gets what was read and keeps its interrupt status.
      */
     fun text(waitMs: Long = 2_000): String {
-        reader.join(waitMs)
+        try {
+            reader.join(waitMs)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
         return synchronized(buffer) { buffer.toString(Charsets.UTF_8) }
     }
 
@@ -342,9 +384,70 @@ internal fun firstLines(text: String, maxLines: Int = 20, maxLineLength: Int = 3
         .take(maxLines)
         .joinToString("\n") { if (it.length > maxLineLength) it.take(maxLineLength) + "..." else it }
 
-/** Force-stops [process] and every process it started; never throws. */
-internal fun destroyProcessTree(process: Process) {
-    runCatching { process.descendants().forEach { it.destroyForcibly() } }
+/**
+ * Force-stops [process] and every process it had started, then waits up to [waitMs] in all for
+ * them to exit; never throws. A process still exiting after that is left to finish on its own.
+ * An interrupt ends the wait and the thread keeps its interrupt status.
+ */
+internal fun destroyProcessTree(
+    process: Process,
+    waitMs: Long = 2_000,
+) {
+    val descendants = runCatching { process.descendants().toList() }.getOrDefault(emptyList())
+    descendants.forEach { runCatching { it.destroyForcibly() } }
     runCatching { process.destroyForcibly() }
-    runCatching { process.waitFor(2, java.util.concurrent.TimeUnit.SECONDS) }
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(waitMs)
+    fun leftMs() = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+    try {
+        process.waitFor(maxOf(leftMs(), 0), TimeUnit.MILLISECONDS)
+        for (descendant in descendants) {
+            val left = leftMs()
+            if (left <= 0) break
+            try {
+                descendant.onExit().get(left, TimeUnit.MILLISECONDS)
+            } catch (_: TimeoutException) {
+                break
+            } catch (_: ExecutionException) {
+                // Its exit could not be observed; the next one still is.
+            }
+        }
+    } catch (_: InterruptedException) {
+        Thread.currentThread().interrupt()
+    }
+}
+
+/** How [awaitProcessExit] ended. */
+internal enum class ProcessWait { EXITED, TIMED_OUT, CANCELLED, INTERRUPTED }
+
+/**
+ * Waits up to [timeoutMs] for [process] to exit, in [pollMs] slices, so that once [isCurrent]
+ * turns false (a cancelled preparation, a sign-out, a stopped session) it is stopped within about
+ * [pollMs]. Unless it exited, [process] and its children are stopped ([destroyProcessTree]);
+ * after an interrupt the thread keeps its interrupt status.
+ */
+internal fun awaitProcessExit(
+    process: Process,
+    timeoutMs: Long,
+    isCurrent: () -> Boolean,
+    pollMs: Long = 250,
+): ProcessWait {
+    val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
+    try {
+        while (true) {
+            val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+            if (remainingMs <= 0) break
+            if (process.waitFor(minOf(remainingMs, pollMs), TimeUnit.MILLISECONDS)) return ProcessWait.EXITED
+            if (!isCurrent()) {
+                destroyProcessTree(process)
+                return ProcessWait.CANCELLED
+            }
+        }
+        if (process.waitFor(0, TimeUnit.MILLISECONDS)) return ProcessWait.EXITED
+    } catch (_: InterruptedException) {
+        destroyProcessTree(process)
+        Thread.currentThread().interrupt()
+        return ProcessWait.INTERRUPTED
+    }
+    destroyProcessTree(process)
+    return ProcessWait.TIMED_OUT
 }

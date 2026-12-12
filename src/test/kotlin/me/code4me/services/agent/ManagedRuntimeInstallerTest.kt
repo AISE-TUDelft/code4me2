@@ -15,6 +15,7 @@ import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import okhttp3.OkHttpClient
@@ -51,7 +52,8 @@ class ManagedRuntimeInstallerTest {
         var downloads = 0
         val client = OkHttpClient.Builder().addInterceptor { chain ->
             downloads++
-            val selected = artifacts.single { chain.request().url.encodedPath.endsWith("/${it.archive}") }
+            // Every release names its asset for a platform the same, so the version must be part of the match.
+            val selected = artifacts.single { chain.request().url.encodedPath.endsWith("/${it.version}/${it.archive}") }
             val bytes = Files.readAllBytes(Path.of(directories[artifacts.indexOf(selected)], selected.archive))
             Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
                 .code(200).message("OK").body(bytes.toResponseBody()).build()
@@ -756,6 +758,192 @@ class ManagedRuntimeInstallerTest {
         assertEquals(20_000L, ManagedRuntimeInstaller.selfCheckTimeoutMs(windows = false))
     }
 
+    /**
+     * Smart App Control's first cloud lookup of a native file it has not seen can take about
+     * 10 s, so a release's first self-check on Windows may outlast its bound while the next one,
+     * with the verdicts cached, is fast. The stand-in hangs on its first start only.
+     */
+    @Test
+    fun `on Windows a self-check that timed out runs once more in a new process and can pass`() {
+        val root = Files.createTempDirectory("runtime-self-check-slow-first")
+        val executable = slowFirstStart(root, """{"runtime_version":"9.9.9"}""")
+        val started = System.nanoTime()
+
+        val failure = ManagedRuntimeInstaller.selfCheck(listOf(executable.toString()), "9.9.9", timeoutMs = 3_000, windows = true)
+
+        assertNull(failure)
+        assertEquals(2, starts(root))
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue(elapsedMs < 20_000, "the hung first check was stopped at its bound (took $elapsedMs ms)")
+    }
+
+    @Test
+    fun `on Windows a self-check that times out twice says to wait and prepare again, without repair advice`() {
+        val root = Files.createTempDirectory("runtime-self-check-slow-always")
+        val executable = hangingSelfCheck(root)
+
+        val failure = ManagedRuntimeInstaller.selfCheck(listOf(executable.toString()), "9.9.9", timeoutMs = 1_000, windows = true)!!
+
+        assertEquals(ManagedRuntimeInstaller.SELF_CHECK_SLOW_START, failure)
+        assertEquals(2, starts(root), "one more check, not a loop")
+        assertTrue(failure.contains("wait a minute, then choose Prepare agent again"), failure)
+        assertFalse(failure.contains("Repair") || failure.contains("reinstall"), failure)
+    }
+
+    @Test
+    fun `off Windows a self-check timeout is reported at once, as before`() {
+        val root = Files.createTempDirectory("runtime-self-check-slow-posix")
+        val executable = hangingSelfCheck(root)
+
+        val failure = ManagedRuntimeInstaller.selfCheck(listOf(executable.toString()), "9.9.9", timeoutMs = 1_000, windows = false)
+
+        assertEquals(ManagedRuntimeInstaller.SELF_CHECK_TIMED_OUT, failure)
+        assertEquals(1, starts(root))
+    }
+
+    @Test
+    fun `on Windows an application control block or a failure is not run again in a new process`() {
+        val blockedRoot = Files.createTempDirectory("runtime-self-check-blocked-once")
+        val blocked = countingSelfCheck(
+            blockedRoot,
+            posix = """
+                echo '{"code":"application_control_blocked","status":"failed"}'
+                exit 1
+            """,
+            windows = """
+                echo {"code":"application_control_blocked","status":"failed"}
+                exit /b 1
+            """,
+        )
+        assertEquals(
+            ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED,
+            ManagedRuntimeInstaller.selfCheck(listOf(blocked.toString()), "9.9.9", timeoutMs = 10_000, windows = true),
+        )
+        assertEquals(1, starts(blockedRoot))
+
+        val failedRoot = Files.createTempDirectory("runtime-self-check-failed-once")
+        val failed = countingSelfCheck(
+            failedRoot,
+            posix = """
+                echo '{"dependencies":"missing: openai","status":"failed"}'
+                exit 1
+            """,
+            windows = """
+                echo {"dependencies":"missing: openai","status":"failed"}
+                exit /b 1
+            """,
+        )
+        val failure = ManagedRuntimeInstaller.selfCheck(listOf(failed.toString()), "9.9.9", timeoutMs = 10_000, windows = true)!!
+        assertTrue(failure.startsWith("The bundled Code4Me runtime self-check failed"), failure)
+        assertEquals(1, starts(failedRoot))
+    }
+
+    @Test
+    fun `a cancelled preparation stops a running self-check promptly and runs no second attempt`() {
+        val root = Files.createTempDirectory("runtime-self-check-cancelled")
+        val executable = hangingSelfCheck(root)
+        val cancelAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(500)
+        val started = System.nanoTime()
+
+        val result =
+            ManagedRuntimeInstaller.selfCheck(
+                listOf(executable.toString()), "9.9.9", timeoutMs = 30_000, windows = true,
+                isCurrent = { System.nanoTime() < cancelAt },
+            )
+
+        assertEquals(ManagedRuntimeInstaller.SELF_CHECK_CANCELLED, result)
+        assertEquals(1, starts(root))
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue(elapsedMs < 10_000, "a cancel is seen within a poll, not after the 30 s bound (took $elapsedMs ms)")
+    }
+
+    @Test
+    fun `a self-check cancelled after its first timeout is reported as cancelled, not as slow`() {
+        val root = Files.createTempDirectory("runtime-self-check-cancelled-late")
+        val executable = hangingSelfCheck(root)
+        // After the first attempt's 1 s bound: between the attempts or during the second one.
+        val cancelAt = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(1_300)
+
+        val result =
+            ManagedRuntimeInstaller.selfCheck(
+                listOf(executable.toString()), "9.9.9", timeoutMs = 1_000, windows = true,
+                isCurrent = { System.nanoTime() < cancelAt },
+            )
+
+        assertEquals(ManagedRuntimeInstaller.SELF_CHECK_CANCELLED, result)
+        assertTrue(starts(root) in 1..2, "starts: ${starts(root)}")
+    }
+
+    @Test
+    fun `a self-check not current any more starts nothing`() {
+        val root = Files.createTempDirectory("runtime-self-check-not-current")
+        val executable = hangingSelfCheck(root)
+
+        val result = ManagedRuntimeInstaller.selfCheck(listOf(executable.toString()), "9.9.9", windows = true, isCurrent = { false })
+
+        assertEquals(ManagedRuntimeInstaller.SELF_CHECK_CANCELLED, result)
+        assertFalse(Files.exists(root.resolve("starts")))
+    }
+
+    @Test
+    fun `an interrupted self-check stops its process, keeps the interrupt and runs no second attempt`() {
+        val root = Files.createTempDirectory("runtime-self-check-interrupted")
+        val executable = hangingSelfCheck(root)
+        val result = java.util.concurrent.atomic.AtomicReference<String?>()
+        val stillInterrupted = java.util.concurrent.atomic.AtomicBoolean(false)
+        val check =
+            Thread {
+                result.set(ManagedRuntimeInstaller.selfCheck(listOf(executable.toString()), "9.9.9", timeoutMs = 30_000, windows = true))
+                stillInterrupted.set(Thread.currentThread().isInterrupted)
+            }
+        val started = System.nanoTime()
+        check.start()
+        while (!Files.exists(root.resolve("starts")) && System.nanoTime() - started < TimeUnit.SECONDS.toNanos(10)) Thread.sleep(20)
+        check.interrupt()
+        check.join(15_000)
+
+        assertFalse(check.isAlive, "the interrupted check returned")
+        assertEquals(ManagedRuntimeInstaller.SELF_CHECK_CANCELLED, result.get(), "not reported as a start failure")
+        assertTrue(stillInterrupted.get(), "the interrupt status is kept")
+        assertEquals(1, starts(root), "no second attempt after an interrupt")
+    }
+
+    /** A self-check stand-in that records each start in `<root>/starts`, then runs [posix] or [windows]. */
+    private fun countingSelfCheck(root: Path, posix: String, windows: String): Path =
+        StandInExecutable.write(
+            root, "code4me2-agent",
+            posix = "echo start >> \"${'$'}(dirname \"${'$'}0\")/starts\"\n" + posix.trimIndent(),
+            windows = "echo start>> \"%~dp0starts\"\n" + windows.trimIndent(),
+        )
+
+    /** Hangs on every start (until it is stopped). */
+    private fun hangingSelfCheck(root: Path): Path =
+        countingSelfCheck(root, posix = "sleep 30", windows = "ping -n 30 127.0.0.1 >nul")
+
+    /** Hangs on its first start only; later starts print [result] and pass. */
+    private fun slowFirstStart(root: Path, result: String): Path =
+        countingSelfCheck(
+            root,
+            posix = """
+                if [ -f "${'$'}(dirname "${'$'}0")/started" ]; then
+                  echo '$result'
+                  exit 0
+                fi
+                touch "${'$'}(dirname "${'$'}0")/started"
+                sleep 30
+            """,
+            windows = """
+                if exist "%~dp0started" (
+                  echo $result
+                  exit /b 0
+                )
+                type nul > "%~dp0started"
+                ping -n 30 127.0.0.1 >nul
+            """,
+        )
+
+    private fun starts(root: Path): Int = Files.readAllLines(root.resolve("starts")).count { it.isNotBlank() }
+
     @Test
     fun `a launch descriptor must declare schema version 1 as a JSON number`() {
         val root = Files.createTempDirectory("runtime-descriptor-schema")
@@ -818,6 +1006,66 @@ class ManagedRuntimeInstallerTest {
     }
 
     @Test
+    fun `a staging cleanup Windows refuses never replaces the path-too-long failure`() {
+        val zip = archive("agent", "deep")
+        val recipe = manifest("agent", sha256(zip))
+        val shallow = Files.createTempDirectory("deep-runtime-locked")
+        val padding = WindowsPathLimit.MAX_PATH_LENGTH - shallow.toAbsolutePath().toString().length
+        val root = shallow.resolve("p".repeat(maxOf(1, minOf(200, padding))))
+        Files.createDirectories(root)
+        val refused = mutableListOf<Path>()
+        val installer = ManagedRuntimeInstaller(root, windows = true, removeTemporary = lockedWhilePresent(refused)) { path ->
+            if (path == ManagedRuntimeInstaller.MANIFEST_RESOURCE) recipe.byteInputStream() else zip.inputStream()
+        }
+
+        val result = installer.ensureInstalled()
+
+        assertTrue(result is RuntimeInstallResult.Failed, result.toString())
+        val failure = result as RuntimeInstallResult.Failed
+        assertTrue(failure.message.contains("IDE system directory is too deep"), failure.message)
+        assertFalse(failure.repairable, "Repair cannot shorten the install path")
+        assertFalse(failure.retryable)
+        // The staging tree was the one cleanup refused, retried as a locked file.
+        assertTrue(refused.isNotEmpty() && refused.all { it.fileName.toString().startsWith(".test-install-") }, refused.toString())
+        assertEquals(LockedFileRetry.defaultDelays().size + 1, refused.size)
+    }
+
+    @Test
+    fun `a download cleanup Windows refuses never replaces the checksum failure`() {
+        val expected = archive("agent", "assigned")
+        val tampered = archive("agent", "tampered")
+        val artifact = RuntimeArtifact(
+            "code4me-agent", "1.0.0", ManagedRuntimeInstaller.platformId(),
+            ManagedRuntimeInstaller.architectureId(), "runtime.zip", sha256(expected), "agent", "1",
+            downloadUrl = "https://github.com/AISE-TUDelft/code4me2-server/releases/download/runtime-v1.0.0/runtime.zip",
+        )
+        val client = OkHttpClient.Builder().addInterceptor { chain ->
+            Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1)
+                .code(200).message("OK").body(tampered.toResponseBody()).build()
+        }.build()
+        val refused = mutableListOf<Path>()
+        val installer = ManagedRuntimeInstaller(
+            Files.createTempDirectory("study-tampered-locked"), client, removeTemporary = lockedWhilePresent(refused),
+        ) { null }
+
+        val result = installer.ensureInstalled(artifact, requirePublicRelease = true)
+
+        assertTrue(result is RuntimeInstallResult.Failed, result.toString())
+        val failure = result as RuntimeInstallResult.Failed
+        assertEquals("The agent archive failed checksum verification.", failure.message)
+        assertFalse(failure.retryable, "a tampered release is not retried")
+        assertTrue(refused.isNotEmpty() && refused.all { it.fileName.toString().endsWith(".part") }, refused.toString())
+    }
+
+    /** A cleanup Windows keeps refusing (a scanner holds the file); records every attempt. */
+    private fun lockedWhilePresent(attempts: MutableList<Path>): (Path) -> Unit = { path ->
+        if (Files.exists(path)) {
+            attempts.add(path)
+            throw java.nio.file.FileSystemException(path.toString(), null, "The process cannot access the file because it is being used by another process")
+        }
+    }
+
+    @Test
     fun `the Windows path guard measures the installed location of a staged tree`() {
         val staged = Files.createTempDirectory("staged-tree")
         Files.createDirectories(staged.resolve("lib/pkg"))
@@ -869,6 +1117,37 @@ class ManagedRuntimeInstallerTest {
         // Without a known system directory the advice is the profile folder, not a projection.
         val unknown = WindowsPathLimit.problem(staged, "test", installedAt = installed, limit = 1, systemDirectory = { null })!!
         assertTrue(unknown.contains("idea.system.path=\${user.home}/.jb/system"), unknown)
+    }
+
+    /**
+     * The study's telemetry spool, its session store and the runtime caches live in the IDE
+     * system directory, and the IDE starts from an empty one at a new path: a participant who
+     * moved it mid-study would leave unsent records behind. The advice says so before it says how.
+     */
+    @Test
+    fun `the advice to move the IDE system directory first tells a study participant to contact the research team`() {
+        val staged = Files.createTempDirectory("staged-agent-study")
+        Files.createDirectories(staged.resolve("lib"))
+        Files.writeString(staged.resolve("lib/module.pyd"), "x")
+        val home = Files.createTempDirectory("profiles-study").resolve("participant")
+        val system = home.resolve("AppData").resolve("Local").resolve("JetBrains").resolve("IntelliJIdea2026.2")
+        val installed = system.resolve("code4me").resolve("runtimes").resolve("code4me-agent").resolve("0.0.8")
+
+        for (systemDirectory in listOf<() -> Path?>({ system }, { null })) {
+            val advice =
+                WindowsPathLimit.problem(
+                    staged, "Code4Me agent", installedAt = installed, limit = 1,
+                    systemDirectory = systemDirectory, userHome = null,
+                )!!
+
+            assertTrue(advice.contains(WindowsPathLimit.STUDY_DATA_CAUTION), advice)
+            assertTrue(advice.contains("contact the research team before you change it"), advice)
+            assertTrue(advice.contains("unsent records"), advice)
+            assertTrue(
+                advice.indexOf(WindowsPathLimit.STUDY_DATA_CAUTION) < advice.indexOf("idea.system.path="),
+                "the caution comes before the instruction: $advice",
+            )
+        }
     }
 
     @Test

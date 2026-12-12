@@ -287,6 +287,69 @@ def test_a_telemetry_policy_read_that_collides_briefly_still_loads(monkeypatch, 
     assert flaky.calls == 3
 
 
+STARTUP_DELAYS = shared_files.STARTUP_RETRY_DELAYS_SECONDS
+
+
+def test_a_startup_read_backs_off_for_longer_than_a_read_during_a_chat():
+    assert list(STARTUP_DELAYS) == sorted(STARTUP_DELAYS)  # backoff
+    assert sum(STARTUP_DELAYS) > (ATTEMPTS - 1) * DELAY
+    assert 1.0 <= sum(STARTUP_DELAYS) <= 2.0  # still well inside the plugin's launch bounds
+
+
+def _policy_file(tmp_path):
+    from research.telemetry.privacy import PrivacyPolicy
+
+    path = tmp_path / "policy.json"
+    expected = PrivacyPolicy.default()
+    path.write_text(json.dumps(expected.model_dump(mode="json")), encoding="utf-8")
+    return path, expected
+
+
+def test_a_policy_read_rides_out_a_lock_a_read_during_a_chat_would_not(monkeypatch, tmp_path):
+    # Antivirus holds the freshly written policy for half a second.
+    monkeypatch.setattr(shared_files, "retries_sharing_violations", lambda enabled=None: True)
+    path, expected = _policy_file(tmp_path)
+    slept: list[float] = []
+    real_read_text = pathlib.Path.read_text
+
+    def held_for_half_a_second(self, *args, **kwargs):
+        if sum(slept) < 0.5:
+            raise PermissionError(13, "The process cannot access the file (sharing violation)")
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(pathlib.Path, "read_text", held_for_half_a_second)
+    with pytest.raises(PermissionError):  # the control: the short budget gives up
+        shared_files.read_text(path, retry_sharing_violations=True, sleep=slept.append)
+    slept.clear()
+
+    assert proxy_main._load_policy(str(path), sleep=slept.append) == expected
+    assert slept == list(STARTUP_DELAYS[:5])
+
+
+def test_a_policy_file_that_stays_locked_still_fails_the_launch_in_bounded_time(monkeypatch, tmp_path):
+    monkeypatch.setattr(shared_files, "retries_sharing_violations", lambda enabled=None: True)
+    path, _ = _policy_file(tmp_path)
+    monkeypatch.setattr(pathlib.Path, "read_text", _Flaky(pathlib.Path.read_text, failures=10**6))
+    slept: list[float] = []
+
+    with pytest.raises(PermissionError):
+        proxy_main._load_policy(str(path), sleep=slept.append)
+
+    assert slept == list(STARTUP_DELAYS)
+
+
+def test_without_the_retry_a_policy_read_fails_at_once_as_before(monkeypatch, tmp_path):
+    monkeypatch.setattr(shared_files, "retries_sharing_violations", lambda enabled=None: False)
+    path, _ = _policy_file(tmp_path)
+    monkeypatch.setattr(pathlib.Path, "read_text", _Flaky(pathlib.Path.read_text, failures=1))
+    slept: list[float] = []
+
+    with pytest.raises(PermissionError):
+        proxy_main._load_policy(str(path), sleep=slept.append)
+
+    assert slept == []
+
+
 def _hold_exclusively(path, release: threading.Event, opened: threading.Event) -> None:
     """Open ``path`` with no sharing at all until ``release`` is set."""
     kernel32 = windows_kernel32()
@@ -342,6 +405,25 @@ def test_a_capability_file_held_exclusively_for_a_moment_does_not_end_the_chat(t
         assert guard.check_now() is False
         assert guard.stale is False
         assert DELAY in slept, f"the shared-file retry did not run by default: {slept}"
+    finally:
+        release.set()
+        holder.join(5)
+
+
+@windows_only
+def test_a_policy_file_held_exclusively_for_a_while_still_loads(tmp_path):
+    path, expected = _policy_file(tmp_path)
+    release, opened = threading.Event(), threading.Event()
+    holder = threading.Thread(target=_hold_exclusively, args=(path, release, opened), daemon=True)
+    holder.start()
+    assert opened.wait(5)
+    try:
+        # Longer than a read during a chat waits, well inside the start-up backoff.
+        threading.Timer(0.6, release.set).start()
+        with pytest.raises(PermissionError):  # the control: the short budget gives up
+            shared_files.read_text(path)
+
+        assert proxy_main._load_policy(str(path)) == expected
     finally:
         release.set()
         holder.join(5)

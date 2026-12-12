@@ -15,11 +15,13 @@ from conftest import (  # type: ignore[import-not-found]
     fixture_path,
     read_line,
     sha256_digest,
+    skip_unless_strict,
 )
 
 from telemetry_acp_proxy import main as proxy_main
 from telemetry_acp_proxy.lifecycle import (
     DEFAULT_ENV_ALLOWLIST,
+    TOOLCHAIN_ENV_NAMES,
     WINDOWS_ENV_ADDITIONS,
     WINDOWS_ENV_ALLOWLIST,
     ArtifactVerificationError,
@@ -141,16 +143,80 @@ def test_terminate_ends_the_agent_and_every_process_it_started():
                 pass
 
 
-def test_posix_allowlist_is_unchanged_and_ignores_windows_names():
+def test_posix_allowlist_is_the_base_names_and_toolchain_locations_and_ignores_windows_names():
     assert DEFAULT_ENV_ALLOWLIST == (
         "PATH", "HOME", "LANG", "LC_ALL", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "COMSPEC",
         "PATHEXT", "USERPROFILE", "CODE4ME_BRIDGE_DIR", "CODE4ME_RESEARCH_ENROLLMENT_ID",
         "CODE4ME_RESEARCH_SESSION_ID",
-    )
+    ) + TOOLCHAIN_ENV_NAMES
     assert default_env_allowlist(windows=False) == DEFAULT_ENV_ALLOWLIST
     source = {"PATH": "/bin", "APPDATA": "/x", "Path": "/other", "home": "/lower"}
     # POSIX names are case-sensitive and the Windows additions are not inherited.
     assert build_environment(source=source, windows=False) == {"PATH": "/bin"}
+
+
+#: Inherited variables that must never reach the agent: options that can carry
+#: passwords or load code, tokens the agent's own prefixes also match, proxies,
+#: the SSH agent and certificate overrides.
+_NEVER_PASSED = {
+    "JAVA_TOOL_OPTIONS": "-Djavax.net.ssl.trustStorePassword=secret",
+    "GRADLE_OPTS": "-Dorg.gradle.project.repoPassword=secret",
+    "MAVEN_OPTS": "-Dmaven.repo.password=secret",
+    "GRADLE_ENTERPRISE_ACCESS_KEY": "ge.example.com=secret",
+    "CARGO_REGISTRY_TOKEN": "secret",
+    "NPM_CONFIG__AUTH": "secret",
+    "NODE_AUTH_TOKEN": "secret",
+    "NODE_OPTIONS": "--require /tmp/x.js",
+    "GIT_ASKPASS": "/usr/local/bin/askpass",
+    "HTTP_PROXY": "http://user:secret@proxy:8080",
+    "HTTPS_PROXY": "http://user:secret@proxy:8080",
+    "NO_PROXY": "localhost",
+    "SSH_AUTH_SOCK": "/tmp/ssh-agent.sock",
+    "SSL_CERT_FILE": "/etc/ssl/ca.pem",
+    "NVM_HOME": "C:\\nvm",  # nvm-windows: the agent's own allowlist drops it too
+    # Activation state, not install locations: it would redirect uv, conda and nvm.
+    "VIRTUAL_ENV": "/home/p/project/.venv",
+    "CONDA_PREFIX": "/opt/conda",
+    "NVM_DIR": "/home/p/.nvm",
+}
+
+
+def test_the_toolchain_locations_are_exactly_these():
+    assert TOOLCHAIN_ENV_NAMES == (
+        "JAVA_HOME", "JDK_HOME", "KOTLIN_HOME", "GRADLE_HOME", "GRADLE_USER_HOME", "M2_HOME",
+        "MAVEN_HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT", "GOROOT", "GOPATH", "CARGO_HOME",
+        "RUSTUP_HOME", "DOTNET_ROOT",
+    )
+    assert not {name for name in TOOLCHAIN_ENV_NAMES if name.endswith(("_OPTS", "_OPTIONS", "_PROXY", "_TOKEN", "_KEY"))}
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_toolchain_locations_reach_the_agent_and_nothing_secret_does(windows):
+    toolchains = {name: f"/opt/{name.lower()}" for name in TOOLCHAIN_ENV_NAMES}
+    source = {"PATH": "/bin", **toolchains, **_NEVER_PASSED}
+
+    environment = build_environment(source=source, windows=windows)
+
+    assert {name: environment.get(name) for name in TOOLCHAIN_ENV_NAMES} == toolchains
+    assert not set(_NEVER_PASSED) & set(environment)
+
+
+def test_a_windows_toolchain_name_matches_however_it_is_spelled():
+    # gradlew.bat fails with "JAVA_HOME is not set" when Java is reachable only through it.
+    environment = build_environment(source={"Path": "C:\\w", "Java_Home": "C:\\jdk"}, windows=True)
+    assert environment == {"Path": "C:\\w", "Java_Home": "C:\\jdk"}
+
+
+def test_the_proxy_passes_no_toolchain_name_the_agent_would_strip():
+    # The agent filters its commands' environment again with its own allowlist;
+    # the proxy never passes a name that list does not (code4me2-server sources).
+    try:
+        from code4me2_agent.command_tools import command_environment
+    except ImportError as error:
+        skip_unless_strict(f"the agent's command tools are not importable: {error}")
+    for windows in (False, True):
+        passed = command_environment({name: "/x" for name in TOOLCHAIN_ENV_NAMES}, windows=windows)
+        assert [name for name in TOOLCHAIN_ENV_NAMES if name not in passed] == [], windows
 
 
 def test_windows_allowlist_adds_the_windows_names_once_each():
@@ -228,6 +294,29 @@ def test_a_windows_agent_inherits_the_windows_environment_names():
     for name, value in seen.items():
         if os.environ.get(name) is not None:
             assert value == os.environ[name], name
+
+
+def test_a_launched_agent_sees_the_jdk_location_but_not_build_options(monkeypatch, tmp_path):
+    jdk = str(tmp_path / "jdk")
+    monkeypatch.setenv("JAVA_HOME", jdk)
+    monkeypatch.setenv("GRADLE_USER_HOME", str(tmp_path / "gradle"))
+    monkeypatch.setenv("GRADLE_OPTS", "-Dorg.gradle.project.repoPassword=secret")
+    script = (
+        "import json, os, sys; "
+        "names = ['JAVA_HOME', 'GRADLE_USER_HOME', 'GRADLE_OPTS']; "
+        "sys.stdout.write(json.dumps({n: os.environ.get(n) for n in names}) + '\\n'); sys.stdout.flush()"
+    )
+    process = ProxyProcess([sys.executable, "-c", script])
+    process.start()
+    try:
+        seen = json.loads(read_line(process.stdout))
+        process.wait(timeout=30)
+    finally:
+        if process.returncode is None:
+            process.terminate(timeout=1)
+        process.stdin.close()
+        process.stdout.close()
+    assert seen == {"JAVA_HOME": jdk, "GRADLE_USER_HOME": str(tmp_path / "gradle"), "GRADLE_OPTS": None}
 
 
 def test_spool_client_consumes_capability_and_uses_it():

@@ -465,7 +465,20 @@ class PackageVerifierTest {
         val outside = Files.createTempFile("outside", ".bin")
         Files.write(outside, "payload".toByteArray())
         val link = root.resolve("payload.bin")
-        Files.createSymbolicLink(link, outside)
+        try {
+            Files.createSymbolicLink(link, outside)
+        } catch (exception: Exception) {
+            // Windows needs the symlink privilege (elevation or Developer Mode) to create one; it
+            // refuses with a FileSystemException. Anything else is a real failure.
+            if (exception !is java.nio.file.FileSystemException &&
+                exception !is UnsupportedOperationException &&
+                exception !is SecurityException
+            ) {
+                throw exception
+            }
+            Assumptions.assumeTrue(false, "symlinks unsupported: ${exception.message}")
+            return
+        }
 
         val component =
             componentMap(

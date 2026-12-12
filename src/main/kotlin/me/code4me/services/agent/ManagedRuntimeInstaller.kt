@@ -60,11 +60,14 @@ sealed interface RuntimeInstallResult {
  *
  * @param windows Windows-specific safeguards: a short repair directory name and the
  * [WindowsPathLimit] guard. Defaults to the host; tests pass it explicitly.
+ * @param removeTemporary removes a temporary download or staging tree if it is still present
+ * ([discardTemporary]); tests inject a failing one.
  */
 class ManagedRuntimeInstaller(
     private val installRoot: Path = Path.of(PathManager.getSystemPath(), "code4me", "runtimes"),
     private val downloadClient: Call.Factory = DOWNLOAD_CLIENT,
     private val windows: Boolean = platformId() == "windows",
+    private val removeTemporary: (Path) -> Unit = { deleteTreeIfPresent(it) },
     private val resourceLoader: (String) -> InputStream? = { ManagedRuntimeInstaller::class.java.getResourceAsStream(it) },
 ) {
     private val log = thisLogger()
@@ -175,7 +178,7 @@ class ManagedRuntimeInstaller(
                 }
                 RuntimeInstallResult.Ready(executable, artifact)
             } finally {
-                deleteTreeIfPresent(staging)
+                discardTemporary(staging)
             }
         } catch (e: Exception) {
             if (e !is CancellationException) log.warn("Managed runtime installation failed", e)
@@ -221,7 +224,22 @@ class ManagedRuntimeInstaller(
             LockedFileRetry.run { Files.move(temporary, archive, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE) }
             return archive
         } finally {
-            Files.deleteIfExists(temporary)
+            discardTemporary(temporary)
+        }
+    }
+
+    /**
+     * Removes a temporary download or staging tree when it is still there. Defender scans freshly
+     * written files and holds them open for a moment, so the removal is retried like a locked file;
+     * a final failure is only logged. Called from `finally` blocks: a failed cleanup must never
+     * replace the install's result or error (for example a path-too-long failure that Repair
+     * cannot fix).
+     */
+    private fun discardTemporary(path: Path) {
+        LockedFileRetry.cleanUp { removeTemporary(path) }?.let {
+            val what = if (it is InterruptedException) "Removing the temporary agent files at $path was interrupted"
+                else "Could not remove the temporary agent files at $path"
+            log.warn("$what; they are left in place", it)
         }
     }
 
@@ -474,14 +492,14 @@ class ManagedRuntimeInstaller(
         return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun deleteTreeIfPresent(root: Path) {
-        if (!Files.exists(root)) return
-        Files.walk(root).use { stream ->
-            stream.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
-        }
-    }
-
     companion object {
+        private fun deleteTreeIfPresent(root: Path) {
+            if (!Files.exists(root)) return
+            Files.walk(root).use { stream ->
+                stream.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+            }
+        }
+
         /** Optional file beside the runtime executable listing the arguments that go before the agent's own. */
         internal const val LAUNCH_DESCRIPTOR = "code4me-launch.json"
 
@@ -523,41 +541,98 @@ class ManagedRuntimeInstaller(
          * parsed (warnings on stderr or before the JSON line are tolerated). An Application Control
          * block, whether Windows refused the process or a bundled native module inside it, maps to
          * [APPLICATION_CONTROL_BLOCKED].
+         *
+         * On Windows a check that times out (and only that) runs once more in a new process, with
+         * the same bound, after the first one's process tree was stopped. Smart App Control can
+         * spend about 10 s on its cloud lookup of each native file it has not seen before, so a
+         * release's first start may need longer than [timeoutMs]; the verdicts it reached are
+         * cached, so the second start is fast. When the second check times out too, the result is
+         * [SELF_CHECK_SLOW_START]. A failure or an Application Control block is reported at once,
+         * never run again; other platforms report a timeout at once, as before.
+         *
+         * The wait is at most `2 * timeoutMs` (two minutes on Windows) plus up to 2 s per attempt
+         * to stop its processes and 1 s to collect their output. Not bounded here: starting the
+         * process itself, which can block while Windows checks the executable.
+         *
+         * [isCurrent] is polled every 250 ms while the check runs, before the second attempt and
+         * before a failure is reported: once it is false (Prepare cancelled, sign-out, the session
+         * stopped) the process tree is stopped and the result is [SELF_CHECK_CANCELLED], which the
+         * caller must not report as a failure. An interrupt ends the check the same way (the thread
+         * keeps its interrupt status) and is never followed by a second attempt.
          */
         internal fun selfCheck(
             launch: List<String>,
             expectedVersion: String? = null,
             timeoutMs: Long = selfCheckTimeoutMs(isWindowsHost()),
-        ): String? = try {
-            require(launch.isNotEmpty()) { "The runtime launch command is empty." }
-            val process = ProcessBuilder(launch + SELF_CHECK_FLAG).start()
+            windows: Boolean = isWindowsHost(),
+            isCurrent: () -> Boolean = { true },
+        ): String? {
+            val first = selfCheckOnce(launch, expectedVersion, timeoutMs, isCurrent)
+            if (first != null && stopped(isCurrent)) return SELF_CHECK_CANCELLED
+            if (!windows || first != SELF_CHECK_TIMED_OUT) return first
+            logger().info("Managed runtime self-check timed out after ${timeoutMs / 1000} s on Windows; running it once more in a new process")
+            val second = selfCheckOnce(launch, expectedVersion, timeoutMs, isCurrent)
+            if (second == null) logger().info("Managed runtime self-check passed on its second start after a timeout")
+            if (second != null && stopped(isCurrent)) return SELF_CHECK_CANCELLED
+            return if (second == SELF_CHECK_TIMED_OUT) SELF_CHECK_SLOW_START else second
+        }
+
+        /** Whether the check must end without a verdict: interrupted, or no longer [isCurrent]. */
+        private fun stopped(isCurrent: () -> Boolean): Boolean = Thread.currentThread().isInterrupted || !isCurrent()
+
+        /**
+         * One self-check in a new process: [SELF_CHECK_TIMED_OUT] when it did not finish within
+         * [timeoutMs], [SELF_CHECK_CANCELLED] when it was cancelled or interrupted.
+         */
+        private fun selfCheckOnce(
+            launch: List<String>,
+            expectedVersion: String?,
+            timeoutMs: Long,
+            isCurrent: () -> Boolean,
+        ): String? {
+            if (!isCurrent()) return SELF_CHECK_CANCELLED
+            val process =
+                try {
+                    require(launch.isNotEmpty()) { "The runtime launch command is empty." }
+                    ProcessBuilder(launch + SELF_CHECK_FLAG).start()
+                } catch (e: Exception) {
+                    logger().warn("Managed runtime self-check could not start", e)
+                    return if (isApplicationControlBlock(e)) APPLICATION_CONTROL_BLOCKED
+                    else "The bundled Code4Me runtime could not start (${e.message ?: "unknown error"})."
+                }
             runCatching { process.outputStream.close() }
             val stdout = BoundedOutput(process.inputStream, name = "code4me-self-check-stdout")
             val stderr = BoundedOutput(process.errorStream, name = "code4me-self-check-stderr")
-            if (!process.waitFor(timeoutMs, TimeUnit.MILLISECONDS)) {
-                destroyProcessTree(process)
-                logger().warn("Managed runtime self-check timed out after ${timeoutMs / 1000} s:\n" + firstLines(stdout.text(500) + "\n" + stderr.text(500)))
-                "The bundled Code4Me runtime self-check timed out."
-            } else {
-                val out = stdout.text()
-                val err = stderr.text()
-                selfCheckVerdict(process.exitValue(), out, err, expectedVersion).also { failure ->
-                    if (failure != null) {
-                        logger().warn("Managed runtime self-check failed (exit ${process.exitValue()}): $failure\n" + firstLines("$out\n$err"))
-                    } else {
-                        selfCheckRetried(out).takeIf { it.isNotEmpty() }?.let { modules ->
-                            logger().info(
-                                "Managed runtime self-check passed; Windows Application Control first refused, then " +
-                                    "allowed: ${modules.joinToString()}",
-                            )
+            return when (awaitProcessExit(process, timeoutMs, isCurrent)) {
+                ProcessWait.TIMED_OUT -> {
+                    logger().warn("Managed runtime self-check timed out after ${timeoutMs / 1000} s:\n" + firstLines(stdout.text(500) + "\n" + stderr.text(500)))
+                    SELF_CHECK_TIMED_OUT
+                }
+                ProcessWait.CANCELLED -> {
+                    logger().info("Managed runtime self-check stopped: the preparation was cancelled")
+                    SELF_CHECK_CANCELLED
+                }
+                ProcessWait.INTERRUPTED -> {
+                    logger().info("Managed runtime self-check stopped: the thread was interrupted")
+                    SELF_CHECK_CANCELLED
+                }
+                ProcessWait.EXITED -> {
+                    val out = stdout.text()
+                    val err = stderr.text()
+                    selfCheckVerdict(process.exitValue(), out, err, expectedVersion).also { failure ->
+                        if (failure != null) {
+                            logger().warn("Managed runtime self-check failed (exit ${process.exitValue()}): $failure\n" + firstLines("$out\n$err"))
+                        } else {
+                            selfCheckRetried(out).takeIf { it.isNotEmpty() }?.let { modules ->
+                                logger().info(
+                                    "Managed runtime self-check passed; Windows Application Control first refused, then " +
+                                        "allowed: ${modules.joinToString()}",
+                                )
+                            }
                         }
                     }
                 }
             }
-        } catch (e: Exception) {
-            logger().warn("Managed runtime self-check could not start", e)
-            if (isApplicationControlBlock(e)) APPLICATION_CONTROL_BLOCKED
-            else "The bundled Code4Me runtime could not start (${e.message ?: "unknown error"})."
         }
 
         /**
@@ -627,6 +702,28 @@ class ManagedRuntimeInstaller(
 
         internal const val SELF_CHECK_FLAG: String = "--self-check"
 
+        /** A self-check that did not finish in time; the result elsewhere than Windows, as before. */
+        internal const val SELF_CHECK_TIMED_OUT: String = "The bundled Code4Me runtime self-check timed out."
+
+        /**
+         * What to do first after a Windows self-check timed out twice ([selfCheck]): wait, then
+         * prepare again. Repairing downloads the same files, which Windows then has to check again,
+         * so it only comes after that ([ParticipantAgentSetupService] adds it).
+         */
+        internal const val SELF_CHECK_SLOW_START_ADVICE: String =
+            "The Code4Me agent took too long to start. The first start after installing can be slow while " +
+                "Windows checks the agent's files: wait a minute, then choose Prepare agent again."
+
+        /** The result of a Windows self-check that timed out twice ([selfCheck]). */
+        internal const val SELF_CHECK_SLOW_START: String =
+            "$SELF_CHECK_SLOW_START_ADVICE If this keeps happening, contact the research team."
+
+        /**
+         * The result of a self-check stopped by a cancelled preparation or an interrupt
+         * ([selfCheck]): nothing was decided, and callers do not report it as a failure.
+         */
+        internal const val SELF_CHECK_CANCELLED: String = "The agent check was stopped before it finished. Choose Prepare agent again."
+
         /** The self-check's stable `code` when Application Control blocked a bundled module in-process. */
         internal const val APPLICATION_CONTROL_CODE: String = "application_control_blocked"
 
@@ -634,10 +731,17 @@ class ManagedRuntimeInstaller(
          * Shown when Windows refuses to start the agent. Repair and reinstall
          * cannot help: Smart App Control (or an organisation's App Control policy)
          * blocks unsigned executables it has no reputation for.
+         *
+         * The remedy it names is the one observed on a consumer machine (2026-12-10):
+         * with Defender's cloud-delivered protection off, or switched on without a
+         * restart, Smart App Control makes no reputation lookup and refuses every
+         * unsigned module the agent ships; after a restart the same files loaded.
          */
         internal const val APPLICATION_CONTROL_BLOCKED: String =
             "Windows blocked the Code4Me agent: Smart App Control or an application control policy on this " +
-                "computer does not allow it to run. Repairing or reinstalling will not help; contact the research team."
+                "computer does not allow it to run. In Windows Security, check that Cloud-delivered protection " +
+                "is on, restart the computer, then choose Prepare agent again. Repairing or reinstalling will " +
+                "not help; if it is still blocked, contact the research team."
 
         /** Whether starting a process failed because Application Control refused it ([ApplicationControl]). */
         internal fun isApplicationControlBlock(error: Throwable): Boolean = ApplicationControl.isStartRefusal(error)

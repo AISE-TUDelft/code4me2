@@ -2,6 +2,7 @@ package me.code4me.research.proxy
 
 import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.application.PluginPathManager
+import com.intellij.openapi.diagnostic.Logger
 import com.intellij.openapi.extensions.PluginDescriptor
 import me.code4me.research.telemetry.parseCanonicalJsonObject
 import me.code4me.research.telemetry.sha256Hex
@@ -254,6 +255,8 @@ object ResearchRuntimeLocation {
  * @param cacheRoot destination root for classpath extraction (`null` disables it).
  * @param devRuntime explicit opt-in development-runtime configuration.
  * @param resources classpath resource source (injectable for tests).
+ * @param removeExtraction removes an unfinished `.extract-*` directory if it is still present
+ * (tests inject a failing one).
  */
 class PackagedProxyRuntimeResolver(
     private val explodedRoot: Path?,
@@ -263,6 +266,7 @@ class PackagedProxyRuntimeResolver(
     private val cacheRoot: Path? = defaultCacheRoot(),
     private val devRuntime: DevelopmentRuntime = DevelopmentRuntime.DISABLED,
     private val resources: RuntimeResourceSource = ClasspathRuntimeResources,
+    private val removeExtraction: (Path) -> Unit = { deleteRecursively(it) },
 ) : ProxyRuntimeResolver {
     override fun resolve(): ProxyRuntimeResolution {
         val exploded = explodedRoot?.toAbsolutePath()?.normalize()
@@ -698,7 +702,22 @@ class PackagedProxyRuntimeResolver(
             if (committed.fresh) discardFreshCopy(committed.root)
             return Materialized.Failed(ProxyRuntimeError(EXTRACTION_FAILED, "the extracted runtime cache could not be verified"))
         } finally {
-            if (Files.exists(temp)) runCatching { deleteRecursively(temp) }
+            discardExtraction(temp)
+        }
+    }
+
+    /**
+     * Removes the unfinished extraction [temp] when it is still there (a commit moved it away
+     * otherwise). Defender scans freshly written files and holds them open for a moment, so the
+     * removal is retried like a locked file; a final failure is only logged and the directory is
+     * left in place. Called from a `finally` block: it never replaces the resolution's result.
+     */
+    private fun discardExtraction(temp: Path) {
+        if (!Files.exists(temp)) return
+        LockedFileRetry.cleanUp { removeExtraction(temp) }?.let {
+            val what = if (it is InterruptedException) "Removing the unfinished research proxy extraction at $temp was interrupted"
+                else "Could not remove the unfinished research proxy extraction at $temp"
+            log.warn("$what; it is left in place", it)
         }
     }
 
@@ -860,13 +879,6 @@ class PackagedProxyRuntimeResolver(
         }
     }
 
-    private fun deleteRecursively(root: Path) {
-        if (!Files.exists(root)) return
-        Files.walk(root).use { stream ->
-            stream.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
-        }
-    }
-
     // ------------------------------------------------------------------
     // Helpers
     // ------------------------------------------------------------------
@@ -946,6 +958,15 @@ class PackagedProxyRuntimeResolver(
     }
 
     companion object {
+        private val log = Logger.getInstance(PackagedProxyRuntimeResolver::class.java)
+
+        private fun deleteRecursively(root: Path) {
+            if (!Files.exists(root)) return
+            Files.walk(root).use { stream ->
+                stream.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+            }
+        }
+
         const val SUPPORTED_SCHEMA_VERSION: String = "1"
 
         /** Classpath prefix of the bundled runtime, including the leading slash. */

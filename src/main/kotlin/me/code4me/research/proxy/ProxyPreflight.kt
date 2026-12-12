@@ -89,10 +89,15 @@ fun interface ProxyPreflight {
  *   start; a pause polls `isCurrent` like the other waits. A retry can only turn the block into a
  *   pass (logged with how long it took, and cached) or a cancellation: when the block persists,
  *   a retry fails otherwise or no time is left, the first verdict is reported as before.
+ * - A timeout is not retried here. On Windows its message says that the first start after
+ *   installing can be slow while Windows checks the files, and to choose Prepare agent again
+ *   after a minute: Smart App Control can spend about 10 s on its cloud lookup of each native
+ *   file it has not seen, and the next start finds the verdicts cached.
  *
  * @param timeoutMs how long a cold start may take: 60 s on Windows (Defender and the Smart App
  * Control cloud lookup on first run), 30 s elsewhere. Retries end within this bound too.
- * @param windows whether a failed native-module load is re-probed for its Win32 code.
+ * @param windows whether a failed native-module load is re-probed for its Win32 code, and a
+ * timeout names a slow first start.
  * @param retryDelaysMs the pauses before each new start after an Application Control verdict;
  * none off Windows.
  * @param clockMs a monotonic clock in milliseconds, for the retries' bound.
@@ -243,7 +248,8 @@ class ProcessProxyPreflight internal constructor(
             Wait.INTERRUPTED -> return ProxyPreflightResult.Failed("$COULD_NOT_START (interrupted). $NEXT_STEP")
             Wait.TIMED_OUT ->
                 return ProxyPreflightResult.Failed(
-                    "$COULD_NOT_START: it did not answer within ${timeoutMs / 1000} seconds. $NEXT_STEP",
+                    "$COULD_NOT_START: it did not answer within ${timeoutMs / 1000} seconds. " +
+                        if (windows) SLOW_START_NEXT_STEP else NEXT_STEP,
                     firstLines(output.text(waitMs = 500)),
                     timedOut = true,
                 )
@@ -389,6 +395,11 @@ class ProcessProxyPreflight internal constructor(
 
         private const val NEXT_STEP: String =
             "Details are in idea.log. Choose Prepare agent to retry; if it keeps failing, contact the research team."
+
+        /** After a timeout on Windows: the first start of new files can be slow while Windows checks them. */
+        private const val SLOW_START_NEXT_STEP: String =
+            "The first start after installing can be slow while Windows checks its files: wait a minute, then " +
+                "choose Prepare agent again. If it keeps failing, contact the research team. Details are in idea.log."
 
         private val log = Logger.getInstance(ProcessProxyPreflight::class.java)
 

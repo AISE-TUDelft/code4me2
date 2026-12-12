@@ -321,6 +321,68 @@ class ParticipantAgentSetupServiceTest {
     }
 
     @Test
+    fun `a Windows self-check that stayed slow asks to wait and prepare again first, then offers Repair`() {
+        val project = ordinaryProject()
+        val executable = workspace.resolve("slow-runtime").resolve("code4me2-agent")
+        var registrations = 0
+        val local =
+            ParticipantAgentSetupService(
+                bridge,
+                readyInstaller(executable),
+                selfCheck = { ManagedRuntimeInstaller.SELF_CHECK_SLOW_START },
+            ) { _, _, _ ->
+                registrations++
+                Result.success(Unit)
+            }
+        try {
+            val status = local.prepare(project)
+
+            assertEquals(ParticipantSetupStep.PREPARE_AGENT, status.step)
+            assertTrue(status.message.startsWith(ManagedRuntimeInstaller.SELF_CHECK_SLOW_START_ADVICE), status.message)
+            assertTrue(status.message.contains("Use Repair agent only if that does not help"), status.message)
+            assertTrue(
+                status.message.indexOf("wait a minute") < status.message.indexOf("Repair agent"),
+                "waiting comes first: ${status.message}",
+            )
+            assertTrue(status.canRepair, "Repair stays available after waiting did not help")
+            assertEquals(0, registrations)
+        } finally {
+            local.dispose()
+        }
+    }
+
+    @Test
+    fun `a stopped self-check gives no repair advice`() {
+        val project = ordinaryProject()
+        val executable = workspace.resolve("stopped-runtime").resolve("code4me2-agent")
+        val local =
+            ParticipantAgentSetupService(bridge, readyInstaller(executable), selfCheck = { ManagedRuntimeInstaller.SELF_CHECK_CANCELLED }) { _, _, _ ->
+                Result.success(Unit)
+            }
+        try {
+            val status = local.prepare(project)
+
+            assertEquals(ManagedRuntimeInstaller.SELF_CHECK_CANCELLED, status.message)
+            assertFalse(status.canRepair)
+        } finally {
+            local.dispose()
+        }
+    }
+
+    @Test
+    fun `a study self-check that stayed slow on Prepare agent keeps its own advice`() {
+        val project =
+            studyProjectReactivating(
+                ResearchActivationResult.Blocked(StudyBlockReason.PREPARATION_FAILED, ManagedRuntimeInstaller.SELF_CHECK_SLOW_START),
+            )
+
+        val status = service.prepare(project, reactivate = true)
+
+        assertEquals(ParticipantSetupStep.PREPARE_AGENT, status.step)
+        assertEquals(ManagedRuntimeInstaller.SELF_CHECK_SLOW_START, status.message)
+    }
+
+    @Test
     fun `a runtime that cannot be repaired is not reported as corrupted`() {
         val project = ordinaryProject()
         val installer = mockk<ManagedRuntimeInstaller>()

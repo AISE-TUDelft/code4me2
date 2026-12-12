@@ -47,6 +47,8 @@ fun getParticipantAgentSetupService(): ParticipantAgentSetupService = service()
  * Application-scoped participant setup. Third-party developer runtimes remain opt-in.
  *
  * @param installer installs the bundled runtime (tests inject one).
+ * @param selfCheck runs the runtime's self-check with its resolved launch command
+ * ([ManagedRuntimeInstaller.selfCheck]; tests inject a verdict).
  * @param registerManagedAgent writes the direct "Code4Me Agent" ACP entry: executable, bridge
  * directory and the runtime's launch arguments (tests inject a recorder).
  */
@@ -54,6 +56,7 @@ fun getParticipantAgentSetupService(): ParticipantAgentSetupService = service()
 class ParticipantAgentSetupService internal constructor(
     private val bridge: ManagedAuthBridge,
     private val installer: ManagedRuntimeInstaller = ManagedRuntimeInstaller(),
+    private val selfCheck: (List<String>) -> String? = { ManagedRuntimeInstaller.selfCheck(it) },
     private val registerManagedAgent: (String, String, List<String>) -> Result<Unit> =
         { executable, bridgeDirectory, launchArgs -> AcpManager.registerManagedAgent(executable, bridgeDirectory, launchArgs) },
 ) : Disposable {
@@ -134,11 +137,27 @@ class ParticipantAgentSetupService internal constructor(
                 // command the ACP entry will launch.
                 val launchArgs = runCatching { ManagedRuntimeInstaller.launchArgs(result.executable) }
                 val selfCheckFailure = launchArgs.fold(
-                    onSuccess = { ManagedRuntimeInstaller.selfCheck(listOf(result.executable.toString()) + it) },
+                    onSuccess = { selfCheck(listOf(result.executable.toString()) + it) },
                     onFailure = { "The bundled Code4Me runtime could not start (${it.message ?: "unknown error"})." },
                 )
-                if (selfCheckFailure == ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED) {
+                // Repair cannot lift an Application Control block, and a check that was stopped
+                // decided nothing: both messages say what does help.
+                if (selfCheckFailure == ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED ||
+                    selfCheckFailure == ManagedRuntimeInstaller.SELF_CHECK_CANCELLED
+                ) {
                     return remember(ParticipantSetupStatus(ParticipantSetupStep.PREPARE_AGENT, selfCheckFailure))
+                }
+                // A Windows start that stayed slow: waiting and preparing again comes first, Repair
+                // (which downloads the same files for Windows to check again) only after that.
+                if (selfCheckFailure == ManagedRuntimeInstaller.SELF_CHECK_SLOW_START) {
+                    return remember(
+                        ParticipantSetupStatus(
+                            ParticipantSetupStep.PREPARE_AGENT,
+                            "${ManagedRuntimeInstaller.SELF_CHECK_SLOW_START_ADVICE} Use Repair agent only if that does " +
+                                "not help; if it still fails, reinstall the plugin.",
+                            canRepair = true,
+                        ),
+                    )
                 }
                 if (selfCheckFailure != null) {
                     return remember(

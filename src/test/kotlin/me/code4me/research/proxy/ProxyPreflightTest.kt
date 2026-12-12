@@ -564,6 +564,60 @@ class ProxyPreflightTest {
         assertEquals(emptyList<Long>(), time.slicesMs)
     }
 
+    /**
+     * Smart App Control's first cloud lookup of a native file it has not seen can take about
+     * 10 s, so a first start can outlast the bound while the next one, with the verdicts cached,
+     * is fast. A timeout is not retried here; on Windows its message says to wait and prepare again.
+     */
+    @Test
+    fun `on Windows a preflight timeout says to wait and prepare again, and is not retried`() {
+        val root = Files.createTempDirectory("preflight-slow-windows")
+        val proxy = hangingStandIn(root)
+        var starts = 0
+        val preflight = ProcessProxyPreflight(1_000, windows = true) { argv -> starts++; ProcessBuilder(argv).redirectErrorStream(true).start() }
+
+        val verdict = preflight.check(runtime(root, proxy))
+
+        assertTrue(verdict is ProxyPreflightResult.Failed && verdict.timedOut, verdict.toString())
+        val detail = (verdict as ProxyPreflightResult.Failed).detail
+        assertTrue(detail.startsWith("${ProcessProxyPreflight.COULD_NOT_START}: it did not answer within 1 seconds."), detail)
+        assertTrue(detail.contains("wait a minute, then choose Prepare agent again"), detail)
+        assertFalse(detail.contains("Repair") || detail.contains("reinstall"), detail)
+        assertEquals(1, starts)
+    }
+
+    @Test
+    fun `off Windows a preflight timeout keeps its message`() {
+        val root = Files.createTempDirectory("preflight-slow-posix")
+        val proxy = hangingStandIn(root)
+        var starts = 0
+        val preflight = ProcessProxyPreflight(1_000, windows = false) { argv -> starts++; ProcessBuilder(argv).redirectErrorStream(true).start() }
+
+        val verdict = preflight.check(runtime(root, proxy))
+
+        assertTrue(verdict is ProxyPreflightResult.Failed && verdict.timedOut, verdict.toString())
+        assertEquals(
+            "${ProcessProxyPreflight.COULD_NOT_START}: it did not answer within 1 seconds. Details are in idea.log. " +
+                "Choose Prepare agent to retry; if it keeps failing, contact the research team.",
+            (verdict as ProxyPreflightResult.Failed).detail,
+        )
+        assertEquals(1, starts)
+    }
+
+    /** A proxy that hangs on every start, until it is stopped. */
+    private fun hangingStandIn(dir: Path): Path =
+        StandInExecutable.write(
+            dir, "telemetry-acp-proxy",
+            posix = """
+                echo 'starting'
+                sleep 30
+            """,
+            windows = """
+                echo starting
+                ping -n 30 127.0.0.1 >nul
+            """,
+        )
+
     /** A Windows preflight (default retry delays) whose clock and pauses are [time]'s. */
     private fun retrying(
         time: FakeTime,
