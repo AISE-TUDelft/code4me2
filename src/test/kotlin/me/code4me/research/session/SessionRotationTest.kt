@@ -2851,6 +2851,31 @@ class SessionRotationTest {
     }
 
     @Test
+    fun `ending collection deletes the capability file a previous run left for a manager that never activated`() {
+        val projectKey = "project-leftover-sign-out"
+        val entry = contextEntryFor(projectKey)
+        val spool = DurableSpool(root.resolve("spool-$projectKey"))
+        val previousRun =
+            harness(singleSessionTransport(), projectKey = projectKey, spool = spool, registration = AcpHostRegistration(registry, entryName = entry))
+        previousRun.activateRunning()
+        // That IDE was closed without a teardown: the entry and the capability file stay,
+        // and the assistant can start a chat from the entry as soon as the IDE is back.
+        val capability = capabilityFileFor(previousRun.manager)
+        assertTrue(Files.exists(capability))
+        assertTrue(hasRegistryEntry(entry))
+
+        // The IDE starts with an expired sign-in and signs out before any activation.
+        val signedOut =
+            harness(singleSessionTransport(), projectKey = projectKey, spool = spool, registration = AcpHostRegistration(registry, entryName = entry))
+        signedOut.manager.adoptSpoolEnrollment("enrollment-1")
+        signedOut.manager.endCollection()
+        signedOut.manager.stop(drain = false)
+
+        assertFalse(Files.exists(capability), "deleted by path, so the stale-session guard ends the chat the leftover entry started")
+        assertFalse(hasRegistryEntry(entry), "and the leftover entry is gone")
+    }
+
+    @Test
     fun `an ended or missing enrollment found after a restart revokes the inbox before the spool moves aside`() {
         // Ended: nothing the proxies spilled is imported, the rest of the spool is quarantined.
         val ended = harness(singleSessionTransport(), projectKey = "project-restart-ended")

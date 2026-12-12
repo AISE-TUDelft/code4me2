@@ -1384,7 +1384,11 @@ class ResearchSessionManager(
      *    take as a rejection: neither appended to the durable spool nor spilled;
      * 3. this manager's drainers are closed (an activation's import is fenced);
      * 4. the inboxes are deleted; one Windows keeps is garbage, deleted by a
-     *    later pass and never read.
+     *    later pass and never read;
+     * 5. this context's capability and inference credential files are deleted
+     *    by path ([removeLeftoverSecrets]): a manager that never activated in
+     *    this IDE run (a sign-out right after start) staged neither, yet the
+     *    ACP entry a previous run left may already have started a chat.
      *
      * The caller then closes the endpoint (or stops the manager) and
      * quarantines or erases as before. `true` once no inbox is left.
@@ -1393,7 +1397,9 @@ class ResearchSessionManager(
         val directories = revokeSpillImport()
         runCatching { ipcServer?.refuseDeliveries() }
         closeSpillDrainers()
-        return directories.all { directory -> SpillDrainer.removeGarbage(directory, spillInboxFiles) }
+        val inboxesGone = directories.all { directory -> SpillDrainer.removeGarbage(directory, spillInboxFiles) }
+        removeLeftoverSecrets()
+        return inboxesGone
     }
 
     /**
@@ -4001,6 +4007,21 @@ class ResearchSessionManager(
     private fun removeLeftoverCapability() {
         val enrollmentId = spoolEnrollmentId ?: return
         runCatching { capabilityFileFor(enrollmentId)?.let { AcpHostRegistration.cleanupCapabilityFile(it) } }
+    }
+
+    /**
+     * Collection ended ([endCollection]): [removeLeftoverCapability], and this
+     * context's inference credential file by path as well. Observed on Windows:
+     * the IDE started with an expired sign-in, the assistant restored a chat
+     * tab and launched the proxy from the entry the previous run left, and the
+     * plugin signed out a second later. That manager had staged nothing, so
+     * [deactivateRuntime] removed only the entry; the capability file stayed
+     * and the proxy and its agent ran on until the IDE closed. Never throws.
+     */
+    private fun removeLeftoverSecrets() {
+        removeLeftoverCapability()
+        val enrollmentId = spoolEnrollmentId ?: return
+        runCatching { inferenceCredentialFileFor(enrollmentId)?.let { AcpHostRegistration.cleanupInferenceCredentialFile(it) } }
     }
 
     private fun onSessionEnded() {
