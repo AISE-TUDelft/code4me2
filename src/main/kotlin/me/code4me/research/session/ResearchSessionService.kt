@@ -8,6 +8,7 @@ import com.intellij.openapi.application.PathManager
 import com.intellij.openapi.components.service
 import com.intellij.openapi.extensions.PluginId
 import com.intellij.openapi.project.Project
+import me.code4me.api.generated.infrastructure.ClientException
 import me.code4me.api.wrapper.CookieAwareApiClient
 import me.code4me.research.bootstrap.BootstrapEnvironment
 import me.code4me.research.bootstrap.BootstrapTransport
@@ -23,9 +24,11 @@ import me.code4me.research.lifecycle.HostPreflightResult
 import me.code4me.research.lifecycle.ResearchLogoutHook
 import me.code4me.research.proxy.AcpHostRegistration
 import me.code4me.research.proxy.PackagedProxyRuntimeResolver
+import me.code4me.research.proxy.ProxyPreflight
 import me.code4me.research.spool.DurableSpool
 import me.code4me.research.spool.SpoolUploadResult
 import me.code4me.research.session.ParticipantStudyStateV1
+import me.code4me.services.agent.runsX64Emulated
 import me.code4me.services.app.getAppService
 import me.code4me.services.state.getAuthState
 import me.code4me.utils.notification.getAcpPreparationProgress
@@ -75,6 +78,20 @@ sealed interface ResearchReconciliationResult {
 }
 
 /**
+ * How a failed re-acquire of the backend session with the stored login counts
+ * for the refresh retry gate: only an HTTP 401 means the server refused the
+ * stored login, which a new sign-in must fix. Anything else (a network error,
+ * a 5xx, another 4xx) is [ReauthenticationResult.FAILED] and retried on the
+ * next maintenance tick.
+ */
+internal fun reauthenticationFailureOf(failure: Throwable): ReauthenticationResult =
+    if (failure is ClientException && failure.statusCode == 401) {
+        ReauthenticationResult.REFUSED
+    } else {
+        ReauthenticationResult.FAILED
+    }
+
+/**
  * Whether a sign-out may upload the queued records first. Not after a server
  * switch: the upload goes to the old server, and the shared HTTP client attaches
  * whatever sign-in is current. Not while a privacy erase runs: it would upload
@@ -88,13 +105,26 @@ class ResearchSessionService internal constructor(
     private val discoveryOverride: (() -> EnrollmentDiscovery)?,
     private val managerFactoryOverride: (() -> ResearchSessionManager)?,
     private val enrollmentSettingsOverride: ResearchEnrollmentSettings?,
+    private val endedStudyCleanup: EndedStudyCleanup? = null,
+    /** The configured backend origin; `null` reads the IDE configuration. Tests switch servers here. */
+    private val baseUrlOverride: (() -> String?)? = null,
 ) : Disposable {
-    constructor(project: Project) : this(project, null, null, null)
+    constructor(project: Project) : this(project, null, null, null, EndedStudyCleanup.forProject(project))
 
     @Volatile private var manager: ResearchSessionManager? = null
     @Volatile private var managerOrigin: String? = null
     @Volatile private var eventExecutor: java.util.concurrent.ExecutorService? = null
     @Volatile private var disposed = false
+
+    /**
+     * Enrollments the server's membership discovery named for the signed-in
+     * account (its active and its ended ones) since it signed in: an erase
+     * deletes this context's spools of all of them, not only the one the
+     * project-local hint names. Cleared on sign-out, when the account has no
+     * membership, and when the server changes, so it never names another
+     * account's enrollment.
+     */
+    @Volatile private var accountEnrollmentIds: Set<String> = emptySet()
 
     /** The lazily created manager (created on first use). */
     fun manager(): ResearchSessionManager =
@@ -197,12 +227,37 @@ class ResearchSessionService internal constructor(
      * returns blocked; no enrollment clears a stale hint and leaves the component
      * inactive without error; an unreachable server keeps the hint and returns
      * a retryable typed result so ordinary ACP setup remains fenced.
+     *
+     * A decided membership also starts the background sweep of this plugin's
+     * ACP entries that outlived their study ([EndedStudyCleanup]); a hint that
+     * names an ended enrollment tells the participant the study ended.
      */
     fun reconcileFromServer(isCurrent: () -> Boolean = { true }): ResearchReconciliationResult {
-        if (managerOrigin != null && managerOrigin != resolveConfiguredBaseUrl()) resetManager(quarantine = true)
+        if (managerOrigin != null && managerOrigin != resolveConfiguredBaseUrl()) {
+            // A server switch ends collection for this context like a sign-out.
+            accountEnrollmentIds = emptySet()
+            resetManager(quarantine = true, enrollmentHint = enrollmentSettings()?.enrollmentId())
+        }
         val settings = enrollmentSettings()
         val discovery = discoverEnrollment()
         if (disposed || !isCurrent()) return ResearchReconciliationResult.Unavailable("research session service is no longer current")
+        when (discovery) {
+            is EnrollmentDiscovery.Active ->
+                accountEnrollmentIds = accountEnrollmentIds + discovery.enrollmentId + discovery.ended.map { it.enrollmentId }
+            is EnrollmentDiscovery.Terminal -> accountEnrollmentIds = accountEnrollmentIds + discovery.ended.map { it.enrollmentId }
+            EnrollmentDiscovery.None -> accountEnrollmentIds = emptySet()
+            is EnrollmentDiscovery.Unavailable -> Unit
+        }
+        // Every enrollment the server reports as ended for this account: nothing this
+        // context's proxies spilled for it is imported, whichever enrollment is active.
+        val ended = discovery.ended.map { it.enrollmentId }
+        if (ended.isNotEmpty()) runCatching { managerOrNull()?.endEnrollments(ended) }
+        val cleanup = endedStudyCleanup
+        if (cleanup != null && discovery !is EnrollmentDiscovery.Unavailable) {
+            val previousEnrollmentId = settings?.enrollmentId() ?: manager?.let { runCatching { it.state().enrollmentId }.getOrNull() }
+            runCatching { cleanup.afterDiscovery(ownEntryName(), discovery) }
+            runCatching { cleanup.ownEnrollmentEnded(previousEnrollmentId, discovery) }
+        }
         return when (discovery) {
             is EnrollmentDiscovery.Active -> {
                 settings?.setEnrollmentId(discovery.enrollmentId)
@@ -216,21 +271,31 @@ class ResearchSessionService internal constructor(
                     // qualifying activity. Its participant state then cannot launch,
                     // but reactivating it would tear down a healthy proxy and mint
                     // another agent run on every auth-bridge retry.
+                    // Discovery just answered with the current sign-in, so a retry gate
+                    // an expired login left must not delay the next capability refresh.
+                    currentManager.authenticationRestored()
                     ResearchReconciliationResult.StudyOwned(activation = null)
                 } else {
                     ResearchReconciliationResult.StudyOwned(activate(discovery.enrollmentId, isCurrent))
                 }
             }
             is EnrollmentDiscovery.Terminal -> {
+                val endedHint = settings?.enrollmentId()
                 settings?.clear()
-                resetManager(quarantine = true)
+                // The enrollment ended (stopped study, withdrawal, completion): what its
+                // proxies spilled is never imported, the rest of its spool is quarantined,
+                // also when no manager activated it since the IDE started.
+                resetManager(quarantine = true, enrollmentHint = endedHint)
                 ResearchReconciliationResult.Terminal(discovery.status)
             }
             EnrollmentDiscovery.None -> {
                 // No membership on the server (including a stale hint from a
-                // different account): clear the local id and stay inactive.
+                // different account): clear the local id and stay inactive. Collection
+                // ends for the hinted context and its spool, spill inbox included, is
+                // moved aside like on an account switch.
+                val stale = settings?.enrollmentId()
                 settings?.clear()
-                resetManager(quarantine = true)
+                resetManager(quarantine = true, enrollmentHint = stale)
                 ResearchReconciliationResult.NoEnrollment
             }
             is EnrollmentDiscovery.Unavailable -> ResearchReconciliationResult.Unavailable(discovery.message)
@@ -253,18 +318,24 @@ class ResearchSessionService internal constructor(
      * nothing is filed under the next account. What is left is quarantined.
      */
     fun onLogout() {
+        accountEnrollmentIds = emptySet()
         val drain = signOutMayUpload(managerOrigin, resolveConfiguredBaseUrl(), ResearchLogoutHook.isEraseInFlight())
-        resetManager(quarantine = true, drainFirst = drain)
+        resetManager(quarantine = true, drainFirst = drain, enrollmentHint = enrollmentSettings()?.enrollmentId())
     }
 
     /**
      * Privacy-erase cleanup: stop this context like [onLogout], then delete (not
      * quarantine) its spool so records collected before the erase are never
-     * uploaded. Returns `false` when the context did not stop cleanly or its
-     * spool could not be moved aside or deleted; the spool then stays on disk,
-     * quarantined when it could be moved.
+     * uploaded. Also deleted: this context's spools (spill inbox included, and
+     * the copies a sign-out moved aside) of every other enrollment attributed
+     * to the signed-in account, that is one the server's membership discovery
+     * named for it since it signed in or one this context bootstrapped while it
+     * was signed in ([ResearchSessionManager.eraseAccountSpools]). Returns
+     * `false` when the context did not stop cleanly or a spool could not be
+     * moved aside or deleted; the spool then stays on disk, quarantined when it
+     * could be moved.
      */
-    fun onErase(): Boolean = resetManager(quarantine = true, discard = true)
+    fun onErase(): Boolean = resetManager(quarantine = true, discard = true, enrollmentHint = enrollmentSettings()?.enrollmentId())
 
     override fun dispose() {
         resetManager(quarantine = false, terminal = true)
@@ -272,6 +343,10 @@ class ResearchSessionService internal constructor(
 
     /** Stable, opaque project/window key used for context + spool scoping. */
     private fun projectKeyForSession(): String = project.locationHash.ifBlank { project.name }
+
+    /** The context-scoped ACP entry this project's manager registers (see [buildManager]). */
+    private fun ownEntryName(): String =
+        AcpHostRegistration.contextEntryName(ResearchSessionManager.opaqueContextId(projectKeyForSession()))
 
     /**
      * Context-scoped capability file: the configured path plus this window's
@@ -288,7 +363,10 @@ class ResearchSessionService internal constructor(
     }
 
     private fun buildManager(): ResearchSessionManager {
-        managerFactoryOverride?.let { return it() }
+        managerFactoryOverride?.let { factory ->
+            managerOrigin = resolveConfiguredBaseUrl()
+            return factory()
+        }
         val origin = resolveConfiguredBaseUrl()
         managerOrigin = origin
         val contextId = ResearchSessionManager.opaqueContextId(projectKeyForSession())
@@ -306,6 +384,7 @@ class ResearchSessionService internal constructor(
             transport = participantTransport(origin, { environment() }),
             compatibility = pluginCompatibility(),
             spoolProvider = { enrollmentId -> DurableSpool(spoolDirectory(enrollmentId)) },
+            spoolDirectoryProvider = { enrollmentId -> spoolDirectory(enrollmentId) },
             source = project.getService(IntellijIdeActivitySource::class.java),
             proxyRuntimeResolver =
                 PackagedProxyRuntimeResolver.forPlugin(
@@ -331,6 +410,7 @@ class ResearchSessionService internal constructor(
             httpClient = CookieAwareApiClient.sharedOkHttpClient,
             hostPreflightProvider = { hostPreflight() },
             reauthenticate = { reacquireBackendSession() },
+            proxyPreflight = ProxyPreflight.PRODUCTION,
         )
     }
 
@@ -338,17 +418,18 @@ class ResearchSessionService internal constructor(
      * Re-acquire the backend session with the stored login token when a
      * capability refresh is answered `NOT_AUTHENTICATED`/`NOT_PERMITTED`: the
      * session cookie expires long before the login token does, and without this
-     * an expired cookie would end collection for the day. `true` only when a
-     * session was acquired; never throws.
+     * an expired cookie would end collection for the day. Only a login the
+     * server refuses (HTTP 401) is [ReauthenticationResult.REFUSED]; see
+     * [reauthenticationFailureOf]. Never throws.
      */
-    private fun reacquireBackendSession(): Boolean =
+    private fun reacquireBackendSession(): ReauthenticationResult =
         try {
             getAppService().acquireSessionForReconciliation()
-            true
-        } catch (_: Exception) {
-            false
+            ReauthenticationResult.RENEWED
+        } catch (exception: Exception) {
+            reauthenticationFailureOf(exception)
         } catch (_: LinkageError) {
-            false
+            ReauthenticationResult.FAILED
         }
 
     private fun enrollmentSettings(): ResearchEnrollmentSettings? {
@@ -365,23 +446,45 @@ class ResearchSessionService internal constructor(
     /**
      * Returns `false` only when [discard] was requested and the spool stayed on
      * disk instead of being deleted.
+     *
+     * @param quarantine a sign-out, an account or server switch, no membership,
+     * an ended enrollment or an erase: collection ends for this context
+     * ([ResearchSessionManager.endCollection]) before anything else, then the
+     * manager stops and the spool is moved aside (or deleted, [discard]). A
+     * plain project close or IDE shutdown (`false`) keeps what proxies spilled
+     * importable: collection was allowed when it was produced.
+     * @param enrollmentHint the project-local enrollment id. When no manager was
+     * built yet (after a restart, a sign-in or an account switch, before any
+     * activation) and the spool must be moved aside or deleted, one is built to
+     * reach the hinted context's spool and spill inbox by path; otherwise that
+     * inbox would be imported the next time the enrollment activates here.
      */
     private fun resetManager(
         quarantine: Boolean,
         terminal: Boolean = false,
         discard: Boolean = false,
         drainFirst: Boolean = false,
+        enrollmentHint: String? = null,
     ): Boolean {
         val (previous, executor) = synchronized(this) {
+            val existing = manager
+            val current =
+                existing
+                    ?: if (quarantine && !disposed && !enrollmentHint.isNullOrBlank()) {
+                        runCatching { buildManager() }.getOrNull()
+                    } else {
+                        null
+                    }
             managerOrigin = null
             if (terminal) disposed = true
-            val current = manager.also { manager = null }
+            manager = null
             current to eventExecutor.also { eventExecutor = null }
         }
         if (previous == null) {
             executor?.shutdown()
             return true
         }
+        runCatching { previous.adoptSpoolEnrollment(enrollmentHint) }
         // A plain project close keeps the spool endpoint up briefly for the
         // assistant's agent processes to flush; a logout does not.
         val ipcGraceMs = if (terminal && !quarantine) ResearchSessionManager.IPC_CLOSE_GRACE_MS else 0L
@@ -392,6 +495,10 @@ class ResearchSessionService internal constructor(
         // Project disposal usually runs on the UI thread: keep the one bounded
         // delivery attempt short there so a close never feels like a hang.
         val drainTimeoutMs = if (isDispatchThread()) EDT_DRAIN_TIMEOUT_MS else ResearchSessionManager.STOP_DRAIN_TIMEOUT_MS
+        // First, before stop() closes the IPC endpoint: nothing proxies spilled is
+        // importable any more, even if the spool cannot be moved or deleted, and the
+        // endpoint refuses new deliveries (neither spooled nor spilled).
+        if (quarantine) runCatching { previous.endCollection() }
         val stop = runCatching { previous.stop(ipcGraceMs, drain = drain, drainTimeoutMs = drainTimeoutMs) }
         var discarded = true
         if (quarantine) {
@@ -404,10 +511,17 @@ class ResearchSessionService internal constructor(
                 // means the move failed and the spool stayed where it was.
                 discarded =
                     if (quarantined != null) {
-                        stop.isSuccess && DurableSpool(quarantined).discardAll()
+                        stop.isSuccess && DurableSpool.deleteDirectory(quarantined)
                     } else {
                         stop.isSuccess && (stop.getOrNull() as? ResearchStopResult.Stopped)?.spoolStats == null
                     }
+                // A context spool this manager never opened but could not move aside.
+                if (runCatching { previous.spoolRemainsOnDisk() }.getOrDefault(false)) discarded = false
+                // This context's spools of the account's other enrollments (a study it
+                // withdrew from, an earlier one), only once the context stopped cleanly.
+                if (stop.isSuccess && runCatching { previous.eraseAccountSpools(accountEnrollmentIds) }.getOrNull()?.isEmpty() != true) {
+                    discarded = false
+                }
             }
         }
         // Queued events still append to the durable spool; the thread ends after them.
@@ -442,7 +556,7 @@ class ResearchSessionService internal constructor(
      */
     private fun resolveConfiguredBaseUrl(): String? =
         try {
-            getAppService().getAcpRuntimeBaseUrl().trim().trimEnd('/').takeIf { it.isNotBlank() }
+            (baseUrlOverride?.invoke() ?: getAppService().getAcpRuntimeBaseUrl()).trim().trimEnd('/').takeIf { it.isNotBlank() }
         } catch (_: Exception) {
             null
         }
@@ -548,7 +662,7 @@ class ResearchSessionService internal constructor(
         fun environment(): BootstrapEnvironment =
             BootstrapEnvironment(
                 os = safeEnvironmentValue { canonicalOs(System.getProperty("os.name")) },
-                arch = safeEnvironmentValue { canonicalArch(System.getProperty("os.arch")) },
+                arch = safeEnvironmentValue { canonicalArch(System.getProperty("os.name"), System.getProperty("os.arch")) },
                 ideBuild = safeEnvironmentValue { ApplicationInfo.getInstance().getBuild().asString() },
                 pluginVersion =
                     safeEnvironmentValue {
@@ -625,9 +739,17 @@ class ResearchSessionService internal constructor(
             }
         }
 
-        /** Canonical architecture matching the backend registry (`aarch64`/`x64`). */
-        private fun canonicalArch(raw: String?): String? {
+        /**
+         * Canonical architecture matching the backend registry (`aarch64`/`x64`).
+         * Windows on Arm reports `x64`, so the server selects (and checks the tests of)
+         * the `windows-x64` runtime this host runs under emulation (D5).
+         */
+        internal fun canonicalArch(
+            osName: String?,
+            raw: String?,
+        ): String? {
             val arch = raw?.lowercase() ?: return null
+            if (runsX64Emulated(osName, arch)) return "x64"
             return when (arch) {
                 "aarch64", "arm64" -> "aarch64"
                 "x86_64", "amd64", "x64" -> "x64"

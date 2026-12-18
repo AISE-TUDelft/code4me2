@@ -25,7 +25,10 @@ The answered and withheld chunks still pass through the telemetry pipeline
 like any other host frame.
 
 An empty or unreadable file is re-read briefly before concluding, so a racing
-rewrite of the same token is never mistaken for the end of the session.
+rewrite of the same token is never mistaken for the end of the session. On
+Windows each read also rides out a transient sharing violation (the plugin is
+replacing the file, or antivirus is scanning it; see ``shared_files``), so a
+live chat is never declared stale sooner than on POSIX.
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
+from . import shared_files
 from .framing import Frame, encode_message
 from .observe import AcpDirection
 
@@ -70,11 +74,13 @@ class StaleSessionGuard:
         *,
         on_stale: Optional[Callable[[], None]] = None,
         sleep: Callable[[float], None] = time.sleep,
+        retry_sharing_violations: Optional[bool] = None,
     ) -> None:
         self._path = Path(capability_file)
         self._capability = capability
         self._on_stale = on_stale
         self._sleep = sleep
+        self._retry_sharing_violations = retry_sharing_violations
         self._lock = threading.Lock()
         self._stale = False
         self.refused = 0
@@ -87,7 +93,11 @@ class StaleSessionGuard:
     def _read(self) -> Optional[str]:
         """The file's token, ``""`` when it is empty/unreadable, ``None`` when missing."""
         try:
-            return self._path.read_text(encoding="utf-8").strip()
+            return shared_files.read_text(
+                self._path,
+                retry_sharing_violations=self._retry_sharing_violations,
+                sleep=self._sleep,
+            ).strip()
         except FileNotFoundError:
             return None
         except OSError:

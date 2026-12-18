@@ -33,10 +33,11 @@ object AcpManager {
     fun registerManagedAgent(
         executable: String,
         bridgeDirectory: String,
+        launchArgs: List<String> = emptyList(),
     ): Result<Unit> {
         val path = acpFile.toPath()
         AcpRegistryVfs.beforeWrite(path)
-        return AcpRegistryWriter(path).registerManagedAgent(executable, bridgeDirectory).also {
+        return AcpRegistryWriter(path).registerManagedAgent(executable, bridgeDirectory, launchArgs).also {
             AcpRegistryVfs.afterWrite(path)
         }
     }
@@ -132,15 +133,17 @@ internal class AcpRegistryWriter(private val registryPath: java.nio.file.Path) {
     fun registerManagedAgent(
         executable: String,
         bridgeDirectory: String,
+        launchArgs: List<String> = emptyList(),
     ): Result<Unit> =
         runCatching {
             Files.createDirectories(registryPath.parent)
-            withRegistryLock { updateRegistry(executable, bridgeDirectory) }
+            withRegistryLock { updateRegistry(executable, bridgeDirectory, launchArgs) }
         }
 
     private fun updateRegistry(
         executable: String,
         bridgeDirectory: String,
+        launchArgs: List<String>,
     ) {
         val root =
             if (Files.exists(registryPath)) {
@@ -160,7 +163,7 @@ internal class AcpRegistryWriter(private val registryPath: java.nio.file.Path) {
             JsonObject(
                 mapOf(
                     "command" to JsonPrimitive(executable),
-                    "args" to JsonArray(listOf(JsonPrimitive("--managed"))),
+                    "args" to JsonArray((launchArgs + "--managed").map(::JsonPrimitive)),
                     "env" to JsonObject(mapOf("CODE4ME_BRIDGE_DIR" to JsonPrimitive(bridgeDirectory))),
                 ),
             )
@@ -183,13 +186,7 @@ internal class AcpRegistryWriter(private val registryPath: java.nio.file.Path) {
         try {
             Files.writeString(temp, json.encodeToString(JsonObject.serializer(), updated))
             restrictToOwner(temp)
-            try {
-                Files.move(temp, registryPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-            } catch (
-                _: Exception,
-            ) {
-                Files.move(temp, registryPath, StandardCopyOption.REPLACE_EXISTING)
-            }
+            replaceRegistry(temp)
         } finally {
             Files.deleteIfExists(temp)
         }
@@ -252,6 +249,42 @@ internal class AcpRegistryWriter(private val registryPath: java.nio.file.Path) {
             }
         }
 
+    /**
+     * The `agent_servers` entries that are JSON objects, read under the registry lock so the
+     * snapshot is never a half-replaced file. A missing registry has none; one that cannot be
+     * parsed is a failure. Nothing is written.
+     */
+    fun entries(): Result<Map<String, JsonObject>> =
+        runCatching {
+            if (!Files.exists(registryPath)) return@runCatching emptyMap()
+            withRegistryLock {
+                val servers = readRootOrThrow()["agent_servers"] as? JsonObject ?: return@withRegistryLock emptyMap()
+                servers.entries.mapNotNull { (name, entry) -> (entry as? JsonObject)?.let { name to it } }.toMap()
+            }
+        }
+
+    /**
+     * Remove every `agent_servers` entry [predicate] selects, preserving every other entry and
+     * field, and return the removed names. Reading, deciding and writing share one registry lock,
+     * so a concurrent registration (another window or IDE) is never decided on a stale read or
+     * lost. Entries that are not JSON objects are never offered to [predicate]. The lock is
+     * JVM-wide and also taken on the UI thread (unregister at project close), so [predicate] must
+     * not do file or network I/O: decide on what was read before, as [entries] gives it.
+     */
+    fun removeEntriesWhere(predicate: (name: String, entry: JsonObject) -> Boolean): Result<List<String>> =
+        runCatching {
+            if (!Files.exists(registryPath)) return@runCatching emptyList()
+            withRegistryLock {
+                val root = readRootOrThrow()
+                val servers = root["agent_servers"] as? JsonObject ?: return@withRegistryLock emptyList()
+                val removed = servers.filter { (name, entry) -> entry is JsonObject && predicate(name, entry) }.keys
+                if (removed.isNotEmpty()) {
+                    writeAtomic(JsonObject(root.toMutableMap().also { it["agent_servers"] = JsonObject(servers - removed) }))
+                }
+                removed.toList()
+            }
+        }
+
     /** Whether `agent_servers[name]` exists. Never throws; an unreadable file is `false`. */
     fun hasEntry(name: String): Boolean =
         try {
@@ -296,13 +329,23 @@ internal class AcpRegistryWriter(private val registryPath: java.nio.file.Path) {
         try {
             Files.writeString(temp, json.encodeToString(JsonObject.serializer(), root))
             restrictToOwner(temp)
+            replaceRegistry(temp)
+        } finally {
+            Files.deleteIfExists(temp)
+        }
+    }
+
+    /**
+     * Move [temp] over the registry. On Windows the replace fails while AI Assistant or
+     * another reader holds `acp.json` open, so it is retried briefly ([LockedFileRetry]).
+     */
+    private fun replaceRegistry(temp: java.nio.file.Path) {
+        LockedFileRetry.run {
             try {
                 Files.move(temp, registryPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
             } catch (_: Exception) {
                 Files.move(temp, registryPath, StandardCopyOption.REPLACE_EXISTING)
             }
-        } finally {
-            Files.deleteIfExists(temp)
         }
     }
 

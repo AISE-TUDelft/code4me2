@@ -38,6 +38,14 @@ interface SpoolIpcServer {
      */
     fun rebind(context: SpoolEventContext) = Unit
 
+    /**
+     * Collection ended: answer every later delivery with a 4xx and append
+     * nothing. The proxy counts a 4xx as the spool's answer, so the batch is
+     * neither retried nor spilled. One-way, thread-safe and idempotent; a
+     * delivery already being appended completes.
+     */
+    fun refuseDeliveries()
+
     /** Stop accepting deliveries; safe to call more than once. */
     fun close()
 }
@@ -91,6 +99,8 @@ data class SpoolEventContext(
  *   is never appended twice;
  * - malformed JSON is `400`, an oversized body is `413`, and a bad schema is
  *   `400`;
+ * - after [refuseDeliveries] every authorized delivery is `403` before its
+ *   body is read, and nothing is appended;
  * - it never writes protocol frames to stdout.
  *
  * @property spool the durable local spool that remains the delivery authority.
@@ -136,6 +146,8 @@ class ResearchSpoolIpcServer(
 
     @Volatile private var closed = false
 
+    @Volatile private var refusing = false
+
     override val endpointUrl: String
         get() = "http://${hostFor(server.address.address)}:${server.address.port}$SPOOL_PATH"
 
@@ -143,6 +155,10 @@ class ResearchSpoolIpcServer(
         server.executor = executor
         server.createContext(SPOOL_PATH) { exchange -> handleSafely(exchange) }
         server.start()
+    }
+
+    override fun refuseDeliveries() {
+        refusing = true
     }
 
     override fun close() {
@@ -169,6 +185,10 @@ class ResearchSpoolIpcServer(
         }
         if (!authorized(exchange)) {
             respond(exchange, HTTP_UNAUTHORIZED, mapOf("error" to "invalid capability"))
+            return
+        }
+        if (refusing) {
+            respond(exchange, HTTP_FORBIDDEN, mapOf("error" to "collection ended"))
             return
         }
         val declaredLength = exchange.requestHeaders.getFirst("Content-Length")?.toLongOrNull()
@@ -224,6 +244,11 @@ class ResearchSpoolIpcServer(
                     invalid.add(linkedMapOf("event_id" to id, "reason" to reason))
                 }
             }
+        }
+        if (refusing) {
+            // Refused while the body was read: still nothing is appended.
+            respond(exchange, HTTP_FORBIDDEN, mapOf("error" to "collection ended"))
+            return
         }
         val outcome = appendAll(events)
         respond(
@@ -336,6 +361,7 @@ class ResearchSpoolIpcServer(
         private const val HTTP_OK = 200
         private const val HTTP_BAD_REQUEST = 400
         private const val HTTP_UNAUTHORIZED = 401
+        private const val HTTP_FORBIDDEN = 403
         private const val HTTP_METHOD_NOT_ALLOWED = 405
         private const val HTTP_PAYLOAD_TOO_LARGE = 413
         private const val HTTP_INTERNAL_ERROR = 500

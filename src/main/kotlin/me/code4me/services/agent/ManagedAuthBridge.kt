@@ -177,8 +177,11 @@ internal class ManagedAuthBridge(
         try {
             Files.writeString(temp, payload, StandardCharsets.UTF_8)
             restrictOwnerOnly(temp)
-            try { Files.move(temp, discoveryPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE) }
-            catch (_: Exception) { Files.move(temp, discoveryPath, StandardCopyOption.REPLACE_EXISTING) }
+            // The agent reads this file; Windows refuses the replace while it is open.
+            LockedFileRetry.run {
+                try { Files.move(temp, discoveryPath, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE) }
+                catch (_: Exception) { Files.move(temp, discoveryPath, StandardCopyOption.REPLACE_EXISTING) }
+            }
             restrictOwnerOnly(discoveryPath)
         } finally { Files.deleteIfExists(temp) }
     }

@@ -458,6 +458,17 @@ Before pushing a release tag, configure these repository Actions settings:
   sources are compatible with the current proxy. There is no default tag;
   select the tag you want. A tag can still be too old for the
   proxy; the compatibility tests reject it. This does not select a study's agent version.
+  - **Minimum tag:** it must name a server tag containing
+    `packaging/build_embedded_windows.py` (`runtime-v0.0.8-rc.1` or later), whose
+    `packaging/requirements-runtime.lock` pins the same versions as
+    `telemetry-acp-proxy/requirements-windows-bundle.txt`. Set it **before any `v*` tag**
+    and before any pull request into `main` whose branch has no same-named server branch;
+    an older tag such as `runtime-v0.0.7` fails every platform's build at
+    "Validate and pin the server sources".
+  - The variable also drives CI: pushes to `feat/windows-signed-python` and pull
+    requests into `main` build from the server branch of the same name when one
+    exists, otherwise from this tag. So merge the plugin pull request before deleting
+    its server branch, or move the variable first.
 - Optional variable `CODE4ME_RELEASE_SERVER_REPOSITORY`: defaults to `AISE-TUDelft/code4me2-server`.
 - Optional secret `CODE4ME_RELEASE_TOKEN`: only needed to read a private server
   repository from this plugin repository's workflow. The current public server
@@ -483,7 +494,8 @@ git tag -a v0.0.2 -m "Release 0.0.2"
 git push origin v0.0.2
 ```
 
-Set the server source tag before pushing the plugin tag:
+Set the server source tag before pushing the plugin tag. It must contain
+`packaging/build_embedded_windows.py` (`runtime-v0.0.8-rc.1` or later):
 
 ```bash
 gh variable set CODE4ME_RELEASE_SERVER_TAG --repo AISE-TUDelft/code4me2 --body YOUR_SERVER_TAG

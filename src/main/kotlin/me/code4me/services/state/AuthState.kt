@@ -3,6 +3,7 @@ package me.code4me.services.state
 import com.intellij.credentialStore.CredentialAttributes
 import com.intellij.credentialStore.generateServiceName
 import com.intellij.ide.passwordSafe.PasswordSafe
+import com.intellij.openapi.application.Application
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.BaseState
 import com.intellij.openapi.components.Service
@@ -17,6 +18,10 @@ import me.code4me.services.project.getProjectMultiFileContextService
 import me.code4me.services.state.AuthState.Companion.getAuthToken
 import java.beans.PropertyChangeListener
 import java.beans.PropertyChangeSupport
+import java.util.concurrent.CancellationException
+import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
  * Service identifier for authentication state management.
@@ -175,6 +180,71 @@ class AuthState : SimplePersistentStateComponent<AuthSettings>(AuthSettings()) {
         }
 
         /**
+         * Writes the credential store to disk now, on a pooled thread, instead of at the platform's
+         * next periodic settings save.
+         *
+         * On Windows [PasswordSafe] defaults to the KeePass store (`c.kdbx` in the IDE config
+         * directory). Storing or removing a value there only changes it in memory and marks the
+         * database dirty; the file is written when the application's settings are saved, which
+         * was seen to take 28 minutes. An IDE that was killed before that save started the next
+         * time with the removed token, or without the new sign-in. The platform has
+         * no public API to save the password safe alone, so the application's settings are saved
+         * ([Application.saveSettings]): only what changed is written, project settings and open
+         * documents are not. Never on the UI thread, where that save runs under a modal progress.
+         * Other credential stores (the macOS Keychain, the Linux Secret Service) are written at once
+         * and the save only finds nothing to do. While the IDE does not allow saving, nothing is
+         * saved now; a failure or a cancellation is logged. The periodic save remains either way.
+         *
+         * These saves run one at a time. A sign-in stores the token, the name and the email one
+         * after the other, and three settings saves begun within 9 ms were seen to collide on
+         * Windows: each writes the same options file through a backup copy, and the platform does
+         * not keep two saves apart ("Save settings failed", reported against this plugin).
+         * Requests made while a save is still waiting, for its pooled thread or for a running
+         * save to end, share that save; a request made after a save began gets its own, since
+         * that save may already have read the store. A save the platform starts itself at the
+         * same moment is outside this lock.
+         */
+        internal fun saveCredentialStoreSoon(application: Application? = ApplicationManager.getApplication()) {
+            val app = application ?: return
+            if (credentialSaveQueuedFor.getAndSet(app) === app) return
+            try {
+                app.executeOnPooledThread(
+                    Runnable {
+                        credentialSaveLock.withLock {
+                            // From here on a new request must queue its own save: this one may
+                            // already have read the store. Not earlier, so that requests made
+                            // while this one waits for a running save still share it.
+                            credentialSaveQueuedFor.compareAndSet(app, null)
+                            // saveSettings() does nothing while the IDE does not allow saving; a
+                            // later settings save then writes the change.
+                            if (!app.isSaveAllowed) {
+                                LOG.info("Saving is not allowed now; the changed sign-in data is written at the next settings save")
+                                return@Runnable
+                            }
+                            try {
+                                app.saveSettings()
+                                LOG.info("Application settings saved after the sign-in data changed")
+                            } catch (_: CancellationException) {
+                                LOG.info("Saving the changed sign-in data was cancelled; it is written at the next settings save")
+                            } catch (e: Exception) {
+                                LOG.warn("Could not save the changed sign-in data; it is written at the next settings save", e)
+                            }
+                        }
+                    },
+                )
+            } catch (e: Exception) {
+                credentialSaveQueuedFor.compareAndSet(app, null)
+                throw e
+            }
+        }
+
+        /** The application a [saveCredentialStoreSoon] request is waiting to begin its save for, if any. */
+        private val credentialSaveQueuedFor = AtomicReference<Application?>(null)
+
+        /** Held by the one [saveCredentialStoreSoon] save that is running. */
+        private val credentialSaveLock = ReentrantLock()
+
+        /**
          * Checks if the user is verified.
          *
          * @return True if the user is verified, false otherwise
@@ -219,13 +289,18 @@ class AuthSettings internal constructor(
     initialUserName: String?,
     initialUserEmail: String?,
     initialToken: String?,
+    /** Stores the name or the email under its key. */
+    private val userInfoWriter: (String, String) -> Unit = { key, value -> AuthState.setUserInfo(key, value) },
+    private val secureDataRemover: (String) -> Unit = { AuthState.removeSecureData(it) },
+    /** Asks for the credential store to be written to disk; runs after a removal and after a store. */
+    private val persistRemoval: () -> Unit = { AuthState.saveCredentialStoreSoon() },
     private val tokenWriter: (String) -> Unit,
 ) : BaseState() {
     constructor() : this(
         AuthState.getUserInfo(USER_NAME_PROPERTY),
         AuthState.getUserInfo(USER_EMAIL_PROPERTY),
         AuthState.getAuthToken(TOKEN_PROPERTY),
-        { token -> AuthState.setAuthToken(TOKEN_PROPERTY, token) },
+        tokenWriter = { token -> AuthState.setAuthToken(TOKEN_PROPERTY, token) },
     )
 
     companion object {
@@ -309,6 +384,7 @@ class AuthSettings internal constructor(
             // cache before the synchronous PropertyChangeSupport callback runs.
             propertyChangeSupport.firePropertyChange(TOKEN_PROPERTY, oldToken, token)
             LOG.debug("Authentication token updated successfully")
+            persistStoredSignIn()
         } catch (e: Exception) {
             LOG.error("Failed to set authentication token", e)
             throw e
@@ -335,10 +411,11 @@ class AuthSettings internal constructor(
 
         val oldName = cachedUserName
         try {
-            AuthState.setUserInfo(USER_NAME_PROPERTY, name)
+            userInfoWriter(USER_NAME_PROPERTY, name)
             cachedUserName = name
             propertyChangeSupport.firePropertyChange(USER_NAME_PROPERTY, oldName, name)
             LOG.debug("User name updated successfully")
+            if (oldName != name) persistStoredSignIn()
         } catch (e: Exception) {
             LOG.error("Failed to set user name", e)
             throw e
@@ -365,14 +442,26 @@ class AuthSettings internal constructor(
 
         val oldEmail = cachedUserEmail
         try {
-            AuthState.setUserInfo(USER_EMAIL_PROPERTY, email)
+            userInfoWriter(USER_EMAIL_PROPERTY, email)
             cachedUserEmail = email
             propertyChangeSupport.firePropertyChange(USER_EMAIL_PROPERTY, oldEmail, email)
             LOG.debug("User email updated successfully")
+            if (oldEmail != email) persistStoredSignIn()
         } catch (e: Exception) {
             LOG.error("Failed to set user email", e)
             throw e
         }
+    }
+
+    /**
+     * Asks for a stored token, name or email to be written to disk at once
+     * ([AuthState.saveCredentialStoreSoon]): on Windows a sign-in otherwise stays in memory until
+     * the next settings save, and an IDE killed before it starts signed out. Never throws.
+     * A name or email equal to the one already held asks for nothing: the settings pages store
+     * the fetched profile each time they open, which was two settings saves per opening.
+     */
+    private fun persistStoredSignIn() {
+        runCatching(persistRemoval).onFailure { LOG.warn("Could not request a save of the stored sign-in data", it) }
     }
 
     /**
@@ -403,6 +492,10 @@ class AuthSettings internal constructor(
 
     /**
      * Clears all user authentication data, cache, and notifies listeners.
+     *
+     * When a token, name or email was removed, the credential store is then written to disk
+     * at once ([AuthState.saveCredentialStoreSoon]), so a crash or a forced kill right after a
+     * sign-out (or an account deletion) cannot bring the old sign-in back.
      */
     @Synchronized
     fun clearUserData() {
@@ -414,28 +507,31 @@ class AuthSettings internal constructor(
         try {
             // Clear all secure data
             if (oldToken != null) {
-                AuthState.removeSecureData(TOKEN_PROPERTY)
+                secureDataRemover(TOKEN_PROPERTY)
                 cachedToken = null
                 tokenGeneration++
                 propertyChangeSupport.firePropertyChange(TOKEN_PROPERTY, oldToken, null)
             }
 
             if (oldName != null) {
-                AuthState.removeSecureData(USER_NAME_PROPERTY)
+                secureDataRemover(USER_NAME_PROPERTY)
                 cachedUserName = null
                 propertyChangeSupport.firePropertyChange(USER_NAME_PROPERTY, oldName, null)
             }
 
             if (oldEmail != null) {
-                AuthState.removeSecureData(USER_EMAIL_PROPERTY)
+                secureDataRemover(USER_EMAIL_PROPERTY)
                 cachedUserEmail = null
                 propertyChangeSupport.firePropertyChange(USER_EMAIL_PROPERTY, oldEmail, null)
             }
 
             if (oldVerified != null) {
-                AuthState.removeSecureData(IS_VERIFIED_PROPERTY)
+                secureDataRemover(IS_VERIFIED_PROPERTY)
                 isVerified = false
                 propertyChangeSupport.firePropertyChange(IS_VERIFIED_PROPERTY, oldVerified, false)
+            }
+            if (oldToken != null || oldName != null || oldEmail != null) {
+                runCatching(persistRemoval).onFailure { LOG.warn("Could not request a save of the removed sign-in data", it) }
             }
             ProjectManager.getInstance().openProjects.forEach { project ->
                 try {

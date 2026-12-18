@@ -280,14 +280,20 @@ def test_concurrent_status_writers_never_race_on_a_shared_path(monkeypatch, tmp_
     real_replace = proxy_main.os.replace
     staged: list[str] = []
     staged_lock = threading.Lock()
+    first_call = threading.local()
 
     def interleaved_replace(source, destination):
-        with staged_lock:
-            staged.append(str(source))
-        # Release every writer together so all replacements race the same
-        # destination; with a shared staging file, every replace but the first
-        # would fail.
-        barrier.wait(timeout=10)
+        # Only each writer's first replace waits at the barrier: on Windows a
+        # replace that collides with another (a sharing violation) is retried,
+        # and a retry must not wait for a round of writers that never comes.
+        if not getattr(first_call, "done", False):
+            first_call.done = True
+            with staged_lock:
+                staged.append(str(source))
+            # Release every writer together so all replacements race the same
+            # destination; with a shared staging file, every replace but the
+            # first would fail.
+            barrier.wait(timeout=10)
         return real_replace(source, destination)
 
     monkeypatch.setattr(proxy_main.os, "replace", interleaved_replace)

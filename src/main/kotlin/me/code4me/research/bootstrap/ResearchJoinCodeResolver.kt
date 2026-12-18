@@ -15,11 +15,33 @@ import java.io.IOException
  * `GET /api/research/participants/me`.
  */
 sealed interface EnrollmentDiscovery {
+    /**
+     * Every terminal enrollment of the account, so what they left on this machine can be removed.
+     * Kept out of the data classes' equality: the membership decision is the active id or the
+     * terminal status alone.
+     */
+    val ended: List<EndedEnrollment>
+        get() = emptyList()
+
     /** The account has an ACTIVE enrollment; [enrollmentId] is its id. */
-    data class Active(val enrollmentId: String) : EnrollmentDiscovery
+    data class Active(val enrollmentId: String) : EnrollmentDiscovery {
+        override var ended: List<EndedEnrollment> = emptyList()
+            private set
+
+        constructor(enrollmentId: String, ended: List<EndedEnrollment>) : this(enrollmentId) {
+            this.ended = ended
+        }
+    }
 
     /** The account's enrollment is terminal (revoked, stopped, completed, or withdrawn by the participant). */
-    data class Terminal(val status: String) : EnrollmentDiscovery
+    data class Terminal(val status: String) : EnrollmentDiscovery {
+        override var ended: List<EndedEnrollment> = emptyList()
+            private set
+
+        constructor(status: String, ended: List<EndedEnrollment>) : this(status) {
+            this.ended = ended
+        }
+    }
 
     /** The account has no enrollment on this server. */
     data object None : EnrollmentDiscovery
@@ -28,13 +50,27 @@ sealed interface EnrollmentDiscovery {
     data class Unavailable(val message: String) : EnrollmentDiscovery
 }
 
+/** A terminal enrollment of the signed-in account, with its study's name when the server sent one. */
+data class EndedEnrollment(
+    val enrollmentId: String,
+    val studyName: String? = null,
+)
+
 /** One membership row from `GET /api/research/participants/me`. */
 internal data class ResolvedEnrollment(
     val enrollmentId: String,
     val studyId: String,
     val status: String,
+    val studyName: String? = null,
 ) {
     val isActive: Boolean get() = status.equals("ACTIVE", ignoreCase = true)
+
+    /** REVOKED, STUDY_STOPPED, COMPLETED or WITHDRAWN. */
+    val isTerminal: Boolean get() = TERMINAL_STATUSES.any { status.equals(it, ignoreCase = true) }
+
+    private companion object {
+        val TERMINAL_STATUSES = listOf("COMPLETED", "REVOKED", "STUDY_STOPPED", "WITHDRAWN")
+    }
 }
 
 /**
@@ -54,6 +90,11 @@ internal fun parseEnrollmentEntries(
                 enrollmentId = (item["enrollment_id"] as? JsonPrimitive)?.content.orEmpty(),
                 studyId = (item["study_id"] as? JsonPrimitive)?.content.orEmpty(),
                 status = (item["status"] as? JsonPrimitive)?.content.orEmpty(),
+                studyName =
+                    ((item["study"] as? JsonObject)?.get("name") as? JsonPrimitive)
+                        ?.takeIf { it.isString }
+                        ?.content
+                        ?.takeIf { it.isNotBlank() },
             )
         }
     } catch (_: Exception) {
@@ -63,22 +104,21 @@ internal fun parseEnrollmentEntries(
 /**
  * The membership classification for discovered enrollments: the ACTIVE
  * enrollment wins; otherwise a terminal (REVOKED/STUDY_STOPPED/COMPLETED/
- * WITHDRAWN) enrollment is reported; otherwise the account has none.
+ * WITHDRAWN) enrollment is reported; otherwise the account has none. Either
+ * result carries every terminal enrollment as [EnrollmentDiscovery.ended].
  */
 internal fun classifyEnrollmentDiscovery(
     enrollments: List<ResolvedEnrollment>,
 ): EnrollmentDiscovery {
     val active = enrollments.firstOrNull { it.isActive }
-    if (active != null) return EnrollmentDiscovery.Active(active.enrollmentId)
-    val terminal =
-        enrollments.firstOrNull {
-            it.status.equals("COMPLETED", ignoreCase = true) ||
-                it.status.equals("REVOKED", ignoreCase = true) ||
-                it.status.equals("STUDY_STOPPED", ignoreCase = true) ||
-                it.status.equals("WITHDRAWN", ignoreCase = true)
-        }
+    val ended =
+        enrollments
+            .filter { it.isTerminal && it.enrollmentId.isNotBlank() && it.enrollmentId != active?.enrollmentId }
+            .map { EndedEnrollment(it.enrollmentId, it.studyName) }
+    if (active != null) return EnrollmentDiscovery.Active(active.enrollmentId, ended)
+    val terminal = enrollments.firstOrNull { it.isTerminal }
     return if (terminal != null) {
-        EnrollmentDiscovery.Terminal(terminal.status.uppercase())
+        EnrollmentDiscovery.Terminal(terminal.status.uppercase(), ended)
     } else {
         EnrollmentDiscovery.None
     }
