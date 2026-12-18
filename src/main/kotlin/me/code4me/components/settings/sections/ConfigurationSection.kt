@@ -33,6 +33,7 @@ import me.code4me.services.modules.PluginModule
 import me.code4me.services.modules.manager.getModuleManager
 import me.code4me.services.state.AuthState
 import me.code4me.services.state.PrefState
+import me.code4me.services.state.tokenRemovalReasonOf
 import me.code4me.services.state.getPrefState
 import me.code4me.settings.UserConfigurable
 import me.code4me.utils.api.fromSerializableMap
@@ -414,8 +415,8 @@ class ConfigurationSection() : SettingsSection {
                     getPrefState().fromSerializableMap(currentUser.user.preference!!)
                 }
             } catch (e: Exception) {
-                // remove user data if fetching fails
-                authState.clearUserData()
+                // remove user data if fetching fails; only an HTTP 401 counts as a refused login
+                authState.clearUserData(tokenRemovalReasonOf(e))
                 // rebuild the ui
             }
 
@@ -1541,6 +1542,9 @@ class ConfigurationSection() : SettingsSection {
      */
     private fun handleSignOut() {
         try {
+            // A deliberate sign-out from here on: a background call that gets a 401 because
+            // the deactivation below ended the login does not count as a refused login.
+            authState.beginSignOut()
             // Deactivate server-side first while cookies/token are still present,
             // then stop local grants and clear user data.
             runCatching { appService.deactivateSession() }

@@ -3,6 +3,7 @@ package me.code4me.services.app
 import me.code4me.api.generated.infrastructure.ClientError
 import me.code4me.api.generated.infrastructure.ClientException
 import me.code4me.services.state.AuthSettings
+import me.code4me.services.state.TokenRemovalReason
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNull
@@ -89,6 +90,61 @@ class AppServiceAccountDeletionTest {
         assertTrue(loginFinished.await(2, TimeUnit.SECONDS))
         assertEquals("old-token", observedToken.get())
         assertEquals("new-token", authState.getToken())
+    }
+
+    @Test
+    fun `a deletion begins a sign-out before the request is sent`() {
+        val events = mutableListOf<String>()
+        val authState = AuthSettings(null, null, "old-token", onSignOutBegun = { events += "sign-out begun" }) { }
+
+        val cleared = deleteAccountAndClearLocalSession(
+            authState,
+            authState.tokenGeneration(),
+            { events += "deleted" },
+            { events += "cookies" },
+            { events += "token removed" },
+        )
+
+        assertTrue(cleared)
+        assertEquals(listOf("sign-out begun", "deleted", "cookies", "token removed"), events)
+    }
+
+    /**
+     * The server may complete a deletion whose response never arrives. The sign-out has begun
+     * anyway, so the 401 the next background call gets removes the login as a sign-out.
+     */
+    @Test
+    fun `a deletion whose request fails has still begun the sign-out`() {
+        var begun = 0
+        val authState = AuthSettings(null, null, "old-token", secureDataRemover = { }, persistRemoval = { }, onSignOutBegun = { begun++ }) { }
+
+        assertThrows(java.net.SocketTimeoutException::class.java) {
+            deleteAccountAndClearLocalSession(authState, authState.tokenGeneration(), { throw java.net.SocketTimeoutException("no response") }, { }, { })
+        }
+
+        assertEquals(1, begun)
+        assertEquals("old-token", authState.getToken(), "nothing removed locally")
+        withoutOpenProjects { authState.clearUserData(TokenRemovalReason.LOGIN_REFUSED) }
+        assertEquals(TokenRemovalReason.SIGN_OUT, authState.lastTokenRemovalReason())
+    }
+
+    /** Runs [action] with an application that has no open project (clearUserData walks them). */
+    private fun withoutOpenProjects(action: () -> Unit) {
+        io.mockk.mockkStatic(com.intellij.openapi.project.ProjectManager::class, com.intellij.openapi.application.ApplicationManager::class)
+        try {
+            val projects = io.mockk.mockk<com.intellij.openapi.project.ProjectManager>()
+            io.mockk.every { projects.openProjects } returns emptyArray()
+            io.mockk.every { com.intellij.openapi.project.ProjectManager.getInstance() } returns projects
+            io.mockk.every { com.intellij.openapi.application.ApplicationManager.getApplication() } returns
+                java.lang.reflect.Proxy.newProxyInstance(
+                    com.intellij.openapi.application.Application::class.java.classLoader,
+                    arrayOf(com.intellij.openapi.application.Application::class.java),
+                ) { _, method, _ -> if (method.returnType == Void.TYPE) null else throw UnsupportedOperationException(method.name) }
+                    as com.intellij.openapi.application.Application
+            action()
+        } finally {
+            io.mockk.unmockkAll()
+        }
     }
 
     @Test

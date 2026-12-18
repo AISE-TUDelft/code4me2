@@ -12,6 +12,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import me.code4me.research.lifecycle.ResearchLogoutHook
 import me.code4me.research.session.ResearchReconciliationResult
 import me.code4me.research.session.ResearchSessionService
 import me.code4me.services.agent.ParticipantSetupStep
@@ -19,11 +20,14 @@ import me.code4me.services.agent.getParticipantAgentSetupService
 import me.code4me.services.agent.mayPrepareDeveloperAgents
 import me.code4me.services.app.getAppService
 import me.code4me.services.project.getProjectTokenService
+import me.code4me.services.state.AuthSettings
 import me.code4me.services.state.TOKEN_PROPERTY
+import me.code4me.services.state.TokenRemovalReason
 import me.code4me.services.state.getAuthState
 import me.code4me.utils.api.activateOrCreateProject
 import me.code4me.utils.notification.AcpPreparationLease
 import me.code4me.utils.notification.getAcpPreparationProgress
+import java.beans.PropertyChangeEvent
 import java.beans.PropertyChangeListener
 
 fun getAcpLoginReconciliationService(project: Project): AcpLoginReconciliationService = project.service()
@@ -72,11 +76,15 @@ private class CoroutineReconciliationScheduler : ReconciliationScheduler {
  * generation became stale is cleaned up before a newer generation may run.
  * Duplicate triggers are folded into one follow-up attempt, and successful
  * generations remain quiet until authentication changes.
+ *
+ * A cleanup carries the auth token generation a restore of the quarantined
+ * spool is bound to, or `null` for none. Transitions folded into one cleanup
+ * keep it only while every one of them was restorable; disposal never has one.
  */
 internal class AcpLoginReconciliationController(
     private val scheduler: ReconciliationScheduler,
     private val attempt: ((() -> Boolean) -> ReconciliationAttemptResult),
-    private val cleanup: (quarantine: Boolean) -> Unit,
+    private val cleanup: (quarantine: Boolean, restoreGeneration: Long?) -> Unit,
     private val retryDelaysMs: List<Long> = DEFAULT_RETRY_DELAYS_MS,
     private val onPreparingChanged: (Boolean) -> Unit = {},
 ) {
@@ -90,6 +98,12 @@ internal class AcpLoginReconciliationController(
     private var rerunRequested = false
     private var cleanupVersion = 0L
     private var cleanupQuarantine = false
+
+    /** The restore generation of the cleanup requested last; `null` once a non-restorable transition joined it. */
+    private var cleanupRestoreGeneration: Long? = null
+
+    /** True while a requested cleanup was not yet read by [runCleanupLoop]: a new transition folds into it. */
+    private var cleanupRequestUnread = false
     private var retryIndex = 0
     private var retryTask: ReconciliationTask? = null
 
@@ -105,7 +119,16 @@ internal class AcpLoginReconciliationController(
         runGeneration?.let(::requestRun)
     }
 
-    fun authenticationChanged(isAuthenticated: Boolean) {
+    /**
+     * @param restoreGeneration for a transition that may let the next sign-in
+     * restore the quarantined spool (a token replaced while one was stored, or a
+     * stored login the server refused), the token generation of that sign-in;
+     * `null` for every other transition (a deliberate sign-out among them).
+     */
+    fun authenticationChanged(
+        isAuthenticated: Boolean,
+        restoreGeneration: Long? = null,
+    ) {
         var scheduleCleanup = false
         val runGeneration: Long?
         synchronized(lock) {
@@ -122,6 +145,10 @@ internal class AcpLoginReconciliationController(
             retryTask = null
             rerunRequested = isAuthenticated && running
             if (!isAuthenticated || wasAuthenticated) {
+                // Folded into a cleanup not yet run: restorable only while every transition was.
+                cleanupRestoreGeneration =
+                    if (cleanupRequestUnread && cleanupRestoreGeneration == null) null else restoreGeneration
+                cleanupRequestUnread = true
                 cleanupVersion++
                 cleanupQuarantine = true
                 if (!running) {
@@ -153,6 +180,9 @@ internal class AcpLoginReconciliationController(
             authenticated = false
             reportPreparing(false)
             cleanupVersion++
+            // A disposal never restores: a cleanup still to run carries no restore generation.
+            cleanupRestoreGeneration = null
+            cleanupRequestUnread = true
             retryTask?.cancel()
             retryTask = null
             rerunRequested = false
@@ -163,7 +193,7 @@ internal class AcpLoginReconciliationController(
             !running
         }
         if (cleanupNow) {
-            safeCleanup(quarantine)
+            safeCleanup(quarantine, null)
             scheduler.dispose()
         }
     }
@@ -239,8 +269,12 @@ internal class AcpLoginReconciliationController(
             // Each invocation uses the latest quarantine intent: an auth-change
             // cleanup quarantines, while the final dispose pass inherits the
             // already-reset flag so a plain project close never quarantines.
-            val (version, quarantine) = synchronized(lock) { cleanupVersion to cleanupQuarantine }
-            safeCleanup(quarantine)
+            val (version, quarantine, restoreGeneration) =
+                synchronized(lock) {
+                    cleanupRequestUnread = false
+                    Triple(cleanupVersion, cleanupQuarantine, cleanupRestoreGeneration)
+                }
+            safeCleanup(quarantine, restoreGeneration)
             var runGeneration: Long? = null
             var disposeScheduler = false
             val repeatCleanup = synchronized(lock) {
@@ -250,6 +284,7 @@ internal class AcpLoginReconciliationController(
                     running = false
                     rerunRequested = false
                     cleanupQuarantine = false
+                    cleanupRestoreGeneration = null
                     if (disposed) {
                         disposeScheduler = true
                     } else if (authenticated) {
@@ -264,9 +299,12 @@ internal class AcpLoginReconciliationController(
         }
     }
 
-    private fun safeCleanup(quarantine: Boolean) {
+    private fun safeCleanup(
+        quarantine: Boolean,
+        restoreGeneration: Long?,
+    ) {
         try {
-            cleanup(quarantine)
+            cleanup(quarantine, restoreGeneration)
         } catch (_: Exception) {
             // Cleanup is best-effort, but controller serialization must always advance.
         } catch (_: LinkageError) {
@@ -298,6 +336,51 @@ internal class AcpLoginReconciliationController(
         internal val DEFAULT_RETRY_DELAYS_MS = listOf(1_000L, 2_000L, 5_000L, 10_000L, 30_000L, 60_000L, 300_000L)
     }
 }
+
+/**
+ * The token generation whose sign-in may restore the research spool a token
+ * change quarantines, read inside the synchronous token event, or `null`:
+ *
+ * - T1, a token replaced while one was stored: the new token's generation,
+ *   which [me.code4me.services.state.AuthSettings.setToken] already published;
+ * - T2, the stored login removed after the server answered HTTP 401
+ *   ([TokenRemovalReason.LOGIN_REFUSED]): the removal's generation plus one,
+ *   the generation of the very next sign-in;
+ * - anything else (a deliberate sign-out, a first sign-in): `null`.
+ */
+internal fun restoreGenerationOf(
+    replacedToken: String?,
+    newToken: String?,
+    currentGeneration: Long,
+    removalReason: TokenRemovalReason,
+): Long? =
+    when {
+        !newToken.isNullOrBlank() -> if (!replacedToken.isNullOrBlank()) currentGeneration else null
+        removalReason == TokenRemovalReason.LOGIN_REFUSED -> currentGeneration + 1
+        else -> null
+    }
+
+/**
+ * [restoreGenerationOf] for one token event of [auth], read inside the event
+ * itself (the token change is synchronous and holds [auth]'s lock); `null`
+ * when anything about it cannot be read, and while a privacy erase runs
+ * ([eraseInFlight]): what the erase deletes is never restored, also when the
+ * cleanup of a login refused meanwhile only runs after the erase ended.
+ */
+internal fun restoreGenerationFor(
+    event: PropertyChangeEvent,
+    auth: AuthSettings,
+    eraseInFlight: () -> Boolean = ResearchLogoutHook::isEraseInFlight,
+): Long? =
+    runCatching {
+        if (eraseInFlight()) return@runCatching null
+        restoreGenerationOf(
+            replacedToken = event.oldValue as? String,
+            newToken = event.newValue as? String,
+            currentGeneration = auth.tokenGeneration(),
+            removalReason = auth.lastTokenRemovalReason(),
+        )
+    }.getOrNull()
 
 /** Persistent, project-scoped owner for post-login research/direct ACP setup. */
 @Service(Service.Level.PROJECT)
@@ -331,7 +414,7 @@ class AcpLoginReconciliationService(private val project: Project) : Disposable {
                 runCatching { getProjectTokenService(project).setActivated(false) }
             }
             preparationProgress.cancelAll()
-            controller.authenticationChanged(!token.isNullOrBlank())
+            controller.authenticationChanged(!token.isNullOrBlank(), restoreGenerationFor(event, authState))
         }
     private val sessionReadyListener: () -> Unit = { controller.trigger() }
     private var started = false
@@ -429,10 +512,15 @@ class AcpLoginReconciliationService(private val project: Project) : Disposable {
      * stopped research contexts must have their spool quarantined. On a plain
      * project close it is false: the platform disposes the research service
      * separately with quarantine disabled, so unuploaded events stay adoptable.
+     * [restoreGeneration] lets the sign-in of that generation restore the
+     * quarantined spool once it proved it is the same participant.
      */
-    private fun cleanupProject(quarantine: Boolean) {
+    private fun cleanupProject(
+        quarantine: Boolean,
+        restoreGeneration: Long?,
+    ) {
         if (quarantine) {
-            runCatching { project.getServiceIfCreated(ResearchSessionService::class.java)?.onLogout() }
+            runCatching { project.getServiceIfCreated(ResearchSessionService::class.java)?.onLogout(restoreGeneration) }
                 .onFailure { log.warn("Research cleanup after auth change failed", it) }
         }
         runCatching { getParticipantAgentSetupService().unregister(project) }

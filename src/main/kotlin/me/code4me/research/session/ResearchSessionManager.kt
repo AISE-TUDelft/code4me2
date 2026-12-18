@@ -56,7 +56,11 @@ import me.code4me.research.proxy.missingByoaBindings
 import me.code4me.research.proxy.writeFrozenTelemetryPolicy
 import me.code4me.research.proxy.writeInferenceCredentialFile
 import me.code4me.research.spool.DurableSpool
+import me.code4me.research.spool.QuarantineRestoreClaim
+import me.code4me.research.spool.QuarantineRestoreFiles
+import me.code4me.research.spool.QuarantineRestorer
 import me.code4me.research.spool.ResearchSpoolIpcServer
+import me.code4me.research.spool.RestorableQuarantines
 import me.code4me.research.spool.SpillDrainer
 import me.code4me.research.spool.SpillInboxFiles
 import me.code4me.research.spool.SpillRevocation
@@ -471,6 +475,11 @@ class ResearchSessionManager(
     private val spillInboxFiles: SpillInboxFiles = SpillInboxFiles.SYSTEM,
     /** Builds a spill drainer for a spool and its frozen policy digest; `null` builds the default one. */
     private val spillDrainerFactory: ((DurableSpool, String?) -> SpillDrainer)? = null,
+    /**
+     * File operations of the restore of a quarantined spool after the same
+     * participant signed in again ([QuarantineRestorer]); tests simulate Windows.
+     */
+    private val quarantineRestoreFiles: QuarantineRestoreFiles = QuarantineRestoreFiles.SYSTEM,
 ) {
     init {
         require(projectKey.isNotBlank()) { "projectKey must not be blank" }
@@ -772,6 +781,25 @@ class ResearchSessionManager(
         enrollmentId: String,
         isCurrent: () -> Boolean = { true },
         progress: (Long, Long) -> Unit = { _, _ -> },
+    ): ResearchActivationResult = activate(enrollmentId, isCurrent, progress, restoreClaim = null)
+
+    /**
+     * [activate] that may also import what a sign-out that was not deliberate
+     * quarantined ([RestorableQuarantines]): only when [restoreClaim] is given
+     * and this activation proved, by itself, that the signed-in account is the
+     * one that recorded it: membership discovery answered Active for
+     * [enrollmentId], and this activation's own bootstrap (not a cached
+     * manifest) returned a verified manifest of [enrollmentId] for this
+     * context. The import runs before the spill import and before the session
+     * starts ([importSpillBeforeStart]). A definitive refusal revokes the
+     * grants of [enrollmentId] for this context; a transport failure, a
+     * retryable answer and the kill switch keep them for a later activation.
+     */
+    internal fun activate(
+        enrollmentId: String,
+        isCurrent: () -> Boolean,
+        progress: (Long, Long) -> Unit,
+        restoreClaim: QuarantineRestoreClaim?,
     ): ResearchActivationResult {
         if (enrollmentId.isBlank()) {
             return ResearchActivationResult.Blocked(StudyBlockReason.UNKNOWN, "enrollmentId must not be blank")
@@ -796,6 +824,7 @@ class ResearchSessionManager(
                 val detail = "This enrollment is ${discovery.status.lowercase()}; it cannot be activated."
                 // The server says the enrollment is over: what its proxies spilled is never imported.
                 markBlocked(StudyBlockReason.REVOKED, detail, endsCollection = true)
+                revokeRestoreOnRefusal(enrollmentId, rejection = null, retryable = false)
                 return ResearchActivationResult.Blocked(StudyBlockReason.REVOKED, detail)
             }
             // Host preflight (A-03): without a usable AI Assistant the research entry
@@ -845,12 +874,14 @@ class ResearchSessionManager(
                 is BootstrapTransportResult.Failure -> {
                     val reason = response.rejection?.let { blockReasonFor(it) } ?: StudyBlockReason.TRANSPORT_FAILED
                     markBlocked(reason, response.message, endsCollection = endsCollection(response.rejection, discovery, enrollmentId))
+                    revokeRestoreOnRefusal(enrollmentId, response.rejection, response.retryable)
                     return if (response.retryable) ResearchActivationResult.Retryable(response.message)
                     else ResearchActivationResult.Blocked(reason, response.message, response.rejection)
                 }
                 is BootstrapTransportResult.Revoked -> {
                     val reason = blockReasonFor(response.rejection)
                     markBlocked(reason, response.reason, endsCollection = endsCollection(response.rejection, discovery, enrollmentId))
+                    revokeRestoreOnRefusal(enrollmentId, response.rejection, retryable = false)
                     return ResearchActivationResult.Blocked(reason, response.reason, response.rejection)
                 }
                 null -> Unit // In-process/legacy transports retain their existing bootstrap contract.
@@ -908,8 +939,17 @@ class ResearchSessionManager(
                         // this activation is still current (the caller's check first,
                         // then this manager's state, so a stop() that lands during the
                         // caller's check is still seen) and that its drainer is open.
+                        // A restore of what a sign-out that was not deliberate quarantined needs this
+                        // activation's own proof that the signed-in account recorded it: discovery
+                        // answered Active for this enrollment, and the manifest is this enrollment's,
+                        // fetched (and, over HTTP, verified for this context) now, not a cached one.
+                        val restore =
+                            restoreClaim?.takeIf {
+                                !result.fromCache && validManifest.enrollmentId == enrollmentId &&
+                                    discovery is EnrollmentDiscovery.Active && discovery.enrollmentId == enrollmentId
+                            }
                         val spillImport =
-                            importSpillBeforeStart(enrollmentId, validManifest) { isCurrent() && !stopped && !preparationCancelled }
+                            importSpillBeforeStart(enrollmentId, validManifest, restore) { isCurrent() && !stopped && !preparationCancelled }
                         // Serialize the resource-producing half of activation
                         // with stop(). If logout won while bootstrap was in
                         // flight, this old manager must never register a late
@@ -942,6 +982,7 @@ class ResearchSessionManager(
                         result.reason,
                         endsCollection = result.validationReason == null && endsCollection(result.rejection, discovery, enrollmentId),
                     )
+                    revokeRestoreOnRefusal(enrollmentId, result.rejection, retryable = false)
                     ResearchActivationResult.Blocked(reason, result.reason, result.rejection)
                 }
                 BootstrapStatus.REFRESH_REQUIRED -> {
@@ -1356,6 +1397,33 @@ class ResearchSessionManager(
     }
 
     /**
+     * The enrollment and live context spool directory whose quarantined copy
+     * [copy] is ([quarantineSpool] just returned it), or `null`. Only the spool
+     * this manager activated in this IDE run qualifies (a validated manifest
+     * and the spool it opened for it, still the enrollment it answers for):
+     * the service then knows the server origin it was recorded under. A
+     * manager built only to reach a spool by path, or one whose later
+     * activation for another enrollment never got that far, never does.
+     * [copy] must be a plain directory beside that spool named
+     * `<name>-quarantine-<digits>[-<digits>]`. Never throws.
+     */
+    internal fun restoreTargetOf(copy: Path): Pair<String, Path>? =
+        try {
+            val held = manifest
+            val activated = spool
+            val enrollmentId = spoolEnrollmentId ?: held?.enrollmentId
+            if (held == null || activated == null || enrollmentId != held.enrollmentId) {
+                null
+            } else if (QuarantineRestorer.isRestorableCopy(copy, activated.directory)) {
+                held.enrollmentId to activated.directory
+            } else {
+                null
+            }
+        } catch (_: Exception) {
+            null
+        }
+
+    /**
      * Name the enrollment whose context spool this manager answers for when it
      * has not tried to activate one yet (the service's project-local hint), so
      * a sign-out, an erase or an ended enrollment reaches its spill inbox by
@@ -1391,10 +1459,14 @@ class ResearchSessionManager(
      *    ACP entry a previous run left may already have started a chat.
      *
      * The caller then closes the endpoint (or stops the manager) and
-     * quarantines or erases as before. `true` once no inbox is left.
+     * quarantines or erases as before. `true` once no inbox is left. The
+     * restore grants of quarantined copies of those spool directories
+     * ([RestorableQuarantines]) are revoked too; a sign-out that may let the
+     * next sign-in restore registers its own grant only after this.
      */
     fun endCollection(): Boolean {
         val directories = revokeSpillImport()
+        RestorableQuarantines.revokeDirectories(directories)
         runCatching { ipcServer?.refuseDeliveries() }
         closeSpillDrainers()
         val inboxesGone = directories.all { directory -> SpillDrainer.removeGarbage(directory, spillInboxFiles) }
@@ -1414,6 +1486,7 @@ class ResearchSessionManager(
         val answering = manifest?.enrollmentId ?: spoolEnrollmentId
         if (answering != null && answering in ended) endCollection()
         for (enrollmentId in ended) {
+            RestorableQuarantines.revoke(enrollmentId, contextId)
             val directory = contextSpoolDirectory(enrollmentId) ?: continue
             revokeSpillImport(listOf(directory))
             SpillDrainer.removeGarbage(directory, spillInboxFiles)
@@ -2884,6 +2957,7 @@ class ResearchSessionManager(
     private fun importSpillBeforeStart(
         enrollmentId: String,
         validManifest: BootstrapManifest,
+        restoreClaim: QuarantineRestoreClaim?,
         isCurrent: () -> Boolean,
     ): SpillImport? =
         try {
@@ -2901,13 +2975,57 @@ class ResearchSessionManager(
             if (!registered) {
                 // A teardown ran since the import started: this drainer never appends.
                 drainer.close()
-            } else if (fenced()) {
-                runCatching { drainer.drain(previousContext, isCurrent = fenced) }
+            } else {
+                // First what a sign-out that was not deliberate quarantined, under the same
+                // fence plus the claim's own token generation and origin (the registry adds
+                // "no erase in flight"), so the session it belonged to uploads first.
+                if (restoreClaim != null && fenced()) {
+                    restoreQuarantines(restoreClaim, enrollmentId, resolvedSpool, validManifest, resolvedPolicy.policyDigest) {
+                        fenced() && restoreClaim.stillValid()
+                    }
+                }
+                if (fenced()) runCatching { drainer.drain(previousContext, isCurrent = fenced) }
             }
             SpillImport(resolvedSpool, drainer, previousRecord, previousContext, generation)
         } catch (_: Exception) {
             null
         }
+
+    /**
+     * Import the quarantined copies [restoreClaim] may use for [enrollmentId] in
+     * this context into [live] ([QuarantineRestorer]); one log line with counts.
+     * Never throws.
+     */
+    private fun restoreQuarantines(
+        restoreClaim: QuarantineRestoreClaim,
+        enrollmentId: String,
+        live: DurableSpool,
+        validManifest: BootstrapManifest,
+        policyDigest: String?,
+        fence: () -> Boolean,
+    ) {
+        runCatching {
+            val grants = RestorableQuarantines.claim(enrollmentId, contextId, restoreClaim.origin, restoreClaim.generation)
+            if (grants.isNotEmpty()) {
+                QuarantineRestorer(quarantineRestoreFiles) { message -> log.info(message) }
+                    .restore(grants, live, enrollmentId, validManifest.studyId, policyDigest, fence)
+            }
+        }
+    }
+
+    /**
+     * A refusal of [enrollmentId] other than a transport failure, a retryable
+     * answer or the kill switch is definitive: the restore grants of its
+     * quarantined copies in this context are revoked (R7). Never throws.
+     */
+    private fun revokeRestoreOnRefusal(
+        enrollmentId: String,
+        rejection: BootstrapRejection?,
+        retryable: Boolean,
+    ) {
+        if (retryable || rejection == BootstrapRejection.KILL_SWITCH_ENGAGED) return
+        runCatching { RestorableQuarantines.revoke(enrollmentId, contextId) }
+    }
 
     /**
      * Close every drainer of this manager (no append after this returns) and

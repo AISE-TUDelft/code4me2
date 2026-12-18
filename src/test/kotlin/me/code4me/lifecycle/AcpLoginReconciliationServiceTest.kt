@@ -1,8 +1,10 @@
 package me.code4me.lifecycle
 
 import me.code4me.services.app.publishSessionReady
+import me.code4me.services.state.TokenRemovalReason
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
+import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import java.util.ArrayDeque
@@ -16,7 +18,7 @@ class AcpLoginReconciliationServiceTest {
         val controller = AcpLoginReconciliationController(
             scheduler,
             attempt = { if (ready) ReconciliationAttemptResult.COMPLETE else ReconciliationAttemptResult.RETRY },
-            cleanup = {},
+            cleanup = { _, _ -> },
             retryDelaysMs = listOf(1L),
             onPreparingChanged = feedback::add,
         )
@@ -53,7 +55,7 @@ class AcpLoginReconciliationServiceTest {
                 publishSessionReady(publish = false, listeners)
                 ReconciliationAttemptResult.RETRY
             },
-            cleanup = {},
+            cleanup = { _, _ -> },
             retryDelaysMs = listOf(1_000L),
         )
         second = AcpLoginReconciliationController(
@@ -63,7 +65,7 @@ class AcpLoginReconciliationServiceTest {
                 publishSessionReady(publish = false, listeners)
                 ReconciliationAttemptResult.RETRY
             },
-            cleanup = {},
+            cleanup = { _, _ -> },
             retryDelaysMs = listOf(1_000L),
         )
         listeners += first::trigger
@@ -94,7 +96,7 @@ class AcpLoginReconciliationServiceTest {
                     attempts++
                     if (ready) ReconciliationAttemptResult.COMPLETE else ReconciliationAttemptResult.RETRY
                 },
-                cleanup = {},
+                cleanup = { _, _ -> },
                 retryDelaysMs = listOf(1_000L),
             )
 
@@ -125,7 +127,7 @@ class AcpLoginReconciliationServiceTest {
                     attempts++
                     ReconciliationAttemptResult.RETRY
                 },
-                cleanup = {},
+                cleanup = { _, _ -> },
                 retryDelaysMs = listOf(1L, 2L, 5L),
             )
 
@@ -156,7 +158,7 @@ class AcpLoginReconciliationServiceTest {
                         ReconciliationAttemptResult.COMPLETE
                     }
                 },
-                cleanup = {},
+                cleanup = { _, _ -> },
             )
 
         controller.start(initiallyAuthenticated = true)
@@ -182,7 +184,7 @@ class AcpLoginReconciliationServiceTest {
                     events += "attempt-$attempts"
                     ReconciliationAttemptResult.COMPLETE
                 },
-                cleanup = { events += "cleanup" },
+                cleanup = { _, _ -> events += "cleanup" },
             )
 
         controller.start(initiallyAuthenticated = true)
@@ -215,7 +217,7 @@ class AcpLoginReconciliationServiceTest {
                     events += "attempt-$attempts-end"
                     ReconciliationAttemptResult.COMPLETE
                 },
-                cleanup = { events += "cleanup" },
+                cleanup = { _, _ -> events += "cleanup" },
             )
 
         controller.start(initiallyAuthenticated = true)
@@ -242,7 +244,7 @@ class AcpLoginReconciliationServiceTest {
                     attempts++
                     ReconciliationAttemptResult.RETRY
                 },
-                cleanup = { cleanups++ },
+                cleanup = { _, _ -> cleanups++ },
                 retryDelaysMs = listOf(1L),
             )
 
@@ -268,7 +270,7 @@ class AcpLoginReconciliationServiceTest {
                     attempts++
                     ReconciliationAttemptResult.COMPLETE
                 },
-                cleanup = { error("cleanup failed") },
+                cleanup = { _, _ -> error("cleanup failed") },
             )
 
         controller.start(initiallyAuthenticated = true)
@@ -289,7 +291,7 @@ class AcpLoginReconciliationServiceTest {
             AcpLoginReconciliationController(
                 scheduler,
                 attempt = { ReconciliationAttemptResult.COMPLETE },
-                cleanup = { quarantine -> cleanups += quarantine },
+                cleanup = { quarantine, _ -> cleanups += quarantine },
             )
 
         controller.start(initiallyAuthenticated = true)
@@ -319,7 +321,7 @@ class AcpLoginReconciliationServiceTest {
                     controller.dispose()
                     ReconciliationAttemptResult.RETRY
                 },
-                cleanup = { quarantine -> cleanups += quarantine },
+                cleanup = { quarantine, _ -> cleanups += quarantine },
                 retryDelaysMs = listOf(1L),
             )
 
@@ -344,7 +346,7 @@ class AcpLoginReconciliationServiceTest {
                     attempts++
                     throw AssertionError("attempt failed hard")
                 },
-                cleanup = {},
+                cleanup = { _, _ -> },
                 retryDelaysMs = listOf(1_000L),
             )
 
@@ -354,6 +356,113 @@ class AcpLoginReconciliationServiceTest {
         assertEquals(1, attempts)
         assertEquals(listOf(1_000L), scheduler.recordedDelays)
         assertEquals(1, scheduler.activeDelayedCount(), "a thrown Error must still re-arm the retry")
+    }
+
+    /** A controller whose cleanups (quarantine flag and restore generation) are recorded. */
+    private fun restoreController(
+        scheduler: ManualScheduler,
+        cleanups: MutableList<Pair<Boolean, Long?>>,
+    ) = AcpLoginReconciliationController(
+        scheduler,
+        attempt = { ReconciliationAttemptResult.COMPLETE },
+        cleanup = { quarantine, restoreGeneration -> cleanups += quarantine to restoreGeneration },
+    )
+
+    @Test
+    fun `the token event names the generation of the sign-in that may restore the quarantined spool`() {
+        // T1: a token replaced while one was stored; setToken already published generation 7.
+        assertEquals(7L, restoreGenerationOf(replacedToken = "old", newToken = "new", currentGeneration = 7L, TokenRemovalReason.SIGN_OUT))
+        // T2: the stored login removed after a 401 at generation 4; the next sign-in is generation 5.
+        assertEquals(5L, restoreGenerationOf(replacedToken = "old", newToken = null, currentGeneration = 4L, TokenRemovalReason.LOGIN_REFUSED))
+        // A deliberate sign-out, and a first sign-in, restore nothing.
+        assertNull(restoreGenerationOf(replacedToken = "old", newToken = null, currentGeneration = 4L, TokenRemovalReason.SIGN_OUT))
+        assertNull(restoreGenerationOf(replacedToken = null, newToken = "new", currentGeneration = 4L, TokenRemovalReason.LOGIN_REFUSED))
+        assertNull(restoreGenerationOf(replacedToken = "", newToken = "new", currentGeneration = 4L, TokenRemovalReason.SIGN_OUT))
+    }
+
+    @Test
+    fun `a replaced token and a refused login hand their restore generation to the cleanup`() {
+        val scheduler = ManualScheduler()
+        val cleanups = mutableListOf<Pair<Boolean, Long?>>()
+        val controller = restoreController(scheduler, cleanups)
+        controller.start(initiallyAuthenticated = true)
+        scheduler.runImmediate()
+
+        // T1: generation g.
+        controller.authenticationChanged(true, restoreGeneration = 2L)
+        scheduler.runImmediate()
+        assertEquals(listOf(true to 2L), cleanups)
+        scheduler.runImmediate()
+
+        // T2: the removal's cleanup has not run when the sign-in arrives; the sign-in keeps it (g + 1).
+        controller.authenticationChanged(false, restoreGeneration = 4L)
+        controller.authenticationChanged(true)
+        scheduler.runImmediate()
+        assertEquals(listOf(true to 2L, true to 4L), cleanups)
+    }
+
+    @Test
+    fun `a deliberate sign-out, or one folded with a replacement, restores nothing`() {
+        // A deliberate sign-out.
+        run {
+            val scheduler = ManualScheduler()
+            val cleanups = mutableListOf<Pair<Boolean, Long?>>()
+            val controller = restoreController(scheduler, cleanups)
+            controller.start(initiallyAuthenticated = true)
+            scheduler.runImmediate()
+            controller.authenticationChanged(false)
+            scheduler.runImmediate()
+            assertEquals(listOf(true to null), cleanups)
+        }
+        // A sign-out, a sign-in and a replacement folded into one cleanup.
+        run {
+            val scheduler = ManualScheduler()
+            val cleanups = mutableListOf<Pair<Boolean, Long?>>()
+            val controller = restoreController(scheduler, cleanups)
+            controller.start(initiallyAuthenticated = true)
+            scheduler.runImmediate()
+            controller.authenticationChanged(false)
+            controller.authenticationChanged(true)
+            controller.authenticationChanged(true, restoreGeneration = 3L)
+            scheduler.runImmediate()
+            assertEquals(listOf(true to null), cleanups)
+        }
+        // A replacement, then a deliberate sign-out, folded into one cleanup.
+        run {
+            val scheduler = ManualScheduler()
+            val cleanups = mutableListOf<Pair<Boolean, Long?>>()
+            val controller = restoreController(scheduler, cleanups)
+            controller.start(initiallyAuthenticated = true)
+            scheduler.runImmediate()
+            controller.authenticationChanged(true, restoreGeneration = 2L)
+            controller.authenticationChanged(false)
+            scheduler.runImmediate()
+            assertEquals(listOf(true to null), cleanups)
+        }
+    }
+
+    @Test
+    fun `disposal never hands on a restore generation`() {
+        // Disposed while a refused login's cleanup is still to run.
+        val scheduler = ManualScheduler()
+        val cleanups = mutableListOf<Pair<Boolean, Long?>>()
+        val controller = restoreController(scheduler, cleanups)
+        controller.start(initiallyAuthenticated = true)
+        scheduler.runImmediate()
+        controller.authenticationChanged(false, restoreGeneration = 4L)
+        controller.dispose()
+        scheduler.runImmediate()
+        assertEquals(listOf(true to null), cleanups)
+        assertTrue(scheduler.disposed)
+
+        // A plain disposal.
+        val plainScheduler = ManualScheduler()
+        val plain = mutableListOf<Pair<Boolean, Long?>>()
+        val plainController = restoreController(plainScheduler, plain)
+        plainController.start(initiallyAuthenticated = true)
+        plainScheduler.runImmediate()
+        plainController.dispose()
+        assertEquals(listOf(false to null), plain)
     }
 
     private class ManualScheduler : ReconciliationScheduler {

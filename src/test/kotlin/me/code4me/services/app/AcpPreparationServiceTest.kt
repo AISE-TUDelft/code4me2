@@ -6,6 +6,7 @@ import me.code4me.api.generated.model.PrepareAcpGrant
 import me.code4me.api.generated.model.PrepareAcpGrantPostResponse
 import me.code4me.services.project.ProjectTokenService
 import me.code4me.services.state.AuthSettings
+import me.code4me.services.state.TokenRemovalReason
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertThrows
@@ -268,7 +269,7 @@ class AcpPreparationServiceTest {
             error.message,
         )
         assertTrue(staleStateReset)
-        verify(authSettings).clearUserData()
+        verify(authSettings).clearUserData(TokenRemovalReason.LOGIN_REFUSED)
     }
 
     @Test
@@ -335,7 +336,29 @@ class AcpPreparationServiceTest {
             error.message,
         )
         assertTrue(staleStateReset)
-        verify(authSettings).clearUserData()
+        verify(authSettings).clearUserData(TokenRemovalReason.LOGIN_REFUSED)
+    }
+
+    @Test
+    fun `prepare still clears an activation not-found as a sign-out`() {
+        val authSettings = mock<AuthSettings>()
+        whenever(authSettings.isAuthenticated()).thenReturn(true)
+
+        val tokenService = mock<ProjectTokenService>()
+
+        val service =
+            AcpPreparationService(
+                authStateProvider = { authSettings },
+                projectTokenServiceProvider = { tokenService },
+                sessionRefresher = {},
+                staleStateResetter = {},
+                projectActivator = { throw ClientException("not found", 404) },
+            )
+
+        assertThrows(AcpPreparationException::class.java) { service.prepare(mockProject()) }
+
+        // Only a 401 is a refused login; this removal never lets a later sign-in restore research telemetry.
+        verify(authSettings).clearUserData(TokenRemovalReason.SIGN_OUT)
     }
 
     @Test

@@ -22,6 +22,7 @@ import me.code4me.services.modules.context.MultiFileContextRetrievalModule
 import me.code4me.services.modules.manager.getModuleManager
 import me.code4me.services.project.getProjectMultiFileContextService
 import me.code4me.services.state.getAuthState
+import me.code4me.services.state.tokenRemovalReasonOf
 import me.code4me.services.state.getPrefState
 import me.code4me.utils.api.activateOrCreateProject
 import me.code4me.utils.api.fromSerializableMap
@@ -122,7 +123,9 @@ class PluginStartupActivity : ProjectActivity {
                     project.showTokenInvalidationNotification()
                     ApplicationManager.getApplication().executeOnPooledThread {
                         try {
-                            authState.clearUserData()
+                            // A refused login (401): what research recorded meanwhile may be
+                            // restored once the same participant signs in again.
+                            authState.clearUserData(tokenRemovalReasonOf(e))
                             LOG.info("User data cleared successfully during sign out")
                         } catch (clearError: Exception) {
                             LOG.error("Failed to clear user data during sign out", clearError)
