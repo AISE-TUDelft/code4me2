@@ -9,13 +9,6 @@
     <depends>com.intellij.modules.platform</depends>
 
     <actions>
-        <action id="me.code4me.actions.TriggerInlineCompletionAction"
-                class="me.code4me.actions.TriggerInlineCompletionAction"
-                text="Trigger Inline Completion"
-                description="Manually trigger inline completion">
-            <keyboard-shortcut keymap="$default" first-keystroke="ctrl alt shift 9"/>
-            <add-to-group group-id="EditorActions" anchor="last"/>
-        </action>
         <action id="me.code4me.actions.PrepareAcpAgentSessionAction"
                 class="me.code4me.actions.PrepareAcpAgentSessionAction"
                 text="Prepare Code4Me Agent Session"
@@ -29,19 +22,6 @@
         <notificationGroup id="Code4Me V2" displayType="BALLOON" isLogByDefault="true" />
         <notificationGroup id="Code4Me ACP preparation" displayType="STICKY_BALLOON" isLogByDefault="true" />
 
-        <!--        These are the extension-point definitions for both types of providing a completion          -->
-        <inline.completion.provider id="Code4Me V2"
-                                    implementation="me.code4me.completion.PluginInlineCompletionProvider"/>
-        <completion.contributor language="any"
-                                implementationClass="me.code4me.completion.PluginCompletionContributor"
-                                order="first"/>
-
-        <toolWindow
-                factoryClass="me.code4me.chatWindow.ChatWindowFactory"
-                id="Code4Me V2"
-                anchor="right"
-                icon="/icons/pluginIcon.svg"
-        />
         <postStartupActivity implementation="me.code4me.lifecycle.PluginStartupActivity" />
 
         <!-- The settings extension points -->
@@ -53,17 +33,9 @@
         />
         <applicationConfigurable
                 parentId="me.code4me.settings.Code4MeConfigurable"
-                instance="me.code4me.settings.ConfigurationConfigurable"
-                displayName="Configuration"
-                id="me.code4me.settings.ConfigurationConfigurable"/>
-        <applicationConfigurable
-                parentId="me.code4me.settings.Code4MeConfigurable"
                 instance="me.code4me.settings.UserConfigurable"
                 displayName="User Profile"
                 id="me.code4me.settings.UserConfigurable"/>
-
-        <!-- Service registration for ChatWindowStateService -->
-        <projectService serviceImplementation="me.code4me.chatWindow.components.persistence.ChatWindowStateService"/>
 
         <!-- Research participant services (Issue 10). Inactive until a study is activated. -->
         <projectService serviceImplementation="me.code4me.research.ide.IntellijIdeActivitySource"/>

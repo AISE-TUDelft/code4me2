@@ -376,30 +376,6 @@ class AuthenticationSection : SettingsSection {
     }
 
     /**
-     * Updates ChatPanel overlay visibility across all open projects
-     */
-    private fun updateChatPanelOverlays() {
-        ApplicationManager.getApplication().invokeLater {
-            ProjectManager.getInstance().openProjects.forEach { project ->
-                val toolWindow =
-                    com.intellij.openapi.wm.ToolWindowManager.getInstance(project)
-                        .getToolWindow("Code4Me")
-
-                toolWindow?.contentManager?.contents?.forEach { content ->
-                    val component = content.component
-                    if (component is me.code4me.chatWindow.components.ChatPanel) {
-                        if (authState.isAuthenticated()) {
-                            component.onUserAuthenticated()
-                        } else {
-                            component.onUserLoggedOut()
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /**
      * Updates the toggle button text based on current mode.
      */
     private fun updateToggleText() {
@@ -857,8 +833,6 @@ class AuthenticationSection : SettingsSection {
                     authButton.isEnabled = true
                     showSuccess("Authentication successful!")
                     clearAllFields()
-                    // Update chat panel overlays immediately after successful auth
-                    updateChatPanelOverlays()
                 }
             } else {
                 val errorMessage =

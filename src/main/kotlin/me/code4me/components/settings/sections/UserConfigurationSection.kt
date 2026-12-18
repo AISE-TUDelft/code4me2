@@ -29,7 +29,7 @@ import me.code4me.services.app.accountDeletionRefusal
 import me.code4me.services.app.getAppService
 import me.code4me.services.state.AuthState
 import me.code4me.services.state.tokenRemovalReasonOf
-import me.code4me.settings.ConfigurationConfigurable
+import me.code4me.settings.Code4MeConfigurable
 import java.awt.BorderLayout
 import java.awt.Component
 import java.awt.Component.LEFT_ALIGNMENT
@@ -254,63 +254,22 @@ class UserSection(
     }
 
     /**
-     * Navigates to the Configuration page instead of the parent landing page.
+     * Navigates back to the main Code4Me settings landing page.
      */
     private fun navigateToConfiguration() {
         ApplicationManager.getApplication().invokeLater {
             try {
                 val dataContext = DataManager.getInstance().dataContextFromFocusAsync.blockingGet(100)
-                if (dataContext != null) {
-                    val settingsDialog = Settings.KEY.getData(dataContext)
-
-                    if (settingsDialog != null) {
-                        val configurable = settingsDialog.find(ConfigurationConfigurable::class.java)
-                        if (configurable != null) {
-                            settingsDialog.select(configurable)
-                            LOG.debug("Successfully navigated to Configuration page")
-                        } else {
-                            LOG.warn("Could not find Configuration configurable in current settings dialog")
-                            // Fallback: use the callback if available
-                            onBackToConfiguration?.invoke()
-                        }
-                    } else {
-                        LOG.warn("Could not find current settings dialog context")
-                        // Fallback: use the callback if available
-                        onBackToConfiguration?.invoke()
-                    }
+                val settingsDialog = dataContext?.let { Settings.KEY.getData(it) }
+                val configurable = settingsDialog?.find(Code4MeConfigurable::class.java)
+                if (configurable != null) {
+                    settingsDialog.select(configurable)
                 } else {
-                    LOG.warn("Could not get data context")
-                    // Fallback: use the callback if available
                     onBackToConfiguration?.invoke()
                 }
             } catch (e: Exception) {
-                LOG.error("Failed to navigate to Configuration page", e)
-                // Fallback: use the callback if available
+                LOG.error("Failed to navigate to Code4Me settings page", e)
                 onBackToConfiguration?.invoke()
-            }
-        }
-    }
-
-    /**
-     * Updates ChatPanel overlay visibility across all open projects
-     */
-    private fun updateChatPanelOverlays() {
-        ApplicationManager.getApplication().invokeLater {
-            ProjectManager.getInstance().openProjects.forEach { project ->
-                val toolWindow =
-                    com.intellij.openapi.wm.ToolWindowManager.getInstance(project)
-                        .getToolWindow("Code4Me")
-
-                toolWindow?.contentManager?.contents?.forEach { content ->
-                    val component = content.component
-                    if (component is me.code4me.chatWindow.components.ChatPanel) {
-                        if (authState.isAuthenticated()) {
-                            component.onUserAuthenticated()
-                        } else {
-                            component.onUserLoggedOut()
-                        }
-                    }
-                }
             }
         }
     }
@@ -813,9 +772,6 @@ class UserSection(
                         "Your account and all data Code4Me has collected about you have been deleted.",
                         "Account Deleted",
                     )
-
-                    // Update chat panel overlays immediately after account deletion
-                    updateChatPanelOverlays()
                 } catch (e: Exception) {
                     val errorMessage =
                         when (e) {
@@ -941,9 +897,6 @@ class UserSection(
             }.onFailure { LOG.warn("Failed to stop managed grants on sign out", it) }
             authState.clearUserData()
             LOG.info("User data cleared successfully during sign out")
-
-            // Update chat panel overlays immediately after sign out
-            updateChatPanelOverlays()
 
             Messages.showInfoMessage(
                 "You have been signed out successfully.",

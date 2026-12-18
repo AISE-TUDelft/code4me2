@@ -37,7 +37,6 @@ import java.nio.file.Path
 import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.PosixFilePermission
-import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
@@ -456,7 +455,9 @@ class PackagedProxyRuntimeResolver(
         root: Path,
         bundle: BundleSpec,
     ): ProxyRuntimeError? {
-        for (file in allFiles(bundle)) {
+        val files = allFiles(bundle)
+        val resolved = ArrayList<Pair<FileSpec, Path>>(files.size)
+        for (file in files) {
             val contained =
                 containedPath(root, file.path)
                     ?: return ProxyRuntimeError(PATH_ESCAPE, "declared path escapes the runtime root", file.path)
@@ -469,6 +470,21 @@ class PackagedProxyRuntimeResolver(
             if (file.size < 0L) {
                 return ProxyRuntimeError(MALFORMED_MANIFEST, "declared size must not be negative", file.path)
             }
+            resolved += file to contained
+        }
+        if (resolved.size > 4 && hasher === ContentHasher.STREAMING) {
+            val errors =
+                resolved.parallelStream()
+                    .map { (file, contained) ->
+                        when (val verification = verifyFile(file, contained)) {
+                            is FileVerification.Failed -> ProxyRuntimeError(verification.code, verification.message, file.path)
+                            FileVerification.Passed -> null
+                        }
+                    }
+                    .toList()
+            return errors.firstOrNull { it != null }
+        }
+        for ((file, contained) in resolved) {
             when (val verification = verifyFile(file, contained)) {
                 is FileVerification.Failed -> return ProxyRuntimeError(verification.code, verification.message, file.path)
                 FileVerification.Passed -> Unit
@@ -850,7 +866,15 @@ class PackagedProxyRuntimeResolver(
         file: FileSpec,
     ): ProxyRuntimeError? {
         val digest = MessageDigest.getInstance("SHA-256")
-        val count = DigestInputStream(source, digest).transferTo(sink)
+        val buffer = ByteArray(64 * 1024)
+        var count = 0L
+        while (true) {
+            val read = source.read(buffer)
+            if (read < 0) break
+            digest.update(buffer, 0, read)
+            sink.write(buffer, 0, read)
+            count += read
+        }
         if (count != file.size) {
             return ProxyRuntimeError(
                 DIGEST_MISMATCH,
@@ -858,11 +882,21 @@ class PackagedProxyRuntimeResolver(
                 file.path,
             )
         }
-        val actual = digest.digest().joinToString("") { "%02x".format(it) }
+        val actual = bytesToHex(digest.digest())
         if (actual != file.sha256) {
             return ProxyRuntimeError(DIGEST_MISMATCH, "bundled resource sha256 does not match the manifest", file.path)
         }
         return null
+    }
+
+    private fun bytesToHex(bytes: ByteArray): String {
+        val hex = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            hex[i * 2] = HEX_CHARS[v ushr 4]
+            hex[i * 2 + 1] = HEX_CHARS[v and 0x0F]
+        }
+        return String(hex)
     }
 
     private fun makeExecutable(path: Path) {
@@ -1006,6 +1040,9 @@ class PackagedProxyRuntimeResolver(
          * that damages every new copy must stop at this many instead of filling the disk.
          */
         internal const val MAX_REPAIR_COPIES: Int = 2
+
+        /** Lookup table for fast lowercase hex encoding without String.format. */
+        private val HEX_CHARS = "0123456789abcdef".toCharArray()
 
         /** Default extraction cache: `<system>/code4me/research-runtime`. */
         fun defaultCacheRoot(): Path? =

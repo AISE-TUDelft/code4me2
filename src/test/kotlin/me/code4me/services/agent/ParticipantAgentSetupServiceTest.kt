@@ -14,8 +14,6 @@ import me.code4me.research.session.ResearchActivationResult
 import me.code4me.research.session.ResearchSessionService
 import me.code4me.research.session.StudyBlockReason
 import me.code4me.services.app.AppService
-import me.code4me.services.app.PreparedAcpRuntimeHandoff
-import me.code4me.services.app.ProjectAcpPreparation
 import me.code4me.services.app.getAppService
 import me.code4me.services.project.ProjectTokenService
 import me.code4me.services.project.getProjectTokenService
@@ -81,27 +79,6 @@ class ParticipantAgentSetupServiceTest {
         assertTrue(status.message.contains("research activation"), status.message)
         assertFalse(status.message.contains("Code4Me Agent is ready"), status.message)
         assertFalse(status.canRepair)
-        assertFalse(status.useLegacyAcpPreparation)
-    }
-
-    @Test
-    fun `an active study also blocks the legacy fallback preparation`() {
-        val project = studyProject()
-        var fallbackRuns = 0
-        val preparation =
-            ProjectAcpPreparation {
-                fallbackRuns++
-                PreparedAcpRuntimeHandoff(
-                    workspace = "/tmp/project",
-                    handoffPath = Path.of("/tmp/project/.idea/code4me/acp-runtime.env"),
-                    expiresInSeconds = 300,
-                )
-            }
-
-        val status = service.prepareWithLegacyFallback(project, preparation)
-
-        assertEquals(ParticipantSetupStep.STUDY_ACTIVE, status.step)
-        assertEquals(0, fallbackRuns, "the legacy ACP handoff must not run during a study")
     }
 
     @Test
@@ -110,13 +87,12 @@ class ParticipantAgentSetupServiceTest {
         doThrow(IllegalStateException("temporary discovery write failure"))
             .doNothing().whenever(bridge).register(project)
 
-        val failed = service.prepareWithLegacyFallback(project)
+        val failed = service.prepare(project)
         service.onLogout()
-        val recovered = service.prepareWithLegacyFallback(project)
+        val recovered = service.prepare(project)
 
         assertEquals(ParticipantSetupStep.CHECK_SERVER, failed.step)
         assertTrue(failed.message.contains("research authentication bridge"), failed.message)
-        assertFalse(failed.useLegacyAcpPreparation)
         assertEquals(ParticipantSetupStep.STUDY_ACTIVE, recovered.step)
         verify(bridge).unregister(project)
         verify(bridge, times(2)).register(project)
@@ -132,7 +108,6 @@ class ParticipantAgentSetupServiceTest {
         val recovered = service.prepare(project)
 
         assertEquals(ParticipantSetupStep.CHECK_SERVER, unavailable.step)
-        assertFalse(unavailable.useLegacyAcpPreparation)
         assertEquals(ParticipantSetupStep.STUDY_ACTIVE, recovered.step)
         verify(bridge).register(project)
     }
@@ -178,19 +153,8 @@ class ParticipantAgentSetupServiceTest {
         assertNotEquals(ParticipantSetupStep.STUDY_ACTIVE, status.step)
     }
 
-    /**
-     * ISSUE-005 F2 repair: prove the legacy-fallback trio actually executes. With a
-     * non-study project, an Unavailable install result, and the sandbox property
-     * unset (so [localDevelopmentRuntime] yields nothing), [prepare] must flag
-     * [useLegacyAcpPreparation], and [prepareWithLegacyFallback] must then really
-     * invoke the injected [ProjectAcpPreparation] and resolve READY via the
-     * development handoff — not merely reference the call sites. The installer is
-     * constructor-mocked (narrowest seam: the real flag-setting branch still runs);
-     * the handoff itself is a fake returning a well-formed result, which proves
-     * invocation, not handoff internals.
-     */
     @Test
-    fun `an unavailable runtime outside the sandbox runs the legacy fallback and resolves ready`() {
+    fun `an unavailable runtime outside the sandbox reports unsupported platform`() {
         val sandboxBefore = System.getProperty("idea.plugin.in.sandbox.mode")
         System.clearProperty("idea.plugin.in.sandbox.mode")
         try {
@@ -223,33 +187,11 @@ class ParticipantAgentSetupServiceTest {
             every { anyConstructed<ManagedRuntimeInstaller>().ensureInstalled(any<Boolean>()) } returns
                 RuntimeInstallResult.Unavailable("No managed runtime for this platform in tests.")
 
-            // NB: constructed AFTER mockkConstructor, so its installer is the mocked one
-            // (the shared field instance was built before this test's mocks existed).
             val localService = ParticipantAgentSetupService()
             try {
-                var fallbackRuns = 0
-                val preparation =
-                    ProjectAcpPreparation {
-                        fallbackRuns++
-                        PreparedAcpRuntimeHandoff(
-                            workspace = "/tmp/project",
-                            handoffPath = Path.of("/tmp/project/.idea/code4me/acp-runtime.env"),
-                            expiresInSeconds = 300,
-                        )
-                    }
-
-                val flagged = localService.prepare(project)
-
-                assertTrue(
-                    flagged.useLegacyAcpPreparation,
-                    "Unavailable with no sandbox runtime must flag the legacy handoff",
-                )
-
-                val status = localService.prepareWithLegacyFallback(project, preparation)
-
-                assertEquals(1, fallbackRuns, "the injected legacy ACP handoff must actually execute")
-                assertEquals(ParticipantSetupStep.READY, status.step)
-                assertTrue(status.message.contains("development ACP handoff"), status.message)
+                val status = localService.prepare(project)
+                assertEquals(ParticipantSetupStep.PREPARE_AGENT, status.step)
+                assertTrue(status.message.contains("does not support your OS/architecture"), status.message)
                 assertFalse(status.canRepair)
             } finally {
                 localService.dispose()

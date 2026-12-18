@@ -12,8 +12,6 @@ import me.code4me.research.session.ResearchActivationResult
 import me.code4me.research.session.ResearchSessionService
 import me.code4me.research.session.StudyBlockReason
 import me.code4me.services.project.getProjectTokenService
-import me.code4me.services.app.AcpPreparationService
-import me.code4me.services.app.ProjectAcpPreparation
 import me.code4me.services.state.getAuthState
 import me.code4me.utils.api.activateOrCreateProject
 import java.io.File
@@ -38,7 +36,6 @@ data class ParticipantSetupStatus(
     val step: ParticipantSetupStep,
     val message: String,
     val canRepair: Boolean = false,
-    val useLegacyAcpPreparation: Boolean = false,
 )
 
 fun getParticipantAgentSetupService(): ParticipantAgentSetupService = service()
@@ -198,7 +195,6 @@ class ParticipantAgentSetupService internal constructor(
                     ParticipantSetupStatus(
                         ParticipantSetupStep.PREPARE_AGENT,
                         "${result.message} This build does not support your OS/architecture.",
-                        useLegacyAcpPreparation = true,
                     )
                 } else {
                     val registration = runCatching {
@@ -226,34 +222,6 @@ class ParticipantAgentSetupService internal constructor(
             ) else ParticipantSetupStatus(ParticipantSetupStep.PREPARE_AGENT, result.message)
         }
         return remember(status)
-    }
-
-    fun prepareWithLegacyFallback(
-        project: Project,
-        preparation: ProjectAcpPreparation = AcpPreparationService(),
-        repair: Boolean = false,
-        reactivate: Boolean = false,
-    ): ParticipantSetupStatus {
-        studyActive(project, reactivate)?.let { return remember(it) }
-        val status = prepare(project, repair)
-        if (!status.useLegacyAcpPreparation) return status
-        return try {
-            preparation.prepare(project)
-            remember(
-                ParticipantSetupStatus(
-                    ParticipantSetupStep.READY,
-                    "Code4Me Agent is ready using the development ACP handoff.",
-                ),
-            )
-        } catch (e: Exception) {
-            log.warn("Development ACP handoff preparation failed", e)
-            remember(
-                ParticipantSetupStatus(
-                    ParticipantSetupStep.PREPARE_AGENT,
-                    e.message ?: "Code4Me could not prepare the development ACP agent session.",
-                ),
-            )
-        }
     }
 
     fun currentStatus(): ParticipantSetupStatus {

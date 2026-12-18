@@ -4,8 +4,9 @@ import com.intellij.openapi.diagnostic.Logger
 import me.code4me.services.agent.ApplicationControl
 import me.code4me.services.agent.BoundedOutput
 import me.code4me.services.agent.ManagedRuntimeInstaller
+import me.code4me.services.agent.ProcessWait
 import me.code4me.services.agent.WindowsLoadProbe
-import me.code4me.services.agent.destroyProcessTree
+import me.code4me.services.agent.awaitProcessExit
 import me.code4me.services.agent.firstLines
 import me.code4me.services.agent.isWindowsHost
 import java.nio.file.Path
@@ -242,11 +243,11 @@ class ProcessProxyPreflight internal constructor(
             }
         runCatching { process.outputStream.close() }
         val output = BoundedOutput(process.inputStream, name = "code4me-proxy-preflight")
-        when (awaitExit(process, waitMs, isCurrent)) {
-            Wait.EXITED -> Unit
-            Wait.CANCELLED -> return ProxyPreflightResult.Cancelled
-            Wait.INTERRUPTED -> return ProxyPreflightResult.Failed("$COULD_NOT_START (interrupted). $NEXT_STEP")
-            Wait.TIMED_OUT ->
+        when (awaitProcessExit(process, waitMs, isCurrent)) {
+            ProcessWait.EXITED -> Unit
+            ProcessWait.CANCELLED -> return ProxyPreflightResult.Cancelled
+            ProcessWait.INTERRUPTED -> return ProxyPreflightResult.Failed("$COULD_NOT_START (interrupted). $NEXT_STEP")
+            ProcessWait.TIMED_OUT ->
                 return ProxyPreflightResult.Failed(
                     "$COULD_NOT_START: it did not answer within ${timeoutMs / 1000} seconds. " +
                         if (windows) SLOW_START_NEXT_STEP else NEXT_STEP,
@@ -336,44 +337,12 @@ class ProcessProxyPreflight internal constructor(
             }
         runCatching { process.outputStream.close() }
         val output = BoundedOutput(process.inputStream, name = "code4me-proxy-load-probe")
-        return when (awaitExit(process, waitMs, isCurrent)) {
-            Wait.EXITED -> Probe.Done(WindowsLoadProbe.probedCode(output.text()))
-            Wait.CANCELLED -> Probe.Cancelled
-            Wait.TIMED_OUT, Wait.INTERRUPTED -> Probe.Done(null)
+        return when (awaitProcessExit(process, waitMs, isCurrent)) {
+            ProcessWait.EXITED -> Probe.Done(WindowsLoadProbe.probedCode(output.text()))
+            ProcessWait.CANCELLED -> Probe.Cancelled
+            ProcessWait.TIMED_OUT, ProcessWait.INTERRUPTED -> Probe.Done(null)
         }
     }
-
-    /**
-     * Waits up to [timeoutMs] for [process] to exit, in [CANCEL_POLL_MS] slices so a cancelled
-     * preparation stops it promptly. Unless it exited, [process] and its children are stopped.
-     */
-    private fun awaitExit(
-        process: Process,
-        timeoutMs: Long,
-        isCurrent: () -> Boolean,
-    ): Wait {
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-        try {
-            while (true) {
-                val remainingMs = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
-                if (remainingMs <= 0) break
-                if (process.waitFor(minOf(remainingMs, CANCEL_POLL_MS), TimeUnit.MILLISECONDS)) return Wait.EXITED
-                if (!isCurrent()) {
-                    destroyProcessTree(process)
-                    return Wait.CANCELLED
-                }
-            }
-            if (process.waitFor(0, TimeUnit.MILLISECONDS)) return Wait.EXITED
-        } catch (_: InterruptedException) {
-            destroyProcessTree(process)
-            Thread.currentThread().interrupt()
-            return Wait.INTERRUPTED
-        }
-        destroyProcessTree(process)
-        return Wait.TIMED_OUT
-    }
-
-    private enum class Wait { EXITED, TIMED_OUT, CANCELLED, INTERRUPTED }
 
     private sealed interface Probe {
         data class Done(val code: Int?) : Probe

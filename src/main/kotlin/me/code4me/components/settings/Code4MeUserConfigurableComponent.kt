@@ -73,7 +73,7 @@ class UserConfigurable : SearchableConfigurable {
                 val userSection =
                     UserSection(
                         onBackToConfiguration = {
-                            navigateToConfigurationConfigurable()
+                            navigateToMainConfigurable()
                         },
                     )
                 userSection.applyTo(builder, fieldStates)
@@ -127,43 +127,6 @@ class UserConfigurable : SearchableConfigurable {
                 // Fallback: open new dialog
                 com.intellij.openapi.options.ShowSettingsUtil.getInstance()
                     .showSettingsDialog(null, Code4MeConfigurable::class.java)
-            }
-        }
-    }
-
-    /**
-     * Navigates to the Configuration page instead of the parent landing page.
-     */
-    private fun navigateToConfigurationConfigurable() {
-        ApplicationManager.getApplication().invokeLater {
-            try {
-                val dataContext = settingsDataContext()
-                if (dataContext != null) {
-                    val settingsDialog = Settings.KEY.getData(dataContext)
-
-                    if (settingsDialog != null) {
-                        val configurable = settingsDialog.find(ConfigurationConfigurable::class.java)
-                        if (configurable != null) {
-                            settingsDialog.select(configurable)
-                        } else {
-                            // Fallback: open new dialog
-                            com.intellij.openapi.options.ShowSettingsUtil.getInstance()
-                                .showSettingsDialog(null, ConfigurationConfigurable::class.java)
-                        }
-                    } else {
-                        // Fallback: open new dialog
-                        com.intellij.openapi.options.ShowSettingsUtil.getInstance()
-                            .showSettingsDialog(null, ConfigurationConfigurable::class.java)
-                    }
-                } else {
-                    // Fallback: open new dialog
-                    com.intellij.openapi.options.ShowSettingsUtil.getInstance()
-                        .showSettingsDialog(null, ConfigurationConfigurable::class.java)
-                }
-            } catch (e: Exception) {
-                // Fallback: open new dialog
-                com.intellij.openapi.options.ShowSettingsUtil.getInstance()
-                    .showSettingsDialog(null, ConfigurationConfigurable::class.java)
             }
         }
     }

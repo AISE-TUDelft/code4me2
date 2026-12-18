@@ -10,7 +10,6 @@ import me.code4me.services.config.models.ModuleCategoryConfig
 import me.code4me.services.config.models.ModuleConfig
 import me.code4me.services.config.models.ModuleDependency
 import me.code4me.services.config.models.ServerConfig
-import me.code4me.services.modules.PluginModule
 
 fun getConfig(): ConfigService {
     return service<ConfigService>()
@@ -49,13 +48,6 @@ class ConfigService {
      * Used for categorizing and organizing modules by type.
      */
     private val moduleCategories: MutableMap<String, ModuleCategoryConfig> = mutableMapOf()
-
-    /**
-     * Cache of instantiated module instances.
-     * Keys are class names and values are the instantiated module objects.
-     * Used to prevent re-instantiation of modules when they're requested multiple times.
-     */
-    private val moduleInstanceCache: MutableMap<String, PluginModule> = mutableMapOf()
 
     /**
      * Server configuration parsed from the 'server' section.
@@ -142,30 +134,6 @@ class ConfigService {
      * @return A defensive copy of the map of category IDs to ModuleCategoryConfig objects.
      */
     fun getModuleCategories(): Map<String, ModuleCategoryConfig> = moduleCategories.toMap()
-
-    /**
-     * Instantiates all available modules using reflection.
-     *
-     * This method:
-     * 1. Iterates through all available module configurations
-     * 2. Attempts to load the class specified by the className property
-     * 3. Instantiates the class using its default constructor
-     * 4. Recursively instantiates and registers submodules
-     * 5. Returns a list of successfully instantiated modules
-     *
-     * @return A list of instantiated PluginModule objects.
-     */
-    fun instantiateModules(): List<PluginModule> = instantiateModulesRecursive(availableModules)
-
-    /**
-     * Instantiates modules from a specific list of module configurations.
-     *
-     * This is useful for instantiating submodules of a specific module or a filtered set of modules.
-     *
-     * @param moduleConfigs List of module configurations to instantiate.
-     * @return A list of instantiated PluginModule objects.
-     */
-    fun instantiateModulesFromConfigs(moduleConfigs: List<ModuleConfig>): List<PluginModule> = instantiateModulesRecursive(moduleConfigs)
 
     /**
      * Finds all modules that transitively depend on the module with the given ID via hard dependencies.
@@ -390,69 +358,6 @@ class ConfigService {
             path = "unknown",
             description = "Unknown category",
         )
-
-    /**
-     * Recursively instantiates modules and their submodules using reflection.
-     *
-     * This method attempts to instantiate each module and, if successful, recursively
-     * instantiates its submodules and registers them with the parent module.
-     *
-     * @param moduleConfigs List of module configurations to instantiate
-     * @return List of successfully instantiated PluginModule objects
-     */
-    private fun instantiateModulesRecursive(moduleConfigs: List<ModuleConfig>): List<PluginModule> {
-        return moduleConfigs.mapNotNull { moduleConfig ->
-            instantiateModule(moduleConfig)?.also { module ->
-                // Register submodules with their parent after successful instantiation
-                registerSubmodules(module, moduleConfig)
-            }
-        }
-    }
-
-    /**
-     * Instantiates a single module using reflection or returns a cached instance if available.
-     * Handles class loading and instantiation with appropriate error handling.
-     *
-     * @param moduleConfig The module configuration containing class name and metadata
-     * @return The instantiated PluginModule or null if instantiation fails
-     */
-    private fun instantiateModule(moduleConfig: ModuleConfig): PluginModule? =
-        try {
-            // Check if we already have an instance of this module in the cache
-            moduleInstanceCache[moduleConfig.className]?.let { return it }
-
-            val moduleClass = Class.forName(moduleConfig.className)
-            // Use default constructor and cast to PluginModule
-            val instance = moduleClass.getDeclaredConstructor().newInstance() as? PluginModule
-
-            // Cache the instance for future use
-            instance?.let { moduleInstanceCache[moduleConfig.className] = it }
-
-            instance
-        } catch (e: Exception) {
-            // Silently ignore instantiation failures - could be enhanced with logging
-            null
-        }
-
-    /**
-     * Registers submodules with their parent module.
-     * Instantiates submodules recursively and registers them based on dependency configuration.
-     *
-     * @param module The parent module to register submodules with
-     * @param moduleConfig The configuration containing submodule and dependency information
-     */
-    private fun registerSubmodules(
-        module: PluginModule,
-        moduleConfig: ModuleConfig,
-    ) {
-        val submodules = instantiateModulesRecursive(moduleConfig.submodules)
-
-        submodules.forEach { submodule ->
-            // Find the dependency configuration to determine if it's a hard dependency
-            val dependency = moduleConfig.dependencies.find { it.moduleId == submodule.getModuleId() }
-            module.registerSubmodule(submodule, dependency?.isHard ?: false)
-        }
-    }
 
     /**
      * Builds a flattened list of all modules and their submodules.

@@ -153,6 +153,7 @@ class AcpHostRegistration internal constructor(
         agentEnv: Map<String, String> = emptyMap(),
         inferenceCredentialFile: Path? = null,
         spillDirectory: Path? = null,
+        workspacePath: Path? = null,
     ): Result<Unit> =
         runCatching {
             require(resolved.proxyArgv.isNotEmpty()) { "resolved proxy argv must not be empty" }
@@ -246,6 +247,10 @@ class AcpHostRegistration internal constructor(
                         add(INFERENCE_CREDENTIAL_FILE_FLAG)
                         add(it.toAbsolutePath().normalize().toString())
                     }
+                    workspacePath?.let {
+                        add(WORKSPACE_FLAG)
+                        add(it.toAbsolutePath().normalize().toString())
+                    }
                     if (agentArgv.isNotEmpty()) {
                         add(AGENT_CMD_FLAG)
                         addAll(agentArgv)
@@ -305,15 +310,38 @@ class AcpHostRegistration internal constructor(
 
         /**
          * Context-scoped ACP entry name. Each project/window owns its own entry so
-         * closing one window removes only its own registration; the opaque context
-         * id is appended (never a filesystem path).
+         * closing one window removes only its own registration; when [projectName]
+         * is provided a sanitized, path-free label plus short context suffix is
+         * shown so participants with multiple open windows can pick the right entry.
          */
-        fun contextEntryName(contextId: String): String =
-            if (contextId.isBlank()) {
-                DEFAULT_ENTRY_NAME
-            } else {
-                "$DEFAULT_ENTRY_NAME · ${contextId.take(16)}"
+        fun contextEntryName(
+            contextId: String,
+            projectName: String? = null,
+        ): String {
+            val safeLabel = sanitizeProjectLabel(projectName)
+            return when {
+                safeLabel != null && contextId.isNotBlank() ->
+                    "$DEFAULT_ENTRY_NAME · $safeLabel (${contextId.removePrefix("ctx-").take(6)})"
+                safeLabel != null -> "$DEFAULT_ENTRY_NAME · $safeLabel"
+                contextId.isBlank() -> DEFAULT_ENTRY_NAME
+                else -> "$DEFAULT_ENTRY_NAME · ${contextId.take(16)}"
             }
+        }
+
+        private fun sanitizeProjectLabel(raw: String?): String? {
+            if (raw.isNullOrBlank()) return null
+            val cleaned =
+                raw
+                    .replace('/', ' ')
+                    .replace('\\', ' ')
+                    .replace(':', ' ')
+                    .replace(Regex("[\\p{Cntrl}\\s]+"), " ")
+                    .trim()
+            return cleaned.take(MAX_PROJECT_LABEL_LENGTH).trim().takeIf { it.isNotEmpty() }
+        }
+
+        private const val MAX_PROJECT_LABEL_LENGTH: Int = 24
+        const val WORKSPACE_FLAG: String = "--workspace"
 
         const val AGENT_CMD_FLAG: String = "--agent-cmd"
         const val AGENT_DIGEST_FLAG: String = "--agent-digest"

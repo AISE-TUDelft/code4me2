@@ -29,6 +29,7 @@ import me.code4me.utils.notification.AcpPreparationLease
 import me.code4me.utils.notification.getAcpPreparationProgress
 import java.beans.PropertyChangeEvent
 import java.beans.PropertyChangeListener
+import java.util.concurrent.CompletableFuture
 
 fun getAcpLoginReconciliationService(project: Project): AcpLoginReconciliationService = project.service()
 
@@ -437,14 +438,16 @@ class AcpLoginReconciliationService(private val project: Project) : Disposable {
         appService.acquireSessionForReconciliation()
         if (!isCurrent() || project.isDisposed) return ReconciliationAttemptResult.RETRY
         // Every ACP grant (research proxy included) needs this project activated
-        // in the current server session. The study path returned before the
-        // ordinary setup could do it, so after a sign-out/sign-in every grant
-        // was refused with 401 until the project was reopened.
-        if (!ensureProjectActivated()) {
+        // in the current server session, while research membership discovery and
+        // bootstrap only need the user session cookie. Overlap them so first login
+        // does not pay for an extra serial HTTP round-trip before starting setup.
+        val projectActivation = CompletableFuture.supplyAsync { ensureProjectActivated() }
+        val research = ResearchSessionService.getInstance(project).reconcileFromServer(isCurrent)
+        val projectActivated = runCatching { projectActivation.get() }.getOrDefault(false)
+        if (!projectActivated) {
             log.info("Project activation is not ready; ACP reconciliation will retry")
             return ReconciliationAttemptResult.RETRY
         }
-        val research = ResearchSessionService.getInstance(project).reconcileFromServer(isCurrent)
         return when (research) {
             is ResearchReconciliationResult.Unavailable -> {
                 log.info("Research membership is not ready; ACP reconciliation will retry")
@@ -478,7 +481,7 @@ class AcpLoginReconciliationService(private val project: Project) : Disposable {
     private fun reconcileOrdinarySetup(isCurrent: () -> Boolean): ReconciliationAttemptResult {
         if (!isCurrent() || project.isDisposed) return ReconciliationAttemptResult.RETRY
         val setup = getParticipantAgentSetupService()
-        val status = setup.prepareWithLegacyFallback(project)
+        val status = setup.prepare(project)
         if (!isCurrent() || project.isDisposed) {
             // This attempt became stale (logout) or the project closed while setup
             // registered: do not leak the registration into the next generation.

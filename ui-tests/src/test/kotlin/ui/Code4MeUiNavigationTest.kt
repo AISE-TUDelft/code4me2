@@ -89,13 +89,22 @@ class Code4MeUiNavigationTest {
         assertTrue(loaded, "the Code4Me plugin ($PLUGIN_ID) is not loaded in the sandbox IDE")
 
         // A stable UI element that only exists while the plugin is loaded and a
-        // project is open: the Code4Me V2 tool-window stripe button.
-        // XPath: //div[@class='SquareStripeButton' and @accessiblename='Code4Me V2']
-        val visible = robot.findAll<ComponentFixture>(byXpath(STRIPE_BUTTON_XPATH)).isNotEmpty()
+        // project is open: the research participant status-bar widget.
+        val widgetPresent =
+            robot.callJs<Boolean>(
+                """
+                (function() {
+                    const projects = com.intellij.openapi.project.ProjectManager.getInstance().getOpenProjects();
+                    if (!projects || projects.length === 0) return false;
+                    const bar = com.intellij.openapi.wm.WindowManager.getInstance().getStatusBar(projects[0]);
+                    return bar !== null && bar.getWidget("me.code4me.research.status") !== null;
+                })()
+                """.trimIndent(),
+                true,
+            )
         assertTrue(
-            visible,
-            "the Code4Me plugin reports loaded but its tool-window stripe button " +
-                "($STRIPE_BUTTON_XPATH) is absent",
+            widgetPresent,
+            "the Code4Me plugin reports loaded but its status-bar widget (me.code4me.research.status) is absent",
         )
     }
 

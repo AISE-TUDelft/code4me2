@@ -480,6 +480,8 @@ internal class QuarantineRestorer(
          * named `<live name>-quarantine-<digits>[-<digits>]`, whose log and ack
          * cursor are absent or plain files. Never throws.
          */
+        private val QUARANTINE_SUFFIX_REGEX = Regex("-quarantine-\\d+(-\\d+)?")
+
         fun isRestorableCopy(
             copy: Path,
             liveDirectory: Path,
@@ -491,7 +493,8 @@ internal class QuarantineRestorer(
                 val copyName = copyKey.fileName?.toString()
                 liveName != null && copyName != null &&
                     copyKey.parent != null && copyKey.parent == liveKey.parent &&
-                    Regex(Regex.escape(liveName) + "-quarantine-\\d+(-\\d+)?").matches(copyName) &&
+                    copyName.startsWith(liveName) &&
+                    QUARANTINE_SUFFIX_REGEX.matches(copyName.substring(liveName.length)) &&
                     SpoolDirectories.isPlainDirectory(copy) &&
                     SPOOL_FILES.all { name ->
                         SpoolDirectories.attributesOf(copy.resolve(name))?.let { it.isRegularFile && !SpoolDirectories.isLinkLike(it) } ?: true

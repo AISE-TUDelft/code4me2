@@ -542,13 +542,14 @@ def inspect_zip(
                     verify_agent_recipe(label, archive, members, findings, allow_partial_platforms=allow_partial_platforms)
             if member.file_size > MAX_TEXT_SCAN_BYTES:
                 continue
-            data = archive.read(member)
-            # Native wheels routinely contain upstream compiler source paths
-            # in debug/string tables. Release credentials and project-local
-            # path configuration are text resources, so scanning binary blobs
-            # creates false positives without improving that assurance.
-            if b"\x00" in data[:8192]:
-                continue
+            # Peek the first 8 KiB before inflating the rest of a potentially
+            # 50 MiB binary wheel (.so/.dll/.pyd/.class) into memory.
+            with archive.open(member) as stream:
+                head = stream.read(8192)
+                if b"\x00" in head:
+                    continue
+                tail = stream.read()
+            data = head + tail if tail else head
             for pattern in FORBIDDEN_TEXT:
                 if pattern.search(data):
                     findings.append(f"{label}!{member.filename}: matched {pattern.pattern!r}")

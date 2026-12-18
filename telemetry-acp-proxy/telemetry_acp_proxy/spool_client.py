@@ -326,7 +326,7 @@ def _open_url(request: urllib_request.Request, *, timeout: float):
 
 
 def _http_transport(endpoint: str, capability: str, payload: dict) -> dict:
-    body = json.dumps(payload).encode("utf-8")
+    body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     request = urllib_request.Request(
         endpoint,
         data=body,

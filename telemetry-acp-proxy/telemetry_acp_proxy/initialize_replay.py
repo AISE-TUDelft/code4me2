@@ -111,6 +111,8 @@ class InitializeReplay:
 
     def _cache_results(self, frames: list[Frame]) -> None:
         """Cache the result of any agent response matching a pending id."""
+        if not self._pending_ids:
+            return
         for frame in frames:
             if not frame.ok:
                 continue

@@ -67,6 +67,8 @@ data class SpoolUploaderContext(
     val httpClient: Call.Factory,
     /** The research session this activation uploads for (see [SpoolUploader.researchSessionId]). */
     val researchSessionId: String? = null,
+    /** Optional hook invoked when HTTP 401/403 hits so the manager can refresh capability promptly. */
+    val onCapabilityRefused: (() -> Unit)? = null,
 )
 
 /** Participant-safe snapshot of the uploader's delivery state. */
@@ -158,6 +160,12 @@ class SpoolUploader(
      * capability's own `research_session_id` wins.
      */
     private val researchSessionId: String? = null,
+    /**
+     * Optional hook notified when the server (or an edge proxy) returns HTTP
+     * 401/403 so the session manager can trigger an immediate debounced
+     * capability refresh instead of waiting for the periodic refresh interval.
+     */
+    private val onCapabilityRefused: (() -> Unit)? = null,
 ) : SpoolDelivery {
     init {
         require(serverBaseUrl.isNotBlank()) { "serverBaseUrl must not be blank" }
@@ -235,14 +243,17 @@ class SpoolUploader(
         return true
     }
 
-    /** Participant-safe snapshot of the delivery state. */
+    /**
+     * Participant-safe snapshot of the delivery state. Uses [DurableSpool.cachedStats]
+     * so callers on the IntelliJ EDT never block on the spool monitor or disk I/O.
+     */
     override fun state(): SpoolUploaderState =
         SpoolUploaderState(
             revoked = revoked,
             spoolFull = spoolFull,
             nextAttemptAtEpochMs = nextAttemptAtEpochMs,
             lastError = lastError,
-            pendingCount = pendingCount(),
+            pendingCount = cachedPendingCount(),
             lastUploadAtEpochMs = lastUploadAtEpochMs,
             discardedCount = discardedTotal,
         )
@@ -284,6 +295,9 @@ class SpoolUploader(
                 is Transport.Ack -> applyAck(transport.ack, records)
                 is Transport.Revoked -> {
                     markRevoked(transport.detail)
+                    if (transport.triggerRefresh) {
+                        runCatching { onCapabilityRefused?.invoke() }
+                    }
                     SpoolUploadResult(
                         attempted = true,
                         revoked = true,
@@ -408,7 +422,9 @@ class SpoolUploader(
         } else {
             resetBackoff()
         }
-        runCatching { spool.compact() }
+        if (spool.shouldCompact()) {
+            runCatching { spool.compact() }
+        }
         lastUploadAtEpochMs = clock()
         lastError = null
         refreshQuota()
@@ -430,7 +446,10 @@ class SpoolUploader(
 
         data class Retryable(val detail: String) : Transport
 
-        data class Revoked(val detail: String) : Transport
+        data class Revoked(
+            val detail: String,
+            val triggerRefresh: Boolean = false,
+        ) : Transport
     }
 
     private fun execute(body: String): Transport =
@@ -447,7 +466,10 @@ class SpoolUploader(
                 val responseBody = response.body?.string().orEmpty()
                 when {
                     code == HTTP_UNAUTHORIZED || code == HTTP_FORBIDDEN ->
-                        Transport.Revoked("server refused the session capability (HTTP $code)")
+                        Transport.Revoked(
+                            detail = "server refused the session capability (HTTP $code)",
+                            triggerRefresh = true,
+                        )
                     response.isSuccessful -> {
                         val ack = runCatching { TelemetryBatchAckV1.fromWireText(responseBody) }.getOrNull()
                         if (ack == null) {
@@ -601,6 +623,13 @@ class SpoolUploader(
                 spoolFull
             }
     }
+
+    private fun cachedPendingCount(): Int =
+        try {
+            spool.cachedStats().pendingCount
+        } catch (_: Exception) {
+            0
+        }
 
     private fun pendingCount(): Int =
         try {

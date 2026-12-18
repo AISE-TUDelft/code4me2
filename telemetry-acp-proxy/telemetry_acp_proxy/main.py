@@ -151,7 +151,8 @@ from .delivery import (  # noqa: E402
 from .forwarder import AcpForwarder, ForwardResult, InterceptCallback  # noqa: E402
 from .initialize_replay import InitializeReplay  # noqa: E402
 from . import shared_files  # noqa: E402
-from .session_mode_guard import SessionModeGuard  # noqa: E402
+from .session_mode_guard import SessionModeGuard
+from .workspace_guard import WorkspaceGuard  # noqa: E402
 from .stale_session_guard import StaleSessionGuard  # noqa: E402
 from .lifecycle import (  # noqa: E402
     ArtifactVerificationError,
@@ -330,6 +331,16 @@ def build_parser() -> argparse.ArgumentParser:
             "Forward host 'session/set_mode' requests to the agent. By default the "
             "proxy refuses them with a JSON-RPC error: a study arm's approval mode "
             "is fixed, and the IDE's mode picker must not bypass it."
+        ),
+    )
+    parser.add_argument(
+        "--workspace",
+        default=None,
+        metavar="DIR",
+        help=(
+            "Expected workspace root for this context-scoped ACP entry. When set, "
+            "a host 'session/new' whose explicit 'cwd' is outside DIR is refused "
+            "with a JSON-RPC error pointing the participant to the matching entry."
         ),
     )
     parser.add_argument(
@@ -622,6 +633,27 @@ def _carried_drop_counters(status_file: Optional[str]) -> dict[str, int]:
         if isinstance(value, int) and not isinstance(value, bool) and value > 0:
             carried[key] = value
     return carried
+
+
+def _coalesce_delivery_batches(batches: Sequence[DeliveryBatch]) -> DeliveryBatch:
+    """Merge already-queued batches into one local-spool HTTP POST."""
+    first = batches[0]
+    return DeliveryBatch(
+        events=tuple(event for batch in batches for event in batch.events),
+        direction=first.direction,
+        session_id=first.session_id,
+        priority=any(batch.priority for batch in batches),
+        answered=first.answered,
+    )
+
+
+def _delivery_batch_bytes(batch: DeliveryBatch) -> int:
+    """Serialized JSON byte size of ``batch`` for enforcing IPC body limits."""
+    total = 64  # envelope overhead
+    for event in batch.events:
+        body = event.to_dict() if hasattr(event, "to_dict") else event
+        total += len(json.dumps(body, separators=(",", ":")).encode("utf-8")) + 1
+    return total
 
 
 def _compose_interceptors(interceptors: Sequence[InterceptCallback]) -> InterceptCallback:
@@ -1124,6 +1156,7 @@ def run_proxy(
     agent_env: Optional[Mapping[str, str]] = None,
     compat_idempotent_initialize: bool = False,
     allow_session_mode_changes: bool = False,
+    workspace: Optional[str] = None,
     inference_credential: Optional[InferenceCredential] = None,
     host_read=None,
     host_write=None,
@@ -1283,7 +1316,16 @@ def run_proxy(
     # new chat resets the loss the plugin reports to zero.
     carried_drops = _carried_drop_counters(status_file)
 
-    def write_status(snapshot: Optional[Mapping[str, Any]] = None) -> None:
+    # Throttle non-loss status file writes during streaming bursts so the
+    # forwarding pump does not create/rename a temp file on every streamed chunk.
+    # Startup, shutdown, and any increase in dropped/spilled counters always write immediately.
+    _status_lock = threading.Lock()
+    _last_status_write = [0.0]
+    _last_loss_sig: list[tuple[int, int]] = [(-1, -1)]
+
+    def write_status(
+        snapshot: Optional[Mapping[str, Any]] = None, *, force: bool = True
+    ) -> None:
         """Best-effort refresh of the content-free delivery status document."""
         if status_file is None:
             return
@@ -1297,6 +1339,17 @@ def run_proxy(
                 document["dropped_full"] + document["dropped_error"] + document["dropped_shutdown"]
             )
             document["healthy"] = document["dropped"] == 0
+        loss_sig = (int(document.get("dropped", 0)), int(document.get("spilled", 0)))
+        now_mono = time.monotonic()
+        with _status_lock:
+            if (
+                not force
+                and loss_sig == _last_loss_sig[0]
+                and (now_mono - _last_status_write[0]) < 0.25
+            ):
+                return
+            _last_status_write[0] = now_mono
+            _last_loss_sig[0] = loss_sig
         write_status_document(status_file, document, diag)
 
     def deliverable(events: Sequence) -> list:
@@ -1329,7 +1382,7 @@ def run_proxy(
                 session_id=session_id,
             )
         )
-        write_status()
+        write_status(force=False)
 
     def handle(observed: ObservedAcpMessageV1) -> None:
         if not observed.ok:
@@ -1373,6 +1426,8 @@ def run_proxy(
         delivery = DeliveryQueue(
             lambda batch: _deliver_queued(list(batch.events), spool, diag),
             diagnostics=diag,
+            coalesce=_coalesce_delivery_batches,
+            item_size=_delivery_batch_bytes,
         )
     elif spool is not None and spiller is not None:
         writer = spiller
@@ -1401,6 +1456,8 @@ def run_proxy(
             ),
             diagnostics=diag,
             spill=spill_batches,
+            coalesce=_coalesce_delivery_batches,
+            item_size=_delivery_batch_bytes,
         )
 
     # The opt-in compatibility mode answers a repeated `initialize` on this
@@ -1441,6 +1498,14 @@ def run_proxy(
             )
         )
         interceptors.append(guard.intercept)
+    if workspace:
+        ws_guard = WorkspaceGuard(
+            workspace,
+            on_mismatch=lambda: diag(
+                "proxy: refused a session/new request whose cwd belongs to another project window"
+            ),
+        )
+        interceptors.append(ws_guard.intercept)
     intercept: Optional[InterceptCallback] = (
         _compose_interceptors(interceptors) if interceptors else None
     )
@@ -1699,6 +1764,7 @@ def _run_cli(argv: Optional[Sequence[str]]) -> int:
         agent_env=agent_env,
         compat_idempotent_initialize=args.compat_idempotent_initialize,
         allow_session_mode_changes=args.allow_session_mode_changes,
+        workspace=args.workspace,
         # --inference-credential-file wins; CODE4ME_RESEARCH_INFERENCE_CREDENTIAL_FILE
         # is the entry-env fallback. The value reaches the agent child only.
         inference_credential=inference_credential,

@@ -51,33 +51,43 @@ internal class ManagedAuthBridge(
     private val json = Json { ignoreUnknownKeys = true; prettyPrint = true }
     private val capability = randomCapability()
     private val ideInstance = UUID.randomUUID().toString()
+    private class WorkspaceReactivationState {
+        @Volatile var completedGeneration: Long = 0L
+    }
+
     private val projects = ConcurrentHashMap<String, Project>()
-    private var server: HttpServer? = null
-    private var executor: ExecutorService? = null
+    private val lifecycleLock = Any()
+    private val workspaceReactivations = ConcurrentHashMap<String, WorkspaceReactivationState>()
+    @Volatile private var server: HttpServer? = null
+    @Volatile private var executor: ExecutorService? = null
+    @Volatile private var closed = false
 
     val discoveryPath: Path get() = discoveryDirectory.resolve("$ideInstance.json")
     val baseUrl: String get() = server?.address?.port?.let { "http://127.0.0.1:$it" }.orEmpty()
 
-    @Synchronized fun start() {
-        if (server != null) return
-        val created = serverFactory()
-        created.createContext("/v1/grant", ::handleGrant)
-        created.createContext("/v1/status", ::handleStatus)
-        val createdExecutor = Executors.newCachedThreadPool { runnable ->
-            Thread(runnable, "code4me-auth-bridge").apply { isDaemon = true }
-        }
-        created.executor = createdExecutor
-        try {
-            created.start()
-            server = created
-            executor = createdExecutor
-            writeDiscovery()
-        } catch (e: Exception) {
-            created.stop(0)
-            createdExecutor.shutdownNow()
-            server = null
-            executor = null
-            throw e
+    fun start() {
+        synchronized(lifecycleLock) {
+            if (server != null) return
+            closed = false
+            val created = serverFactory()
+            created.createContext("/v1/grant", ::handleGrant)
+            created.createContext("/v1/status", ::handleStatus)
+            val createdExecutor = Executors.newCachedThreadPool { runnable ->
+                Thread(runnable, "code4me-auth-bridge").apply { isDaemon = true }
+            }
+            created.executor = createdExecutor
+            try {
+                created.start()
+                server = created
+                executor = createdExecutor
+                writeDiscoveryLocked()
+            } catch (e: Exception) {
+                created.stop(0)
+                createdExecutor.shutdownNow()
+                server = null
+                executor = null
+                throw e
+            }
         }
     }
 
@@ -93,14 +103,13 @@ internal class ManagedAuthBridge(
         if (server != null) writeDiscovery()
     }
 
-    @Synchronized
     private fun handleGrant(exchange: HttpExchange) {
         try {
             if (exchange.requestMethod != "POST") return respond(exchange, 405, "{\"error\":\"method_not_allowed\"}")
             if (!hasCapability(exchange)) {
                 return respond(exchange, 401, "{\"error\":\"invalid_capability\"}")
             }
-            if (!runCatching(signedInProvider).getOrDefault(false)) {
+            if (closed || !runCatching(signedInProvider).getOrDefault(false)) {
                 return respond(exchange, 401, "{\"error\":\"signed_out\"}")
             }
             val rawBody = exchange.requestBody.readNBytes(MAX_REQUEST_BYTES + 1)
@@ -122,21 +131,40 @@ internal class ManagedAuthBridge(
             if (pathFormat != pathFormat()) return respond(exchange, 400, "{\"error\":\"path_format_mismatch\"}")
             val launchId = body["launch_id"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
                 ?: return respond(exchange, 400, "{\"error\":\"launch_id_required\"}")
+            // Issue remote grants outside lifecycleLock so concurrent chats,
+            // window registration, and IDE shutdown never stall behind HTTP I/O.
             val backendResponse =
                 try {
                     issuer.issue(project, projectId, requestedWorkspace, pathFormat, launchId)
                 } catch (error: java.io.IOException) {
                     // A 401 after a sign-out/sign-in means the project is not
-                    // activated in the new server session; activate and retry once.
+                    // activated in the new server session; serialize reactivation
+                    // per workspace so concurrent 401s never create duplicate projects.
                     if (error.message?.contains("HTTP 401") != true) throw error
-                    log.info("ACP grant refused (401); re-activating the project and retrying once")
-                    activateOrCreateProject(project, log)
-                    // Activation may replace a rejected project token with a new project.
-                    val activatedProjectId = getProjectTokenService(project).getProjectToken()?.let {
-                        runCatching { UUID.fromString(it) }.getOrNull()
-                    } ?: throw error
+                    val reactivationState =
+                        workspaceReactivations.computeIfAbsent(requestedWorkspace) { WorkspaceReactivationState() }
+                    val generationBefore = reactivationState.completedGeneration
+                    val activatedProjectId =
+                        synchronized(reactivationState) {
+                            if (closed || projects[requestedWorkspace] !== project) throw error
+                            if (reactivationState.completedGeneration == generationBefore) {
+                                log.info("ACP grant refused (401); re-activating the project and retrying once")
+                                activateOrCreateProject(project, log)
+                                reactivationState.completedGeneration++
+                            }
+                            // Activation may replace a rejected project token or keep the same UUID.
+                            getProjectTokenService(project).getProjectToken()?.let {
+                                runCatching { UUID.fromString(it) }.getOrNull()
+                            } ?: throw error
+                        }
+                    if (closed || projects[requestedWorkspace] !== project || !runCatching(signedInProvider).getOrDefault(false)) {
+                        return respond(exchange, 401, "{\"error\":\"signed_out\"}")
+                    }
                     issuer.issue(project, activatedProjectId, requestedWorkspace, pathFormat, launchId)
                 }
+            if (closed || projects[requestedWorkspace] !== project || !runCatching(signedInProvider).getOrDefault(false)) {
+                return respond(exchange, 401, "{\"error\":\"signed_out\"}")
+            }
             val result = json.parseToJsonElement(backendResponse).jsonObject.toMutableMap().also {
                 it["backend_url"] = JsonPrimitive(backendUrlProvider())
             }
@@ -160,7 +188,14 @@ internal class ManagedAuthBridge(
         return capabilitiesEqual(supplied, capability)
     }
 
-    @Synchronized private fun writeDiscovery() {
+    private fun writeDiscovery() {
+        synchronized(lifecycleLock) {
+            if (closed || server == null) return
+            writeDiscoveryLocked()
+        }
+    }
+
+    private fun writeDiscoveryLocked() {
         Files.createDirectories(discoveryDirectory)
         restrictOwnerOnly(discoveryDirectory, directory = true)
         val workspaces = projects.keys.sorted().map { workspace ->
@@ -186,13 +221,17 @@ internal class ManagedAuthBridge(
         } finally { Files.deleteIfExists(temp) }
     }
 
-    @Synchronized override fun close() {
-        server?.stop(0)
-        server = null
-        executor?.shutdownNow()
-        executor = null
-        Files.deleteIfExists(discoveryPath)
-        projects.clear()
+    override fun close() {
+        synchronized(lifecycleLock) {
+            closed = true
+            server?.stop(0)
+            server = null
+            executor?.shutdownNow()
+            executor = null
+            Files.deleteIfExists(discoveryPath)
+            projects.clear()
+            workspaceReactivations.clear()
+        }
     }
 
     private fun respond(exchange: HttpExchange, status: Int, body: String) {

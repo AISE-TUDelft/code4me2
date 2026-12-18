@@ -149,7 +149,11 @@ class ResearchSessionService internal constructor(
     fun state(): ParticipantStudyStateV1 = manager().state()
 
     /** Request manifest validation and session start for [enrollmentId]. */
-    fun activate(enrollmentId: String, isCurrent: () -> Boolean = { true }): ResearchActivationResult {
+    fun activate(
+        enrollmentId: String,
+        isCurrent: () -> Boolean = { true },
+        prefetchedDiscovery: EnrollmentDiscovery? = null,
+    ): ResearchActivationResult {
         val currentManager = managerOrNull()
             ?: return ResearchActivationResult.Blocked(StudyBlockReason.REVOKED, "research session service has been disposed")
         if (managerFactoryOverride != null) {
@@ -181,6 +185,7 @@ class ResearchSessionService internal constructor(
                     }
                 },
                 restoreClaim = claim,
+                prefetchedDiscovery = if (claim == null) prefetchedDiscovery else null,
             )
         } finally {
             lease.finish()
@@ -245,7 +250,7 @@ class ResearchSessionService internal constructor(
      */
     fun hasStudyContext(): Boolean =
         try {
-            state().holdsStudyContext
+            manager?.holdsStudyContext() == true
         } catch (_: Exception) {
             false
         } catch (_: LinkageError) {
@@ -336,7 +341,9 @@ class ResearchSessionService internal constructor(
                     currentManager.authenticationRestored()
                     ResearchReconciliationResult.StudyOwned(activation = null)
                 } else {
-                    ResearchReconciliationResult.StudyOwned(activate(discovery.enrollmentId, isCurrent))
+                    ResearchReconciliationResult.StudyOwned(
+                        activate(discovery.enrollmentId, isCurrent, prefetchedDiscovery = discovery),
+                    )
                 }
             }
             is EnrollmentDiscovery.Terminal -> {
@@ -426,7 +433,10 @@ class ResearchSessionService internal constructor(
 
     /** The context-scoped ACP entry this project's manager registers (see [buildManager]). */
     private fun ownEntryName(): String =
-        AcpHostRegistration.contextEntryName(ResearchSessionManager.opaqueContextId(projectKeyForSession()))
+        AcpHostRegistration.contextEntryName(
+            ResearchSessionManager.opaqueContextId(projectKeyForSession()),
+            project.name,
+        )
 
     /**
      * Context-scoped capability file: the configured path plus this window's
@@ -479,8 +489,11 @@ class ResearchSessionService internal constructor(
             acpHostRegistration =
                 AcpHostRegistration(
                     AcpHostRegistration.defaultRegistryPath(),
-                    entryName = AcpHostRegistration.contextEntryName(contextId),
+                    entryName = AcpHostRegistration.contextEntryName(contextId, project.name),
                 ),
+            workspacePathProvider = {
+                project.basePath?.takeIf { it.isNotBlank() }?.let { runCatching { Path.of(it) }.getOrNull() }
+            },
             agentEnvProvider = { managedAgentEnv() },
             capabilityFilePathProvider = {
                 runtimeSettings()?.capabilityFilePath()?.let { contextScopedCapabilityFile(it, contextId) }

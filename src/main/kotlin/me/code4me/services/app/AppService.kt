@@ -22,10 +22,7 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import me.code4me.api.generated.api.AcpApi
 import me.code4me.api.generated.api.AuthenticationApi
-import me.code4me.api.generated.api.ChatApi
-import me.code4me.api.generated.api.CompletionApi
 import me.code4me.api.generated.api.DeactivateSessionApi
-import me.code4me.api.generated.api.MultiFileContextApi
 import me.code4me.api.generated.api.ProjectApi
 import me.code4me.api.generated.api.SessionApi
 import me.code4me.api.generated.api.UserApi
@@ -37,51 +34,31 @@ import me.code4me.api.generated.model.AcquireSessionGetResponse
 import me.code4me.api.generated.model.ActivateProject
 import me.code4me.api.generated.model.ActivateProjectPostResponse
 import me.code4me.api.generated.model.AuthenticateUserPostResponse
-import me.code4me.api.generated.model.BehavioralTelemetryData
-import me.code4me.api.generated.model.ChatHistoryResponse
-import me.code4me.api.generated.model.ChatHistoryResponsePage
-import me.code4me.api.generated.model.ContextChangeType
-import me.code4me.api.generated.model.ContextData
-import me.code4me.api.generated.model.ContextualTelemetryData
 import me.code4me.api.generated.model.CreateProject
 import me.code4me.api.generated.model.CreateProjectPostResponse
 import me.code4me.api.generated.model.CreateUserPostResponse
-import me.code4me.api.generated.model.DeleteChatSuccessResponse
-import me.code4me.api.generated.model.FeedbackCompletion
-import me.code4me.api.generated.model.FileContextChangeData
 import me.code4me.api.generated.model.GetUserGetResponse
 import me.code4me.api.generated.model.PrepareAcpGrant
 import me.code4me.api.generated.model.PrepareAcpGrantPostResponse
 import me.code4me.api.generated.model.Provider
-import me.code4me.api.generated.model.RequestChatCompletion
-import me.code4me.api.generated.model.RequestCompletion
-import me.code4me.api.generated.model.ResponseCompletionResponseData
-import me.code4me.api.generated.model.UpdateMultiFileContext
 import me.code4me.api.generated.model.UpdateUser
 import me.code4me.api.generated.model.UpdateUserPutResponse
 import me.code4me.api.generated.model.UserToAuthenticate
 import me.code4me.api.generated.model.UserToCreate
 import me.code4me.api.wrapper.CookieAwareApiClient
 import me.code4me.research.lifecycle.ResearchLogoutHook
-import me.code4me.services.config.ConfigService
 import me.code4me.services.config.getConfig
 import me.code4me.services.config.models.ServerConfig
-import me.code4me.services.modules.manager.getModuleManager
-import me.code4me.services.project.getProjectChatService
-import me.code4me.services.project.getProjectMultiFileContextService
 import me.code4me.services.project.getProjectTokenService
 import me.code4me.services.state.AuthSettings
 import me.code4me.services.state.getAuthState
 import me.code4me.services.state.getPrefState
 import me.code4me.utils.api.fromSerializableMap
-import me.code4me.utils.api.mapsTo
 import me.code4me.utils.api.toSerializableMap
-import me.code4me.utils.record.Record
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import toApiModel
 import java.io.File
 import java.io.IOException
 import java.util.UUID
@@ -291,14 +268,6 @@ private fun errorDetail(body: String): String? =
 class AppService {
     companion object {
         private val LOG = thisLogger()
-
-        /** Default model ID used for completion requests */
-        private const val DEFAULT_MODEL_ID = 1
-
-        // Chat-specific timeout configurations
-        private const val CHAT_CONNECT_TIMEOUT_SECONDS = 30L
-        private const val CHAT_READ_TIMEOUT_SECONDS = 300L // 5 minutes for chat completions
-        private const val CHAT_WRITE_TIMEOUT_SECONDS = 60L
     }
 
     private val configService = getConfig()
@@ -330,33 +299,15 @@ class AppService {
 
     private var apiBaseUrl = buildApiBaseUrl(serverConfig?.host, serverConfig?.port, serverConfig?.contextPath)
 
-    // Create a custom OkHttpClient for chat operations with extended timeouts
-    private var chatHttpClient =
-        CookieAwareApiClient.createClientWithCookieHandler()
-            .newBuilder()
-            .connectTimeout(CHAT_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            .readTimeout(CHAT_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            .writeTimeout(CHAT_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true) // Enable automatic retry on connection failure
-            .build()
-
     // Standard API clients with default timeouts
     private var authApi = AuthenticationApi(apiBaseUrl, CookieAwareApiClient.createClientWithCookieHandler())
     private var acpApi = AcpApi(apiBaseUrl, CookieAwareApiClient.createClientWithCookieHandler())
     private var userApi = UserApi(apiBaseUrl, CookieAwareApiClient.createClientWithCookieHandler())
-    private var completionApi = CompletionApi(apiBaseUrl, CookieAwareApiClient.createClientWithCookieHandler())
     private var sessionApi = SessionApi(apiBaseUrl, CookieAwareApiClient.createClientWithCookieHandler())
     private var projectApi = ProjectApi(apiBaseUrl, CookieAwareApiClient.createClientWithCookieHandler())
     private var userVerificationApi = UserVerificationApi(apiBaseUrl, CookieAwareApiClient.createClientWithCookieHandler())
     private var deactivateSessionApi =
         DeactivateSessionApi(apiBaseUrl, CookieAwareApiClient.createClientWithCookieHandler())
-    private var multiFileContextApi =
-        MultiFileContextApi(apiBaseUrl, CookieAwareApiClient.createClientWithCookieHandler())
-    private val fileSnapshotCache = mutableMapOf<String, String>()
-    val fileHashes = mutableMapOf<String, Int>()
-
-    // Chat API with extended timeout configuration
-    private var chatApi = ChatApi(apiBaseUrl, chatHttpClient)
 
     val currentGenerationProject = AtomicReference<Project?>(null)
 
@@ -430,23 +381,10 @@ class AppService {
         authApi = AuthenticationApi(apiBaseUrl, defaultClient)
         acpApi = AcpApi(apiBaseUrl, defaultClient)
         userApi = UserApi(apiBaseUrl, defaultClient)
-        completionApi = CompletionApi(apiBaseUrl, defaultClient)
         sessionApi = SessionApi(apiBaseUrl, defaultClient)
         projectApi = ProjectApi(apiBaseUrl, defaultClient)
         userVerificationApi = UserVerificationApi(apiBaseUrl, defaultClient)
         deactivateSessionApi = DeactivateSessionApi(apiBaseUrl, defaultClient)
-        multiFileContextApi = MultiFileContextApi(apiBaseUrl, defaultClient)
-
-        // Rebuild chat client with extended timeouts
-        chatHttpClient =
-            CookieAwareApiClient.createClientWithCookieHandler()
-                .newBuilder()
-                .connectTimeout(CHAT_CONNECT_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-                .readTimeout(CHAT_READ_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-                .writeTimeout(CHAT_WRITE_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-                .retryOnConnectionFailure(true)
-                .build()
-        chatApi = ChatApi(apiBaseUrl, chatHttpClient)
     }
 
     /**
@@ -622,37 +560,16 @@ class AppService {
                 LOG.info("No user preferences found, using default preference state")
             }
 
-            val configService = ConfigService.fromConfigString(response.config)
-            val instantiatedModules = configService.instantiateModules()
-            LOG.info("Modules instantiated successfully: ${instantiatedModules.size} modules")
-
-            // Get the ModuleManager for this project
-            val moduleManager = getModuleManager()
-            // Store the instantiated modules in the ModuleManager
-            moduleManager.storeModules(instantiatedModules)
-
-            // Initialize all enabled modules
-            moduleManager.initializeModules()
-            thisLogger().info("Modules initialized successfully.")
-
-            if (!response.user.preference.isNullOrEmpty()) {
-                LOG.info("User preferences found, updating preference state")
-                getPrefState().fromSerializableMap(response.user.preference!!)
-            } else {
-                LOG.info("No user preferences found, using default preference state")
-            }
-
-            // Execute module initialization on a background thread to avoid blocking the UI
+            // Sync preferences on a background thread to avoid blocking the UI
             ApplicationManager.getApplication().executeOnPooledThread {
                 try {
-                    // after that make sure that the current state of the preferences is updated
                     updateUser(
                         UpdateUser(
                             preference = getPrefState().toSerializableMap(),
                         ),
                     )
                 } catch (e: Exception) {
-                    thisLogger().error("Failed to initialize modules", e)
+                    thisLogger().error("Failed to sync user preferences", e)
                 }
             }
 
@@ -1101,39 +1018,9 @@ class AppService {
             },
             // Delete (not quarantine) pending research records so none collected before the erase uploads.
             { ResearchLogoutHook.eraseAllContexts(stillCurrent) },
-            { clearLocalChatsAfterErase(expectedAuthGeneration) },
             // Checked right before this step, so the sync goes to the erased account only.
             { updateUser(UpdateUser(preference = getPrefState().toSerializableMap())) },
         )
-    }
-
-    /**
-     * Clears the chat history of open projects on the EDT the way account deletion does: the
-     * stored history, then a full reset of every open chat panel (sessions, history and session
-     * manager). The user stays signed in, so the panels show no sign-in overlay. Nothing is
-     * cleared once the erased account signed out; the sign-out already cleared the chats.
-     */
-    private fun clearLocalChatsAfterErase(expectedAuthGeneration: Long) {
-        val authState = getAuthState()
-        ApplicationManager.getApplication().invokeLater {
-            ProjectManager.getInstance().openProjects.forEach { project ->
-                try {
-                    authState.runIfSignedIn(expectedAuthGeneration) {
-                        getProjectChatService(project).clearAllChatsAndMemory()
-                    }
-                    com.intellij.openapi.wm.ToolWindowManager.getInstance(project)
-                        .getToolWindow("Code4Me")
-                        ?.contentManager
-                        ?.contents
-                        ?.forEach { content ->
-                            (content.component as? me.code4me.chatWindow.components.ChatPanel)
-                                ?.resetAllChatsAfterErase(expectedAuthGeneration)
-                        }
-                } catch (e: Exception) {
-                    LOG.warn("Failed to clear chat data after the data erase for project: ${project.name}", e)
-                }
-            }
-        }
     }
 
     // Add this new method to replace the existing updateUserName method
@@ -1260,463 +1147,6 @@ class AppService {
         } catch (e: Exception) {
             LOG.warn("Failed to resend verification email", e)
             return false
-        }
-    }
-
-    // ============ Chat Methods ============
-
-    /**
-     * Requests a chat completion based on provided messages.
-     *
-     * This method sends a chat completion request to the Code4Me backend using the current
-     * session and project tokens. The request contains all the history of the chat to ensure
-     * completions are based on the latest state, even if the user has modified previous messages.
-     * It also processes multi-file context changes similar to inline completions.
-     *
-     * @param requestChatCompletion The chat completion request containing messages and configuration
-     * @param project The current project context
-     * @return [ChatHistoryResponse] containing the chat completion and updated history
-     * @throws IOException If there's a network connectivity issue
-     * @throws ClientException If the tokens are invalid or request fails (4xx errors)
-     * @throws ServerException If the server encounters an internal error (5xx errors)
-     * @throws IllegalArgumentException If the requestChatCompletion parameter is invalid
-     */
-    @Throws(IOException::class, ClientException::class, ServerException::class)
-    suspend fun requestChatCompletion(
-        requestChatCompletion: RequestChatCompletion,
-        project: Project,
-    ): ChatHistoryResponse =
-        withContext(Dispatchers.IO) {
-            require(requestChatCompletion.messages.isNotEmpty()) { "Messages cannot be empty" }
-
-            currentGenerationProject.set(project)
-
-            try {
-                val multiFileDiffs: MutableMap<String, List<FileContextChangeData>> = mutableMapOf()
-                val relativePaths = requestChatCompletion.context.contextFiles ?: emptyList()
-
-                val basePath = project.basePath
-                if (basePath != null && relativePaths.isNotEmpty()) {
-                    val contextService = getProjectMultiFileContextService(project)
-
-                    withContext(Dispatchers.Default) {
-                        for (relPath in relativePaths) {
-                            try {
-                                val fullPath = "$basePath${File.separator}$relPath".replace("/", File.separator)
-                                val virtualFile = LocalFileSystem.getInstance().findFileByPath(fullPath)
-
-                                if (virtualFile?.isValid != true) continue
-
-                                val newText =
-                                    ApplicationManager.getApplication().runReadAction<String?> {
-                                        FileDocumentManager.getInstance().getDocument(virtualFile)?.text
-                                    } ?: continue
-
-                                val hasSnapshot = contextService.hasSnapshot(relPath)
-
-                                if (!hasSnapshot) {
-                                    contextService.saveInitialSnapshotIfMissing(relPath, newText)
-                                    if (newText.isNotEmpty()) {
-                                        val lines = newText.replace("\r\n", "\n").split("\n")
-                                        multiFileDiffs[relPath] =
-                                            listOf(
-                                                FileContextChangeData(
-                                                    changeType = ContextChangeType.insert,
-                                                    startLine = 0,
-                                                    endLine = maxOf(0, lines.size - 1),
-                                                    newLines = lines,
-                                                ),
-                                            )
-                                    }
-                                } else {
-                                    val changes = contextService.updateFileContentAndCache(relPath, newText)
-                                    if (changes.isNotEmpty()) {
-                                        multiFileDiffs[relPath] =
-                                            changes.map {
-                                                try {
-                                                    it.toApiModel()
-                                                } catch (_: Exception) {
-                                                    FileContextChangeData(
-                                                        changeType = ContextChangeType.update,
-                                                        startLine = it.startLine,
-                                                        endLine = it.endLine,
-                                                        newLines = it.newLines,
-                                                    )
-                                                }
-                                            }
-                                    }
-                                }
-                            } catch (_: Exception) {
-                                continue
-                            }
-                        }
-                    }
-
-                    if (multiFileDiffs.isNotEmpty()) {
-                        val sent = sendMultiFileContextUpdate(UpdateMultiFileContext(contextUpdates = multiFileDiffs))
-                        if (!sent) {
-                            multiFileDiffs.keys.forEach {
-                                try {
-                                    contextService.rollbackLastUpdate(it)
-                                } catch (_: Exception) {
-                                }
-                            }
-                        }
-                    }
-                }
-
-                chatApi.requestChatCompletionApiChatRequestPost(requestChatCompletion)
-            } catch (e: Exception) {
-                throw e
-            } finally {
-                currentGenerationProject.set(null)
-            }
-        }
-
-    /**
-     * Retrieves chat history for a specific page.
-     *
-     * This method fetches the chat history from the Code4Me backend using pagination.
-     * It validates user access through session and project tokens before returning the history.
-     *
-     * @param pageNumber The page number to retrieve (0-based)
-     * @param sessionToken The session token (optional, uses stored token if not provided)
-     * @param projectToken The project token (optional, uses stored token if not provided)
-     * @return [ChatHistoryResponsePage] containing the chat history for the requested page
-     * @throws IOException If there's a network connectivity issue
-     * @throws ClientException If the tokens are invalid or request fails (4xx errors)
-     * @throws ServerException If the server encounters an internal error (5xx errors)
-     * @throws IllegalArgumentException If the pageNumber is invalid
-     */
-    @Throws(IOException::class, ClientException::class, ServerException::class)
-    fun getChatHistory(
-        pageNumber: Int,
-        project: Project,
-    ): ChatHistoryResponsePage {
-        require(pageNumber >= 0) { "Page number must be non-negative" }
-
-        currentGenerationProject.set(project)
-
-        return try {
-            val response =
-                chatApi.getChatHistoryApiChatGetPageNumberGet(
-                    pageNumber = pageNumber,
-                )
-            LOG.info("Chat history retrieved successfully for page: $pageNumber")
-            response
-        } catch (e: Exception) {
-            LOG.warn("Failed to retrieve chat history for page: $pageNumber", e)
-            throw e
-        } finally {
-            currentGenerationProject.set(null)
-        }
-    }
-
-    /**
-     * Deletes a specific chat by its ID.
-     *
-     * This method deletes a chat conversation from the Code4Me backend. It validates that the user
-     * has access to the chat through their session and project tokens before performing the deletion.
-     *
-     * @param chatId The unique identifier of the chat to delete
-     * @param sessionToken The session token (optional, uses stored token if not provided)
-     * @param projectToken The project token (optional, uses stored token if not provided)
-     * @return [DeleteChatSuccessResponse] containing confirmation of the deletion
-     * @throws IOException If there's a network connectivity issue
-     * @throws ClientException If the tokens are invalid or chat access is denied (4xx errors)
-     * @throws ServerException If the server encounters an internal error (5xx errors)
-     * @throws IllegalArgumentException If the chatId is invalid
-     */
-    @Throws(IOException::class, ClientException::class, ServerException::class)
-    fun deleteChat(
-        chatId: java.util.UUID,
-        project: Project,
-    ): DeleteChatSuccessResponse {
-        require(chatId.toString().isNotBlank()) { "Chat ID cannot be blank" }
-
-        currentGenerationProject.set(project)
-
-        return try {
-            val response =
-                chatApi.deleteChatApiChatDeleteChatIdDelete(
-                    chatId = chatId,
-                )
-            LOG.info("Chat deleted successfully: $chatId")
-            response
-        } catch (e: Exception) {
-            LOG.warn("Failed to delete chat: $chatId", e)
-            throw e
-        } finally {
-            currentGenerationProject.set(null)
-        }
-    }
-
-    // ============ Completion Methods ============
-
-    /**
-     * Requests inline code completions based on the provided context and telemetry data.
-     *
-     * This method sends context information and telemetry data to the Code4Me backend to generate
-     * intelligent code completions. The aggregated data should contain both contextual information
-     * about the current code being edited and telemetry data about the user's coding patterns.
-     *
-     * @param aggregatedCollectedData A map containing context and telemetry data organized by record type.
-     *        Expected to contain entries for [Record.Type.CONTEXT], [Record.Type.BEHAVIORAL_TELEMETRY] and [Record.Type.CONTEXTUAL_TELEMETRY]
-     * @return [CompletionResponseData] containing the generated completions, or null if the request fails
-     * @throws IllegalArgumentException If the aggregated data is malformed
-     *
-     * @see Record.Type.CONTEXT
-     * @see Record.Type.BEHAVIORAL_TELEMETRY
-     * @see Record.type.CONTEXTUAL_TELEMETRY
-     */
-    suspend fun getInlineCompletion(
-        aggregatedCollectedData: Map<Record.Type, Map<String, Any>>,
-        project: Project,
-        stopSequences: List<String>? = null,
-    ): ResponseCompletionResponseData? =
-        withContext(Dispatchers.IO) {
-            require(aggregatedCollectedData.isNotEmpty()) { "Aggregated data cannot be empty" }
-
-            currentGenerationProject.set(project)
-
-            val modelsConfiguration = getConfig().getModelsConfiguration()
-            // getModelIdByName("default") returns the first default model of *either* kind, which
-            // can be a chat model. Fall back to the default completion model so the completion
-            // path never requests a chat-only model id.
-            val modelId =
-                modelsConfiguration
-                    ?.getModelIdByName(
-                        aggregatedCollectedData[Record.Type.MODEL]?.get("preferredCompletionModel")?.toString() ?: "default",
-                    )
-                    ?: modelsConfiguration?.getDefaultCompletionModelId()
-
-            val rawContext = aggregatedCollectedData[Record.Type.CONTEXT]?.toMutableMap() ?: error("Missing CONTEXT")
-            val relativePaths =
-                (rawContext["multi_file_context.paths"] as? List<*>)
-                    ?.mapNotNull { it?.toString() }
-                    ?.distinct()
-                    ?: emptyList()
-
-            // Get current file name to exclude it from multi-file updates
-            val currentFileName = rawContext["file_name"]?.toString() ?: ""
-
-            if (relativePaths.isEmpty()) {
-                rawContext["context_files"] = emptyList<String>()
-            } else {
-                val basePath = project.basePath ?: return@withContext null
-                val contextService = getProjectMultiFileContextService(project)
-                val multiFileDiffs: MutableMap<String, List<FileContextChangeData>> = mutableMapOf()
-
-                val filesToProcess =
-                    relativePaths.filter { relPath ->
-                        relPath != currentFileName &&
-                            !relPath.endsWith("/$currentFileName") &&
-                            !relPath.endsWith("\\$currentFileName")
-                    }
-
-                withContext(Dispatchers.Default) {
-                    for (relPath in filesToProcess) {
-                        try {
-                            val fullPath = "$basePath${File.separator}$relPath".replace("/", File.separator)
-                            val virtualFile = LocalFileSystem.getInstance().findFileByPath(fullPath)
-
-                            if (virtualFile?.isValid != true) {
-                                continue
-                            }
-
-                            val newText =
-                                ApplicationManager.getApplication().runReadAction<String?> {
-                                    try {
-                                        FileDocumentManager.getInstance().getDocument(virtualFile)?.text
-                                    } catch (e: Exception) {
-                                        LOG.warn("Failed to read document for file: $fullPath", e)
-                                        null
-                                    }
-                                }
-
-                            if (newText == null) {
-                                LOG.warn("Failed to read text content for file: $fullPath")
-                                continue
-                            }
-
-                            val hasSnapshot = contextService.hasSnapshot(relPath)
-                            LOG.debug("Context file $relPath - hasSnapshot=$hasSnapshot, contentLength=${newText.length}")
-
-                            if (!hasSnapshot) {
-                                contextService.saveInitialSnapshotIfMissing(relPath, newText)
-                                if (newText.isNotEmpty()) {
-                                    val lines = newText.replace("\r\n", "\n").split("\n")
-                                    val fullFileChange =
-                                        FileContextChangeData(
-                                            changeType = ContextChangeType.insert,
-                                            startLine = 0,
-                                            endLine = maxOf(0, lines.size - 1),
-                                            newLines = lines,
-                                        )
-                                    multiFileDiffs[relPath] = listOf(fullFileChange)
-                                    LOG.debug("First-time context file $relPath: sending INSERT 0-${lines.size - 1} (${lines.size} lines)")
-                                }
-                            } else {
-                                val changes = contextService.updateFileContentAndCache(relPath, newText)
-                                if (changes.isNotEmpty()) {
-                                    val apiChanges =
-                                        changes.map { change ->
-                                            try {
-                                                change.toApiModel()
-                                            } catch (e: Exception) {
-                                                LOG.warn("Failed to convert change to API model for $relPath: $change", e)
-                                                FileContextChangeData(
-                                                    changeType = ContextChangeType.update,
-                                                    startLine = change.startLine,
-                                                    endLine = change.endLine,
-                                                    newLines = change.newLines,
-                                                )
-                                            }
-                                        }
-                                    multiFileDiffs[relPath] = apiChanges
-                                    LOG.debug("Changes for context file $relPath:")
-                                    changes.forEach { change ->
-                                        LOG.debug(
-                                            "   ${change.changeType} ${change.startLine}-${change.endLine} (${change.newLines.size} lines)",
-                                        )
-                                    }
-                                } else {
-                                    LOG.debug("No changes detected for context file: $relPath")
-                                }
-                            }
-                        } catch (e: Exception) {
-                            LOG.error("Error processing context file $relPath", e)
-                            continue
-                        }
-                    }
-                }
-
-                if (multiFileDiffs.isNotEmpty()) {
-                    LOG.debug("Sending multi-file context updates for ${multiFileDiffs.size} context files")
-                    multiFileDiffs.forEach { (path, changes) ->
-                        LOG.debug("Context file $path: ${changes.size} changes")
-                        changes.forEach { change ->
-                            LOG.debug("   ${change.changeType}: ${change.startLine}-${change.endLine} (${change.newLines.size} lines)")
-                        }
-                    }
-
-                    val update = UpdateMultiFileContext(contextUpdates = multiFileDiffs)
-                    val sent = sendMultiFileContextUpdate(update)
-                    if (sent) {
-                        LOG.debug("Successfully sent context updates for ${multiFileDiffs.size} files")
-                    } else {
-                        LOG.warn("Failed to send multi-file context updates")
-                        multiFileDiffs.keys.forEach { relPath ->
-                            try {
-                                contextService.rollbackLastUpdate(relPath)
-                                LOG.debug("Rolled back cache for context file: $relPath")
-                            } catch (e: Exception) {
-                                LOG.warn("Failed to rollback cache for $relPath", e)
-                            }
-                        }
-                    }
-                } else {
-                    LOG.debug("No context file changes to send")
-                }
-
-                // Include ALL original paths in context_files (both current and context files)
-                rawContext["context_files"] = relativePaths
-            }
-
-            val requestCompletion =
-                RequestCompletion(
-                    modelIds = listOfNotNull(modelId),
-                    context = rawContext.mapsTo(ContextData::class.java),
-                    behavioralTelemetry =
-                        (
-                            aggregatedCollectedData[Record.Type.BEHAVIORAL_TELEMETRY]
-                                ?: emptyMap()
-                        ).mapsTo<BehavioralTelemetryData>(BehavioralTelemetryData::class.java),
-                    contextualTelemetry =
-                        (aggregatedCollectedData[Record.Type.CONTEXTUAL_TELEMETRY] ?: emptyMap())
-                            .mapsTo<ContextualTelemetryData>(
-                                ContextualTelemetryData::class.java,
-                            ),
-                    storeContext = getPrefState().storeContext,
-                    storeContextualTelemetry = getPrefState().storeContextualTelemetry,
-                    storeBehavioralTelemetry = getPrefState().storeBehavioralTelemetry,
-                    stopSequences = stopSequences,
-                )
-
-            try {
-                val response = completionApi.requestCompletionApiCompletionRequestPost(requestCompletion)
-                LOG.debug("Inline completion request successful")
-                response.data
-            } catch (e: Exception) {
-                LOG.warn("Failed to get inline completion", e)
-                null
-            } finally {
-                currentGenerationProject.set(null)
-                LOG.debug("Inline completion request finished")
-            }
-        }
-
-    /**
-     * Sends multi-file context updates to the server for AI context management.
-     *
-     * Transmits file change information to the Code4Me backend to maintain
-     * synchronized context across multiple files for improved completion accuracy.
-     *
-     * @param update The multi-file context update containing file changes
-     * @return True if the update was sent successfully, false otherwise
-     */
-    fun sendMultiFileContextUpdate(update: UpdateMultiFileContext): Boolean {
-        return try {
-            multiFileContextApi.updateMultiFileContextApiCompletionMultiFileContextUpdatePost(update)
-            LOG.debug("Multi-file context update sent successfully.")
-            true
-        } catch (e: Exception) {
-            LOG.warn("Failed to send multi-file context update", e)
-            false
-        }
-    }
-
-    /**
-     * Submits feedback for a completion, including ground truth data.
-     *
-     * This method sends feedback about a completion to the Code4Me backend, including
-     * whether the completion was accepted and the ground truth data (the actual code
-     * that was inserted or modified).
-     *
-     * @param metaQueryId The unique identifier of the completion query
-     * @param modelId The ID of the model that generated the completion
-     * @param wasAccepted Whether the completion was accepted by the user
-     * @param groundTruth The ground truth data (the actual code that was inserted or modified)
-     * @param project The project context
-     * @return [CompletionFeedbackPostResponse] containing the server's response, or null if the request fails
-     */
-    fun submitCompletionFeedback(
-        metaQueryId: java.util.UUID,
-        modelId: Int,
-        wasAccepted: Boolean,
-        groundTruth: String?,
-        project: Project,
-    ): me.code4me.api.generated.model.CompletionFeedbackPostResponse? {
-        // set the current project for generation
-        currentGenerationProject.set(project)
-
-        val feedbackCompletion =
-            FeedbackCompletion(
-                metaQueryId = metaQueryId,
-                modelId = modelId,
-                wasAccepted = wasAccepted,
-                groundTruth = groundTruth,
-            )
-
-        return try {
-            val response = completionApi.submitCompletionFeedbackApiCompletionFeedbackPost(feedbackCompletion)
-            LOG.debug("Completion feedback submitted successfully")
-            response
-        } catch (e: Exception) {
-            LOG.warn("Failed to submit completion feedback", e)
-            null
-        } finally {
-            currentGenerationProject.set(null)
         }
     }
 

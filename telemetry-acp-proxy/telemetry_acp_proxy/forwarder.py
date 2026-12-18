@@ -230,6 +230,26 @@ class AcpForwarder:
                 # A dead host stream must not take the forwarding pump down.
                 self._emit(f"proxy: {AcpDirection.AGENT_TO_HOST.value} stream closed: {error}")
 
+        # Fast path: when delivery is the default observer.observe bound method,
+        # feed already-parsed frames directly to avoid double framing & json.loads().
+        _delivery_owner = getattr(self.delivery, "__self__", None)
+        _fast_observe_frames = (
+            _delivery_owner.observe_frames
+            if (
+                _delivery_owner is not None
+                and getattr(self.delivery, "__name__", None) == "observe"
+                and callable(getattr(_delivery_owner, "observe_frames", None))
+            )
+            else None
+        )
+
+        def _deliver_observed(direction: AcpDirection, chunk: bytes, frames: list[Frame]) -> None:
+            if _fast_observe_frames is not None:
+                if frames:
+                    _fast_observe_frames(direction, frames)
+            else:
+                self.delivery(direction, chunk)
+
         def _pump(
             reader_stream: BinaryIO,
             writer_stream: BinaryIO,
@@ -261,7 +281,7 @@ class AcpForwarder:
                             # The intercepted chunk is still observed, but it is
                             # never forwarded: the agent only ever sees the first
                             # handshake, and the host receives the cached answer.
-                            self.delivery(direction, chunk)
+                            _deliver_observed(direction, chunk, frames)
                             _deliver_replay(replacement)
                             continue
                     # Forward first, deliver second: the peer must never wait on
@@ -282,13 +302,22 @@ class AcpForwarder:
                             # Observed before the lock is released: a replay
                             # woken above cannot reach the telemetry first.
                             with observation_guard:
-                                self.delivery(direction, chunk)
+                                _deliver_observed(direction, chunk, frames)
                     if direction is not AcpDirection.AGENT_TO_HOST:
                         with observation_guard:
-                            self.delivery(direction, chunk)
+                            _deliver_observed(direction, chunk, frames)
             except (BrokenPipeError, OSError, ValueError) as error:
                 self._emit(f"proxy: {direction.value} stream closed: {error}")
             finally:
+                if _fast_observe_frames is not None:
+                    trailing = reader.close()
+                    if trailing:
+                        with (
+                            agent_observation_lock
+                            if direction is AcpDirection.AGENT_TO_HOST
+                            else contextlib.nullcontext()
+                        ):
+                            _fast_observe_frames(direction, trailing)
                 with closed_first_lock:
                     if not closed_first:
                         closed_first.append(direction)

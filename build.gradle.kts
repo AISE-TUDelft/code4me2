@@ -674,7 +674,12 @@ val stageResearchProxy =
             "Declare release platforms with -PresearchProxyPlatforms=<os>-<arch>,... and " +
             "require prebuilt bundles with -PrequireResearchProxyBundles=true. The plugin " +
             "ships no agent; studies install their pinned archive at runtime."
-        inputs.dir(researchProxySourceRoot).withPathSensitivity(PathSensitivity.RELATIVE)
+        inputs.files(
+            fileTree(researchProxySourceRoot) {
+                include("telemetry_acp_proxy/**", "requirements*.txt", "pyproject.toml")
+                exclude("**/__pycache__/**", "**/*.pyc", "tests/**", ".pytest_cache/**")
+            },
+        ).withPathSensitivity(PathSensitivity.RELATIVE)
         if (researchProxyDistRoot.asFile.isDirectory) {
             inputs.dir(researchProxyDistRoot).withPathSensitivity(PathSensitivity.RELATIVE)
         }

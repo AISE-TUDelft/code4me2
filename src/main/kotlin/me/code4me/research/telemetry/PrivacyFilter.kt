@@ -126,9 +126,11 @@ object FieldClassifier {
             "phase",
         )
 
-    private fun normalizedKey(name: String): String = name.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_')
+    private val nonAlnumRegex: Regex = Regex("[^a-z0-9]+")
 
-    private fun tokensOf(name: String): Set<String> = name.lowercase().split(Regex("[^a-z0-9]+")).filter { it.isNotEmpty() }.toSet()
+    private fun normalizedKey(name: String): String = name.lowercase().replace(nonAlnumRegex, "_").trim('_')
+
+    private fun tokensOf(name: String): List<String> = name.lowercase().split(nonAlnumRegex).filter { it.isNotEmpty() }
 
     /** True when a mapping key names secret material. */
     fun isSecretKey(name: String): Boolean {

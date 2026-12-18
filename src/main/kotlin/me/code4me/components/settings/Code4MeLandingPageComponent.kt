@@ -9,7 +9,6 @@ import com.intellij.ui.components.JBLabel
 import com.intellij.ui.components.JBScrollPane
 import com.intellij.ui.components.JBTextArea
 import com.intellij.util.ui.JBUI
-import me.code4me.settings.ConfigurationConfigurable
 import me.code4me.settings.UserConfigurable
 import java.awt.BorderLayout
 import java.awt.Component
@@ -211,13 +210,6 @@ class LandingPageComponent {
                     weightx = 1.0
                 }
 
-            // Configuration button
-            val configButton =
-                createNavigationButton(
-                    "Configuration & Modules",
-                    "Manage plugin settings, modules, and preferences",
-                ) { navigateToConfiguration() }
-
             // User Profile button
             val profileButton =
                 createNavigationButton(
@@ -225,12 +217,7 @@ class LandingPageComponent {
                     "Manage your account, profile information, and privacy settings",
                 ) { navigateToUserProfile() }
 
-            // Add buttons in a 2-column layout
             gbc.gridx = 0
-            gbc.gridy = 0
-            add(configButton, gbc)
-
-            gbc.gridx = 1
             gbc.gridy = 0
             add(profileButton, gbc)
         }
@@ -336,46 +323,6 @@ class LandingPageComponent {
             font = JLabel().font
             border = JBUI.Borders.empty(5)
             rows = TEXT_AREA_ROWS
-        }
-    }
-
-    /**
-     * Navigates to the Configuration settings page.
-     */
-    private fun navigateToConfiguration() {
-        ApplicationManager.getApplication().invokeLater {
-            try {
-                val dataContext = DataManager.getInstance().dataContextFromFocusAsync.blockingGet(100)
-                if (dataContext != null) {
-                    val settingsDialog = Settings.KEY.getData(dataContext)
-
-                    if (settingsDialog != null) {
-                        val configurable = settingsDialog.find(ConfigurationConfigurable::class.java)
-                        if (configurable != null) {
-                            settingsDialog.select(configurable)
-                            LOG.debug("Successfully navigated to Configuration page")
-                        } else {
-                            LOG.warn("Could not find Configuration configurable")
-                            // Fallback: open new dialog
-                            com.intellij.openapi.options.ShowSettingsUtil.getInstance()
-                                .showSettingsDialog(null, ConfigurationConfigurable::class.java)
-                        }
-                    } else {
-                        // Fallback: open new dialog
-                        com.intellij.openapi.options.ShowSettingsUtil.getInstance()
-                            .showSettingsDialog(null, ConfigurationConfigurable::class.java)
-                    }
-                } else {
-                    // Fallback: open new dialog
-                    com.intellij.openapi.options.ShowSettingsUtil.getInstance()
-                        .showSettingsDialog(null, ConfigurationConfigurable::class.java)
-                }
-            } catch (e: Exception) {
-                LOG.error("Failed to navigate to Configuration page", e)
-                // Fallback: open new dialog
-                com.intellij.openapi.options.ShowSettingsUtil.getInstance()
-                    .showSettingsDialog(null, ConfigurationConfigurable::class.java)
-            }
         }
     }
 

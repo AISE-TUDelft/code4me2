@@ -91,246 +91,8 @@ import java.nio.file.attribute.PosixFilePermission
 import java.time.Duration
 import java.time.Instant
 import java.util.UUID
-
-/** Typed result of an activation attempt; never thrown. */
-sealed interface ResearchActivationResult {
-    data class Activated(
-        val sessionId: String,
-        val resumedExistingSession: Boolean,
-        val manifestDigest: String,
-    ) : ResearchActivationResult
-
-    /** A policy/validation block: no collectors and no proxy may run. */
-    data class Blocked(
-        val reason: StudyBlockReason,
-        val detail: String? = null,
-        /** Typed server rejection, when the block came from the bootstrap API. */
-        val rejection: BootstrapRejection? = null,
-    ) : ResearchActivationResult
-
-    /** A transient transport failure; retry later. */
-    data class Retryable(val detail: String? = null) : ResearchActivationResult
-
-    /** An unexpected research failure; ordinary plugin behaviour is unaffected. */
-    data class Failed(val detail: String? = null) : ResearchActivationResult
-}
-
-/** Outcome of renewing the backend sign-in after a refused capability refresh or rotation. */
-enum class ReauthenticationResult {
-    /** A backend session was acquired: the bootstrap may be retried at once. */
-    RENEWED,
-
-    /** The server refused the stored login (HTTP 401), or there is none: only a new sign-in helps. */
-    REFUSED,
-
-    /** Anything else (network, server error): retried on the next maintenance tick. */
-    FAILED,
-}
-
-/** Typed result of a session lifecycle operation; never thrown. */
-sealed interface ResearchSessionResult {
-    data class Applied(val sessionState: SessionState, val detail: String? = null) : ResearchSessionResult
-
-    data class Rejected(val reason: StudyBlockReason, val detail: String? = null) : ResearchSessionResult
-}
-
-/** Typed result of an agent-run operation; never thrown. */
-sealed interface AgentRunResult {
-    data class Started(val run: AgentRun) : AgentRunResult
-
-    data class Ended(val run: AgentRun) : AgentRunResult
-
-    data class Rejected(val reason: StudyBlockReason, val detail: String? = null) : AgentRunResult
-}
-
-/** Typed result of stopping the manager. */
-sealed interface ResearchStopResult {
-    /**
-     * @property finalSessionState the session state after teardown (suspended when
-     * a live session may still resume within the revision grace window).
-     * @property pendingSpoolRecords bounded count of locally retained events.
-     */
-    data class Stopped(
-        val finalSessionState: SessionState?,
-        val pendingSpoolRecords: Int,
-        val spoolStats: SpoolStats?,
-    ) : ResearchStopResult
-}
-
-/** Idle/resume timing derived from a validated manifest, never a compiled constant. */
-data class ResearchSessionPolicy(
-    val resumeGraceMs: Long,
-    val idleTimeoutMs: Long,
-) {
-    init {
-        require(resumeGraceMs > 0) { "resumeGraceMs must be positive" }
-        require(idleTimeoutMs > 0) { "idleTimeoutMs must be positive" }
-    }
-}
-
-/**
- * Resumable, per-enrollment session store. The default implementation is
- * process-local; the durable [FileResearchSessionStore] is what the IDE service
- * injects so a restart inside the resume grace reopens the same session.
- */
-interface ResearchSessionStore {
-    fun load(enrollmentId: String): ResearchSession?
-
-    fun save(session: ResearchSession)
-
-    fun clear(enrollmentId: String)
-}
-
-/** Process-local, thread-safe session store, scoped per execution context. */
-class InMemoryResearchSessionStore : ResearchSessionStore {
-    private val entries = HashMap<String, ResearchSession>()
-
-    private fun key(enrollmentId: String?, contextId: String?): String? {
-        if (enrollmentId == null) return null
-        return if (contextId.isNullOrBlank()) enrollmentId else "$enrollmentId::$contextId"
-    }
-
-    @Synchronized
-    override fun load(enrollmentId: String): ResearchSession? = entries[enrollmentId]
-
-    @Synchronized
-    override fun save(session: ResearchSession) {
-        val key = key(session.enrollmentId, session.contextId) ?: return
-        entries[key] = session
-    }
-
-    @Synchronized
-    override fun clear(enrollmentId: String) {
-        entries.remove(enrollmentId)
-    }
-}
-
-/** Default durable session directory under the IDE system path. */
-fun defaultResearchSessionRoot(): Path = Path.of(PathManager.getSystemPath(), "code4me", "research")
-
-/**
- * File-backed [ResearchSessionStore] used by the IDE service so a research
- * session survives an IDE restart.
- *
- * Each enrollment's session is one canonical-JSON document at
- * `<root>/session-<opaqueKey>.json` (the key is a non-reversible hash, never the
- * raw enrollment id). Saves are atomic: the document is written to a sibling
- * temp file and moved into place, so a crash can never leave a partially
- * written session. Loads are safe: a missing, unreadable, or corrupt document
- * is reported as "no stored session" and never throws, so a damaged store
- * degrades to a fresh session instead of breaking research activation.
- *
- * @property root directory holding the per-enrollment session documents.
- */
-class FileResearchSessionStore(
-    private val root: Path = defaultResearchSessionRoot(),
-) : ResearchSessionStore {
-    override fun load(enrollmentId: String): ResearchSession? =
-        try {
-            val file = fileFor(enrollmentId)
-            if (!Files.exists(file)) {
-                null
-            } else {
-                val parsed = parseCanonicalJson(Files.readString(file, StandardCharsets.UTF_8))
-                (parsed as? Map<*, *>)?.let { fromCanonicalMap(it) }
-            }
-        } catch (_: Exception) {
-            null
-        }
-
-    override fun save(session: ResearchSession) {
-        val key = ResearchSessionManager.sessionStoreKey(session.enrollmentId, session.contextId) ?: return
-        try {
-            Files.createDirectories(root)
-            val target = fileFor(key)
-            val temporary = Files.createTempFile(root, SESSION_FILE_PREFIX, TEMP_SUFFIX)
-            try {
-                Files.writeString(temporary, canonicalJson(toCanonicalMap(session)), StandardCharsets.UTF_8)
-                // Windows refuses the replace while another reader holds the file open.
-                LockedFileRetry.run {
-                    try {
-                        Files.move(
-                            temporary,
-                            target,
-                            StandardCopyOption.REPLACE_EXISTING,
-                            StandardCopyOption.ATOMIC_MOVE,
-                        )
-                    } catch (_: Exception) {
-                        Files.move(temporary, target, StandardCopyOption.REPLACE_EXISTING)
-                    }
-                }
-            } finally {
-                Files.deleteIfExists(temporary)
-            }
-        } catch (_: Exception) {
-            // A session-store write failure must never break the research lifecycle.
-        }
-    }
-
-    override fun clear(enrollmentId: String) {
-        try {
-            Files.deleteIfExists(fileFor(enrollmentId))
-        } catch (_: Exception) {
-            // Best effort: a missing file is already cleared.
-        }
-    }
-
-    private fun fileFor(key: String): Path =
-        root.resolve("$SESSION_FILE_PREFIX${ResearchSessionManager.opaqueSessionKey(key)}$SESSION_FILE_EXTENSION")
-
-    private fun toCanonicalMap(session: ResearchSession): Map<String, Any?> =
-        linkedMapOf(
-            "schema_version" to SESSION_SCHEMA_VERSION,
-            "session_id" to session.sessionId,
-            "enrollment_id" to session.enrollmentId,
-            "study_id" to session.studyId,
-            "assignment_id" to session.assignmentId,
-            "profile_digest" to session.profileDigest,
-            "context_id" to session.contextId,
-            "state" to session.state.value,
-            "opened_at_epoch_ms" to session.openedAtEpochMs,
-            "last_activity_epoch_ms" to session.lastActivityEpochMs,
-            "closed_at_epoch_ms" to session.closedAtEpochMs,
-            "close_reason" to session.closeReason?.value,
-            "resume_generation" to session.resumeGeneration,
-        )
-
-    private fun fromCanonicalMap(map: Map<*, *>): ResearchSession? {
-        val sessionId = (map["session_id"] as? String)?.takeIf { it.isNotBlank() } ?: return null
-        val state =
-            SessionState.entries.firstOrNull { it.value == map["state"] }
-                ?: return null
-        val closeReason =
-            (map["close_reason"] as? String)?.let { wire ->
-                SessionTerminalReason.entries.firstOrNull { it.value == wire }
-            }
-        return try {
-            ResearchSession(
-                sessionId = sessionId,
-                enrollmentId = map["enrollment_id"] as? String,
-                studyId = map["study_id"] as? String,
-                assignmentId = map["assignment_id"] as? String,
-                profileDigest = map["profile_digest"] as? String,
-                contextId = (map["context_id"] as? String) ?: "",
-                state = state,
-                openedAtEpochMs = (map["opened_at_epoch_ms"] as? Number)?.toLong(),
-                lastActivityEpochMs = (map["last_activity_epoch_ms"] as? Number)?.toLong(),
-                closedAtEpochMs = (map["closed_at_epoch_ms"] as? Number)?.toLong(),
-                closeReason = closeReason,
-                resumeGeneration = (map["resume_generation"] as? Number)?.toInt() ?: 0,
-            )
-        } catch (_: Exception) {
-            null
-        }
-    }
-
-    private companion object {
-        const val SESSION_SCHEMA_VERSION = "1"
-        const val SESSION_FILE_PREFIX = "session-"
-        const val SESSION_FILE_EXTENSION = ".json"
-        const val TEMP_SUFFIX = ".tmp"
-    }
-}
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Project-scoped research lifecycle coordinator (Issue 10).
@@ -375,6 +137,12 @@ class ResearchSessionManager(
      * used (see [statusFileFor]).
      */
     private val statusFilePathProvider: () -> Path? = { null },
+    /**
+     * Optional workspace root directory for this project window, emitted as
+     * `--workspace` to the proxy so mismatched cross-window `session/new` `cwd`
+     * requests are refused with a clear participant error.
+     */
+    private val workspacePathProvider: () -> Path? = { null },
     private val byoaAgentResolver: ByoaAgentResolver = ByoaAgentResolver.DEFAULT,
     private val byoaAgentCommandProvider: () -> String? = { null },
     private val serverBaseUrlProvider: () -> String? = { null },
@@ -715,6 +483,20 @@ class ResearchSessionManager(
         get() = privacyFilter
 
     /**
+     * I/O-free check whether this manager currently holds a research study
+     * context (never reads spool or status files from disk).
+     */
+    fun holdsStudyContext(): Boolean {
+        val current = session
+        val held = manifest
+        val effectiveBlock = blockReason ?: transientBlock
+        return (current?.enrollmentId ?: held?.enrollmentId) != null ||
+            held?.studyId != null ||
+            effectiveBlock != null ||
+            (current != null && current.state != SessionState.ENDED && current.state != SessionState.REVOKED)
+    }
+
+    /**
      * The participant-visible study state. Never exposes content, paths, or
      * credentials; blocked states always carry a typed reason.
      */
@@ -800,6 +582,7 @@ class ResearchSessionManager(
         isCurrent: () -> Boolean,
         progress: (Long, Long) -> Unit,
         restoreClaim: QuarantineRestoreClaim?,
+        prefetchedDiscovery: EnrollmentDiscovery? = null,
     ): ResearchActivationResult {
         if (enrollmentId.isBlank()) {
             return ResearchActivationResult.Blocked(StudyBlockReason.UNKNOWN, "enrollmentId must not be blank")
@@ -818,8 +601,10 @@ class ResearchSessionManager(
             // this activation) wins: the activation then records no spill inbox.
             val spillEpoch = contextSpoolDirectory(enrollmentId)?.let { SpillDrainer.revocationEpoch(it) }
             // Membership first (plan 05.5 step 1): a terminal enrollment never
-            // reaches the bootstrap or session endpoints.
-            val discovery = safeDiscovery()
+            // reaches the bootstrap or session endpoints. Reuse the discovery the
+            // caller just fetched from /api/research/participants/me on ordinary
+            // logins; quarantine restore always performs its own fresh discovery proof.
+            val discovery = if (restoreClaim == null && prefetchedDiscovery != null) prefetchedDiscovery else safeDiscovery()
             if (discovery is EnrollmentDiscovery.Terminal) {
                 val detail = "This enrollment is ${discovery.status.lowercase()}; it cannot be activated."
                 // The server says the enrollment is over: what its proxies spilled is never imported.
@@ -902,17 +687,42 @@ class ResearchSessionManager(
                             return ResearchActivationResult.Retryable("Your study assignment changed while the agent was preparing. Preparing it again.")
                         }
                         if (!current()) return ResearchActivationResult.Blocked(StudyBlockReason.PREPARATION_CANCELLED, "Agent preparation cancelled.")
-                        preparedAgent?.let { ready ->
-                            // Cancellable like the proxy preflight below: on Windows the self-check
-                            // can run for two minutes, and Cancel, sign-out or stop() must end it.
-                            packagedAgentInstaller.validate(ready, current)?.let { detail ->
-                                // A check stopped by a cancellation decided nothing: not a failure.
-                                if (!current() || detail == ManagedRuntimeInstaller.SELF_CHECK_CANCELLED) {
-                                    return ResearchActivationResult.Blocked(StudyBlockReason.PREPARATION_CANCELLED, "Agent preparation cancelled.")
+                        // Agent self-check and proxy extraction/preflight are independent
+                        // cold-start subprocess checks; overlap them when both are needed so
+                        // first-login waits for max(agent, proxy) instead of agent + proxy.
+                        val needsProxyPreflight =
+                            proxyPreflight != null && acpHostRegistration != null && proxyRuntimeResolver != null
+                        val siblingAborted = AtomicBoolean(false)
+                        val sharedCurrent = { current() && !siblingAborted.get() }
+                        val proxyFuture: CompletableFuture<ProxyPreflightOutcome>? =
+                            if (preparedAgent != null && needsProxyPreflight) {
+                                CompletableFuture.supplyAsync {
+                                    preflightProxy(sharedCurrent).also { outcome ->
+                                        if (outcome is ProxyPreflightOutcome.Blocked || outcome is ProxyPreflightOutcome.Cancelled) {
+                                            siblingAborted.set(true)
+                                        }
+                                    }
                                 }
-                                markBlocked(StudyBlockReason.PREPARATION_FAILED, detail)
-                                return ResearchActivationResult.Blocked(StudyBlockReason.PREPARATION_FAILED, detail)
+                            } else {
+                                null
                             }
+                        val agentValidationError =
+                            preparedAgent?.let { ready ->
+                                // Cancellable like the proxy preflight: on Windows the self-check
+                                // can run for two minutes, and Cancel, sign-out or stop() must end it.
+                                packagedAgentInstaller.validate(ready, sharedCurrent).also { detail ->
+                                    if (detail != null) siblingAborted.set(true)
+                                }
+                            }
+                        if (agentValidationError != null) {
+                            // Wait briefly for any sibling proxy preflight to unwind cleanly.
+                            proxyFuture?.let { runCatching { it.join() } }
+                            // A check stopped by a cancellation decided nothing: not a failure.
+                            if (!current() || agentValidationError == ManagedRuntimeInstaller.SELF_CHECK_CANCELLED) {
+                                return ResearchActivationResult.Blocked(StudyBlockReason.PREPARATION_CANCELLED, "Agent preparation cancelled.")
+                            }
+                            markBlocked(StudyBlockReason.PREPARATION_FAILED, agentValidationError)
+                            return ResearchActivationResult.Blocked(StudyBlockReason.PREPARATION_FAILED, agentValidationError)
                         }
                         // Resolve and start the proxy once before anything is registered,
                         // and outside the lock: a cold Windows start can take a minute
@@ -920,13 +730,15 @@ class ResearchSessionManager(
                         // resolution, so nothing is resolved or started under the lock.
                         // A cancelled Prepare (or sign-out, or stop()) ends the preflight
                         // promptly instead of after its timeout.
+                        val preflightOutcome =
+                            if (proxyFuture != null) proxyFuture.join() else preflightProxy(current)
                         val preResolvedProxy =
-                            when (val preflight = preflightProxy(current)) {
+                            when (preflightOutcome) {
                                 is ProxyPreflightOutcome.Blocked -> {
-                                    markBlocked(preflight.failure.reason, preflight.failure.detail)
-                                    return ResearchActivationResult.Blocked(preflight.failure.reason, preflight.failure.detail)
+                                    markBlocked(preflightOutcome.failure.reason, preflightOutcome.failure.detail)
+                                    return ResearchActivationResult.Blocked(preflightOutcome.failure.reason, preflightOutcome.failure.detail)
                                 }
-                                is ProxyPreflightOutcome.Prepared -> preflight.proxy
+                                is ProxyPreflightOutcome.Prepared -> preflightOutcome.proxy
                                 ProxyPreflightOutcome.NotChecked -> null
                                 ProxyPreflightOutcome.Cancelled ->
                                     return ResearchActivationResult.Blocked(StudyBlockReason.PREPARATION_CANCELLED, "Agent preparation cancelled.")
@@ -1084,7 +896,16 @@ class ResearchSessionManager(
      * (revocation, missing/invalid policy, invalid manifest) tears the runtime
      * down and is never resurrected by a later tick.
      */
-    fun performMaintenance(): ResearchMaintenanceResult {
+    private val maintenanceLock = Any()
+
+    fun performMaintenance(): ResearchMaintenanceResult = performMaintenance(forceCapabilityRefresh = false)
+
+    internal fun performMaintenance(forceCapabilityRefresh: Boolean): ResearchMaintenanceResult =
+        synchronized(maintenanceLock) {
+            performMaintenanceLocked(forceCapabilityRefresh)
+        }
+
+    private fun performMaintenanceLocked(forceCapabilityRefresh: Boolean): ResearchMaintenanceResult {
         val current = session
         if (stopped || !isActive || current == null) {
             return ResearchMaintenanceResult.Inactive("no active research session")
@@ -1107,7 +928,7 @@ class ResearchSessionManager(
             return maintenanceResultOf(rotateSession(IDLE_TIMEOUT_REASON))
         }
         var capabilityRefreshed = false
-        when (val refresh = refreshCapabilityIfNeeded(force = false)) {
+        when (val refresh = refreshCapabilityIfNeeded(force = forceCapabilityRefresh)) {
             is CapabilityRefresh.Refreshed -> capabilityRefreshed = true
             is CapabilityRefresh.Rotated -> return maintenanceResultOf(finishRotation(refresh.manifest, refresh.session))
             is CapabilityRefresh.Blocked -> return terminalMaintenance(refresh.reason, refresh.detail, refresh.rejection?.name)
@@ -1829,6 +1650,7 @@ class ResearchSessionManager(
                     clientInstanceId = clientInstanceIdProvider(validManifest.enrollmentId),
                     httpClient = httpClient,
                     researchSessionId = validManifest.researchSession.researchSessionId.takeIf { it.isNotBlank() },
+                    onCapabilityRefused = { requestImmediateCapabilityRefresh() },
                 )
             val delivery = uploaderFactory(context)
             // D-09: a terminal marker persisted for this same session id by an
@@ -2106,6 +1928,32 @@ class ResearchSessionManager(
     private fun capabilityExpired(held: BootstrapManifest): Boolean {
         val expires = parseInstant(held.sessionCapability.expiresAt)
         return expires != null && !instantClock().isBefore(expires)
+    }
+
+    @Volatile private var lastImmediateRefreshAttemptMs: Long = 0L
+
+    /**
+     * Trigger a debounced off-thread capability refresh when the spool uploader
+     * receives HTTP 401/403 (e.g. expired capability or transient edge refusal)
+     * so delivery resumes in seconds instead of waiting for the next 13-minute
+     * periodic refresh tick. Never throws and never blocks the uploader thread.
+     */
+    private fun requestImmediateCapabilityRefresh() {
+        val now = clock()
+        if (now - lastImmediateRefreshAttemptMs < IMMEDIATE_REFRESH_DEBOUNCE_MS) return
+        synchronized(authRetryLock) {
+            if (clock() - lastImmediateRefreshAttemptMs < IMMEDIATE_REFRESH_DEBOUNCE_MS) return
+            lastImmediateRefreshAttemptMs = clock()
+        }
+        val thread =
+            Thread(
+                {
+                    runCatching { performMaintenance(forceCapabilityRefresh = true) }
+                },
+                "code4me-research-capability-refresh",
+            )
+        thread.isDaemon = true
+        thread.start()
     }
 
     private fun noteAuthenticationFailure(held: BootstrapManifest) {
@@ -3444,13 +3292,31 @@ class ResearchSessionManager(
      * Only the integer counter is consumed; the document carries no payload,
      * event id, path, or capability.
      */
+    private data class CachedDroppedCount(
+        val path: Path,
+        val mtimeNanos: Long,
+        val size: Long,
+        val dropped: Int?,
+    )
+
+    @Volatile private var cachedDroppedCount: CachedDroppedCount? = null
+
     private fun readDroppedTelemetryCount(): Int? {
         val path = statusFile ?: return null
         return try {
-            if (!Files.exists(path)) return null
+            val attrs = Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes::class.java)
+            val mtimeNanos = attrs.lastModifiedTime().toInstant().let { it.epochSecond * 1_000_000_000L + it.nano }
+            val size = attrs.size()
+            val cached = cachedDroppedCount
+            if (cached != null && cached.path == path && cached.mtimeNanos == mtimeNanos && cached.size == size) {
+                return cached.dropped
+            }
             val parsed = parseCanonicalJson(Files.readString(path, StandardCharsets.UTF_8))
-            ((parsed as? Map<*, *>)?.get("dropped") as? Number)?.toInt()
+            val dropped = ((parsed as? Map<*, *>)?.get("dropped") as? Number)?.toInt()
+            cachedDroppedCount = CachedDroppedCount(path, mtimeNanos, size, dropped)
+            dropped
         } catch (_: Exception) {
+            cachedDroppedCount = null
             null
         }
     }
@@ -3672,6 +3538,7 @@ class ResearchSessionManager(
                             agentEnv = ready.agentEnv,
                             inferenceCredentialFile = credentialFile,
                             spillDirectory = spillDirectory,
+                            workspacePath = runCatching { workspacePathProvider() }.getOrNull(),
                         )
                     } catch (exception: Exception) {
                         Result.failure(exception)
@@ -4339,7 +4206,10 @@ class ResearchSessionManager(
          * How long refresh authentication may keep failing after the held
          * capability expired before `AUTHENTICATION_REQUIRED` is shown.
          */
-        const val AUTH_RETRY_BLOCK_AFTER_MS: Long = 30L * 60_000L
+        const val AUTH_RETRY_BLOCK_AFTER_MS: Long = 60_000L
+
+        /** Minimum interval between uploader-triggered immediate capability refreshes. */
+        private const val IMMEDIATE_REFRESH_DEBOUNCE_MS: Long = 30_000L
 
         /** First wait after a refresh refusal that survived re-authentication (an expired login). */
         const val AUTH_RETRY_INITIAL_DELAY_MS: Long = 60_000L
@@ -4506,6 +4376,7 @@ class ResearchSessionManager(
                 // diagnostics carry counts and typed reasons, never ids or payloads.
                 diagnostics = { message -> uploaderLog.warn(message) },
                 researchSessionId = context.researchSessionId,
+                onCapabilityRefused = context.onCapabilityRefused,
             )
     }
 }

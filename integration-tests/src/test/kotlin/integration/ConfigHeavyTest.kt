@@ -393,10 +393,11 @@ class ConfigServiceTest : BasePlatformTestCase() {
         val configService = ConfigService(invalidConfig)
 
         // When
-        val instantiatedModules = configService.instantiateModules()
+        val availableModules = configService.getAvailableModules()
 
         // Then
-        assertTrue(instantiatedModules.isEmpty())
+        assertEquals(1, availableModules.size)
+        assertEquals("InvalidModule", availableModules.single().id)
     }
 
     @Test

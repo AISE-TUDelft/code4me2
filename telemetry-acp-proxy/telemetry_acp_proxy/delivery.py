@@ -72,15 +72,15 @@ _SETTLED = "settled"  # the worker counted it
 
 
 class _Claim(Generic[ItemT]):
-    """The item in flight, who settles it, and whether the receiver answered for it."""
+    """The item(s) in flight, who settles them, and whether the receiver answered."""
 
-    __slots__ = ("item", "state", "answered")
+    __slots__ = ("items", "state", "answered")
 
-    def __init__(self, item: ItemT) -> None:
-        self.item = item
+    def __init__(self, items: list[ItemT]) -> None:
+        self.items = items
         self.state = _DELIVERING
         # An item enqueued as already answered (DeliveryBatch.answered) stays so.
-        self.answered = _answered_item(item)
+        self.answered = _answered_item(items[0])
 
 
 def _answered_item(item: Any) -> bool:
@@ -154,18 +154,32 @@ class DeliveryQueue(Generic[ItemT]):
         diagnostics: Optional[Callable[[str], None]] = None,
         name: str = "telemetry-delivery",
         spill: Optional[Callable[[list[ItemT]], Any]] = None,
+        coalesce: Optional[Callable[[Sequence[ItemT]], ItemT]] = None,
+        max_coalesce_events: int = 64,
+        max_coalesce_bytes: int = 512 * 1024,
+        item_size: Optional[Callable[[ItemT], int]] = None,
     ) -> None:
         """``spill(items)`` writes items durably and returns, per item, whether
         it wrote it (a ``spill.SpillOutcome`` or a list of booleans; a plain
         integer counts the leading items written); it must not raise (a raise
-        counts as none written)."""
+        counts as none written).
+
+        When ``coalesce`` is provided, the consumer drains already-queued
+        compatible items up to ``max_coalesce_events`` and ``max_coalesce_bytes``
+        into a single delivery call without adding any timer delay when idle.
+        """
         if capacity < 1:
             raise ValueError("capacity must be >= 1")
         self.capacity = capacity
         self._deliver = deliver
         self._diagnostics = diagnostics
         self._spill = spill
+        self._coalesce = coalesce
+        self._max_coalesce_events = max(1, int(max_coalesce_events))
+        self._max_coalesce_bytes = max(1024, int(max_coalesce_bytes))
+        self._item_size = item_size
         self._queue: queue.Queue[ItemT] = queue.Queue(maxsize=capacity)
+        self._pending_next: Optional[ItemT] = None
         self._lock = threading.Lock()
         # Wakes the idle worker (an item queued, a close) and close() (a spill
         # the worker claimed is settled). Both share the one lock.
@@ -176,6 +190,7 @@ class DeliveryQueue(Generic[ItemT]):
         self._abandoned = False
         self._in_flight = 0
         self._claim: Optional[_Claim[ItemT]] = None
+        self._last_delivered_ok = False
         self.enqueued = 0
         self.delivered = 0
         self.dropped_full = 0
@@ -213,49 +228,108 @@ class DeliveryQueue(Generic[ItemT]):
 
     # -- worker side --------------------------------------------------------
 
+    def _item_weight(self, item: ItemT) -> int:
+        try:
+            return max(1, len(item))  # type: ignore[arg-type]
+        except TypeError:
+            return 1
+
+    def _item_bytes(self, item: ItemT) -> int:
+        if self._item_size is None:
+            return 0
+        try:
+            return max(0, int(self._item_size(item)))
+        except Exception:  # noqa: BLE001 - conservative fallback avoids over-merging
+            return self._max_coalesce_bytes
+
     def _consume(self) -> None:
         while True:
-            # Take an item and claim it in one step under the lock, so close()
-            # either takes it over or never sees it leave the queue.
+            # Take an item (plus any already-queued compatible items when
+            # coalescing is enabled) and claim them in one step under the lock,
+            # so close() either takes them over or never sees them leave.
             with self._lock:
                 if self._abandoned:
                     return
-                try:
-                    item = self._queue.get_nowait()
-                except queue.Empty:
-                    # Drain what is already queued before honoring the stop request.
-                    if self._closed:
-                        return
-                    self._wakeup.wait(_CONSUMER_POLL_SECONDS)
-                    continue
-                claim: _Claim[ItemT] = _Claim(item)
+                if self._pending_next is not None:
+                    first = self._pending_next
+                    self._pending_next = None
+                    from_queue = 1  # still needs task_done on self._queue
+                else:
+                    try:
+                        first = self._queue.get_nowait()
+                    except queue.Empty:
+                        # Drain what is already queued before honoring the stop request.
+                        if self._closed:
+                            return
+                        self._wakeup.wait()
+                        continue
+                    from_queue = 1
+                items: list[ItemT] = [first]
+                if (
+                    self._coalesce is not None
+                    and self._max_coalesce_events > 1
+                    and self._last_delivered_ok
+                ):
+                    first_answered = _answered_item(first)
+                    weight = self._item_weight(first)
+                    total_bytes = self._item_bytes(first)
+                    while (
+                        weight < self._max_coalesce_events
+                        and total_bytes < self._max_coalesce_bytes
+                    ):
+                        try:
+                            nxt = self._queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        nxt_weight = self._item_weight(nxt)
+                        nxt_bytes = self._item_bytes(nxt)
+                        if (
+                            _answered_item(nxt) == first_answered
+                            and weight + nxt_weight <= self._max_coalesce_events
+                            and total_bytes + nxt_bytes <= self._max_coalesce_bytes
+                        ):
+                            items.append(nxt)
+                            from_queue += 1
+                            weight += nxt_weight
+                            total_bytes += nxt_bytes
+                        else:
+                            self._pending_next = nxt
+                            break
+                claim: _Claim[ItemT] = _Claim(items)
                 self._claim = claim
-                self._in_flight += 1
-            outcome = "error"
+                self._in_flight += len(items)
+            delivered_n = 0
+            spilled_n = 0
+            error_n = len(items)
             try:
-                outcome = self._attempt(claim)
+                delivered_n, spilled_n, error_n = self._attempt(claim)
             finally:
                 with self._lock:
-                    # An item close() took over is counted there, not here.
+                    # Items close() took over are counted there, not here.
                     if claim.state != _TAKEN:
                         claim.state = _SETTLED
                         if self._claim is claim:
                             self._claim = None
-                        self._in_flight -= 1
-                        if outcome == "delivered":
-                            self.delivered += 1
-                        elif outcome == "spilled":
-                            self.spilled += 1
-                        else:
-                            self.dropped_error += 1
+                        self._in_flight -= len(claim.items)
+                        self.delivered += delivered_n
+                        self.spilled += spilled_n
+                        self.dropped_error += error_n
+                        self._last_delivered_ok = delivered_n > 0 and spilled_n == 0 and error_n == 0
                         self._settled.notify_all()
-                self._queue.task_done()
+                for _ in range(from_queue):
+                    self._queue.task_done()
 
-    def _attempt(self, claim: _Claim[ItemT]) -> str:
-        """Deliver the claimed item: ``delivered``, ``spilled`` or ``error``."""
+    def _attempt(self, claim: _Claim[ItemT]) -> tuple[int, int, int]:
+        """Deliver claimed item(s); returns ``(delivered, spilled, error)``."""
+        count = len(claim.items)
+        payload = (
+            claim.items[0]
+            if count == 1 or self._coalesce is None
+            else self._coalesce(claim.items)
+        )
         try:
-            self._deliver(claim.item)
-            return "delivered"
+            self._deliver(payload)
+            return (count, 0, 0)
         except DeliveryUnreachable as error:
             if self._spill is not None:
                 with self._lock:
@@ -264,13 +338,50 @@ class DeliveryQueue(Generic[ItemT]):
                     mine = claim.state == _DELIVERING and not claim.answered
                     if mine:
                         claim.state = _SPILLING
-                if mine and self._spill_items([claim.item])[0]:
-                    return "spilled"
+                if mine:
+                    written = self._spill_items(claim.items)
+                    spilled_n = sum(written)
+                    if spilled_n == count:
+                        return (0, spilled_n, 0)
+                    if spilled_n > 0:
+                        self._diagnose(f"proxy: telemetry delivery failed: {error}")
+                        return (0, spilled_n, count - spilled_n)
             self._diagnose(f"proxy: telemetry delivery failed: {error}")
-            return "error"
+            return (0, 0, count)
         except Exception as error:  # noqa: BLE001 - a failure must not kill the worker
+            if count > 1:
+                # A coalesced POST may have failed due to combined size (413) or
+                # one bad sibling; isolate each original batch (deduped by event_id).
+                return self._deliver_individually(claim)
             self._diagnose(f"proxy: telemetry delivery failed: {error}")
-            return "error"
+            return (0, 0, count)
+
+    def _deliver_individually(self, claim: _Claim[ItemT]) -> tuple[int, int, int]:
+        delivered_n = 0
+        spilled_n = 0
+        error_n = 0
+        for item in claim.items:
+            with self._lock:
+                if claim.state == _TAKEN:
+                    break
+            try:
+                self._deliver(item)
+                delivered_n += 1
+            except DeliveryUnreachable as error:
+                spilled = False
+                if self._spill is not None:
+                    with self._lock:
+                        mine = claim.state == _DELIVERING and not claim.answered
+                    if mine and self._spill_items([item])[0]:
+                        spilled = True
+                        spilled_n += 1
+                if not spilled:
+                    self._diagnose(f"proxy: telemetry delivery failed: {error}")
+                    error_n += 1
+            except Exception as error:  # noqa: BLE001
+                self._diagnose(f"proxy: telemetry delivery failed: {error}")
+                error_n += 1
+        return (delivered_n, spilled_n, error_n)
 
     def mark_answered(self) -> None:
         """Record that the receiver answered for the item being delivered.
@@ -358,11 +469,21 @@ class DeliveryQueue(Generic[ItemT]):
                 elif claim.state == _DELIVERING:
                     claim.state = _TAKEN
                     self._claim = None
-                    self._in_flight -= 1
+                    self._in_flight -= len(claim.items)
                     if claim.answered:
+                        answered += len(claim.items)
+                    else:
+                        left.extend(claim.items)
+            if self._pending_next is not None:
+                item = self._pending_next
+                self._pending_next = None
+                drained += 1
+                if self._spill is not None:
+                    if _answered_item(item):
                         answered += 1
                     else:
-                        left.append(claim.item)
+                        left.append(item)
+                self._queue.task_done()
             while True:
                 try:
                     item = self._queue.get_nowait()
@@ -405,6 +526,7 @@ class DeliveryQueue(Generic[ItemT]):
             dropped_shutdown = self.dropped_shutdown
             spilled = self.spilled
             in_flight = self._in_flight
+            pending_next = 1 if self._pending_next is not None else 0
             closed = self._closed
         dropped = dropped_full + dropped_error + dropped_shutdown
         snapshot = {
@@ -415,7 +537,7 @@ class DeliveryQueue(Generic[ItemT]):
             "dropped_error": dropped_error,
             "dropped_shutdown": dropped_shutdown,
             "dropped": dropped,
-            "pending": self._queue.qsize() + in_flight,
+            "pending": self._queue.qsize() + pending_next + in_flight,
             "closed": closed,
             "worker_alive": self._thread.is_alive(),
             # Spilled items are recoverable, not lost: they never make it unhealthy.

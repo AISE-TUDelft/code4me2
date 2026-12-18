@@ -217,10 +217,11 @@ class ManagedRuntimeInstaller(
             val bundled = if (requirePublicRelease) null else
                 runCatching { selectArtifact() }.getOrNull()?.takeIf { it.sha256.equals(artifact.sha256, ignoreCase = true) }
             val input = bundled?.let { resourceLoader("/${it.archive}") }
-            if (input != null) input.use { copyArchive(it, temporary, artifact, progress, isCurrent) }
-            else downloadArchive(artifact, temporary, progress, isCurrent)
+            val computedDigest =
+                if (input != null) input.use { copyArchive(it, temporary, artifact, progress, isCurrent) }
+                else downloadArchive(artifact, temporary, progress, isCurrent)
             require(artifact.size == 0L || Files.size(temporary) == artifact.size) { "The agent archive size does not match the study release." }
-            require(Files.newInputStream(temporary).use(::sha256) == artifact.sha256.lowercase()) { "The agent archive failed checksum verification." }
+            require(computedDigest == artifact.sha256.lowercase()) { "The agent archive failed checksum verification." }
             LockedFileRetry.run { Files.move(temporary, archive, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE) }
             return archive
         } finally {
@@ -256,7 +257,7 @@ class ManagedRuntimeInstaller(
         return url
     }
 
-    private fun downloadArchive(artifact: RuntimeArtifact, destination: Path, progress: (Long, Long) -> Unit, isCurrent: () -> Boolean) {
+    private fun downloadArchive(artifact: RuntimeArtifact, destination: Path, progress: (Long, Long) -> Unit, isCurrent: () -> Boolean): String {
         var url = publicReleaseUrl(artifact)
         repeat(6) {
             if (!isCurrent()) throw CancellationException("Agent preparation cancelled.")
@@ -269,18 +270,19 @@ class ManagedRuntimeInstaller(
                     if (response.code == 429 || response.code >= 500) throw java.io.IOException("Agent download failed (HTTP ${response.code}). Please retry.")
                     require(response.isSuccessful) { "Agent download failed (HTTP ${response.code}). Choose Retry to try again." }
                     val body = response.body ?: error("The agent download is empty.")
-                    body.byteStream().use { copyArchive(it, destination, artifact, progress, isCurrent) }
-                    return
+                    return body.byteStream().use { copyArchive(it, destination, artifact, progress, isCurrent) }
                 }
             }
         }
         error("Too many agent download redirects.")
     }
 
-    private fun copyArchive(input: InputStream, destination: Path, artifact: RuntimeArtifact, progress: (Long, Long) -> Unit, isCurrent: () -> Boolean) {
+    private fun copyArchive(input: InputStream, destination: Path, artifact: RuntimeArtifact, progress: (Long, Long) -> Unit, isCurrent: () -> Boolean): String {
+        val digest = MessageDigest.getInstance("SHA-256")
         Files.newOutputStream(destination).use { output ->
-            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            val buffer = ByteArray(65_536)
             var written = 0L
+            var lastReported = 0L
             while (true) {
                 if (!isCurrent()) throw CancellationException("Agent preparation cancelled.")
                 val read = input.read(buffer)
@@ -288,9 +290,15 @@ class ManagedRuntimeInstaller(
                 written += read
                 require(written <= MAX_ARCHIVE_BYTES && (artifact.size == 0L || written <= artifact.size)) { "The agent archive exceeds its declared size." }
                 output.write(buffer, 0, read)
-                progress(written, artifact.size)
+                digest.update(buffer, 0, read)
+                if (written - lastReported >= 262_144L || written == artifact.size) {
+                    progress(written, artifact.size)
+                    lastReported = written
+                }
             }
+            if (written > lastReported) progress(written, artifact.size)
         }
+        return toHex(digest.digest())
     }
 
     internal fun selectArtifact(): RuntimeArtifact? {
@@ -331,25 +339,44 @@ class ManagedRuntimeInstaller(
     }
 
     private fun isValidInstall(destination: Path, artifact: RuntimeArtifact, checksum: String, archive: Path): Boolean = runCatching {
-        if (!Files.isDirectory(destination) || Files.readString(destination.resolve(INSTALL_MARKER)).trim() != checksum) return false
+        val marker = destination.resolve(INSTALL_MARKER)
+        if (!Files.isDirectory(destination) || Files.readString(marker).trim() != checksum) return false
         if (!Files.isExecutable(destination.resolve(artifact.executable))) return false
-        if (Files.walk(destination).use { paths -> paths.anyMatch(Files::isSymbolicLink) }) return false
+        // Single directory walk checks for symlinks and collects all installed files.
+        val installedFiles = HashSet<Path>()
+        var sawSymlink = false
+        Files.walk(destination).use { paths ->
+            val iterator = paths.iterator()
+            while (iterator.hasNext()) {
+                val p = iterator.next()
+                if (Files.isSymbolicLink(p)) {
+                    sawSymlink = true
+                    break
+                }
+                if (!Files.isDirectory(p) && p != marker) {
+                    installedFiles.add(p)
+                }
+            }
+        }
+        if (sawSymlink) return false
         ZipFile(archive.toFile()).use { zip ->
             val entries = zip.entries().asSequence().filterNot { it.isDirectory }.toList()
+            if (entries.size != installedFiles.size) return false
             val executableEntry = entries.firstOrNull { it.name == artifact.executable }
                 ?: entries.filter { it.name.endsWith("/${artifact.executable}") && Path.of(it.name).nameCount <= 3 }.singleOrNull()
                 ?: return false
             val prefix = executableEntry.name.removeSuffix(artifact.executable)
-            val expected = entries.map { entry ->
+            val expected = HashSet<Path>(entries.size)
+            val buffer = ByteArray(65_536)
+            for (entry in entries) {
                 val relative = if (prefix.isNotEmpty() && entry.name.startsWith(prefix)) entry.name.removePrefix(prefix) else entry.name
                 val file = destination.resolve(relative).normalize()
-                if (!file.startsWith(destination) || Files.isSymbolicLink(file) || !Files.isRegularFile(file) ||
-                    zip.getInputStream(entry).use(::sha256) != Files.newInputStream(file).use(::sha256)) return false
-                file
-            }.toSet()
-            Files.walk(destination).use { files ->
-                expected.size == entries.size && files.filter { !Files.isDirectory(it) && it != destination.resolve(INSTALL_MARKER) }.toList().toSet() == expected
+                if (!file.startsWith(destination) || file !in installedFiles || !Files.isRegularFile(file)) return false
+                if (entry.size >= 0L && Files.size(file) != entry.size) return false
+                if (zip.getInputStream(entry).use { sha256(it, buffer) } != Files.newInputStream(file).use { sha256(it, buffer) }) return false
+                expected.add(file)
             }
+            expected.size == installedFiles.size
         }
     }.getOrDefault(false)
 
@@ -481,15 +508,25 @@ class ManagedRuntimeInstaller(
                 "target=${runCatching { Files.readSymbolicLink(path)?.toString() }.getOrNull()}"
         }.getOrElse { "unreadable: ${it::class.simpleName}: ${it.message?.take(120)}" }
 
-    private fun sha256(input: InputStream): String {
+    private fun sha256(input: InputStream, buffer: ByteArray = ByteArray(65_536)): String {
         val digest = MessageDigest.getInstance("SHA-256")
-        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
         while (true) {
             val read = input.read(buffer)
             if (read < 0) break
             digest.update(buffer, 0, read)
         }
-        return digest.digest().joinToString("") { "%02x".format(it) }
+        return toHex(digest.digest())
+    }
+
+    private fun toHex(bytes: ByteArray): String {
+        val hex = "0123456789abcdef"
+        val out = CharArray(bytes.size * 2)
+        for (i in bytes.indices) {
+            val v = bytes[i].toInt() and 0xFF
+            out[i * 2] = hex[v ushr 4]
+            out[i * 2 + 1] = hex[v and 0x0F]
+        }
+        return String(out)
     }
 
     companion object {

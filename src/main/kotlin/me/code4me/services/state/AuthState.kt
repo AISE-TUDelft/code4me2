@@ -15,8 +15,6 @@ import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.openapi.project.ProjectManager
 import me.code4me.api.generated.infrastructure.ClientException
 import me.code4me.research.spool.RestorableQuarantines
-import me.code4me.services.project.getProjectChatService
-import me.code4me.services.project.getProjectMultiFileContextService
 import me.code4me.services.state.AuthState.Companion.getAuthToken
 import java.beans.PropertyChangeListener
 import java.beans.PropertyChangeSupport
@@ -604,46 +602,10 @@ class AuthSettings internal constructor(
             if (oldToken != null || oldName != null || oldEmail != null) {
                 runCatching(persistRemoval).onFailure { LOG.warn("Could not request a save of the removed sign-in data", it) }
             }
-            ProjectManager.getInstance().openProjects.forEach { project ->
-                try {
-                    getProjectMultiFileContextService(project).clearCache()
-                    LOG.info("Cleared context cache for project: ${project.name}")
-
-                    val chatService = getProjectChatService(project)
-                    chatService.clearAllChatsAndMemory()
-                    LOG.info("Cleared all chat sessions (memory + disk) for project: ${project.name}")
-                } catch (e: Exception) {
-                    LOG.warn("Failed to fully clear chat data for project: ${project.name}", e)
-                }
-            }
-            val logoutGeneration = tokenGeneration
-            ApplicationManager.getApplication().invokeLater {
-                ProjectManager.getInstance().openProjects.forEach { project ->
-                    val toolWindow =
-                        com.intellij.openapi.wm.ToolWindowManager.getInstance(project)
-                            .getToolWindow("Code4Me")
-
-                    toolWindow?.contentManager?.contents?.forEach { content ->
-                        val component = content.component
-                        if (component is me.code4me.chatWindow.components.ChatPanel) {
-                            component.resetAllChatsAfterLogout(logoutGeneration)
-                        }
-                    }
-                }
-            }
 
             LOG.info("User authentication data cleared successfully")
         } catch (e: Exception) {
             LOG.error("Failed to clear user data completely", e)
-        }
-        // Clear multi-file context cache for all open projects upon user logout
-        ProjectManager.getInstance().openProjects.forEach { project ->
-            try {
-                getProjectMultiFileContextService(project).clearCache()
-                LOG.info("Cleared context cache for project: ${project.name}")
-            } catch (e: Exception) {
-                LOG.warn("Failed to clear context cache for project: ${project.name}", e)
-            }
         }
     }
 

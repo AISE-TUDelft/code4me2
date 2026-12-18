@@ -137,10 +137,10 @@ class ResearchSpoolIpcServer(
 
     private val server: HttpServer = HttpServer.create(InetSocketAddress(bindAddress, 0), 0)
 
-    // Daemon request threads: a leaked (never closed) server must never keep a
-    // host JVM alive, and teardown must be able to release the socket promptly.
+    // Bounded daemon pool: a leaked server never keeps the JVM alive and a burst
+    // of proxy POSTs cannot spawn unbounded OS threads.
     private val executor: ExecutorService =
-        Executors.newCachedThreadPool { runnable ->
+        Executors.newFixedThreadPool(4) { runnable ->
             Thread(runnable, THREAD_NAME).apply { isDaemon = true }
         }
 
@@ -269,6 +269,27 @@ class ResearchSpoolIpcServer(
     )
 
     private fun appendAll(events: List<CanonicalEvent>): AppendOutcome {
+        if (events.isEmpty()) return AppendOutcome(emptyList(), emptyList(), emptyList())
+        // Fast path: atomically deduplicate and write the entire batch with one
+        // disk write + one fsync instead of up to 500 separate opens and fsyncs.
+        try {
+            val (accepted, duplicate) = spool.appendUniqueBatch(events)
+            for (event in events) notifyAppended(event)
+            return AppendOutcome(accepted, duplicate, emptyList())
+        } catch (_: Exception) {
+            // If write succeeded but fsync failed, require an explicit fsync
+            // barrier before trusting existingEventIds so unsynchronized page
+            // cache records are never falsely acknowledged as durable duplicates.
+            try {
+                spool.syncSpoolFile()
+            } catch (_: Exception) {
+                return AppendOutcome(
+                    accepted = emptyList(),
+                    duplicate = emptyList(),
+                    rejected = events.map { linkedMapOf("event_id" to it.eventId, "reason" to "append_failed") },
+                )
+            }
+        }
         val existing = spool.existingEventIds(events.map { it.eventId })
         val accepted = ArrayList<String>()
         val duplicate = ArrayList<String>()
