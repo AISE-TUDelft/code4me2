@@ -109,6 +109,26 @@ class EndedStudyCleanupTest {
     }
 
     @Test
+    fun `a claim and a release mark the notice record modified, so the platform saves it`() {
+        val notices = EndedStudyNotices()
+        val start = notices.state.modificationCount
+
+        assertTrue(notices.claim("enrollment-1"))
+        val claimed = notices.state.modificationCount
+        assertTrue(claimed > start, "an in-place change of the set must still be saved")
+
+        assertFalse(notices.claim("enrollment-1"))
+        assertEquals(claimed, notices.state.modificationCount, "a repeated claim changes nothing")
+
+        notices.release("enrollment-1")
+        val released = notices.state.modificationCount
+        assertTrue(released > claimed)
+        notices.release("enrollment-1")
+        assertEquals(released, notices.state.modificationCount, "releasing what is not claimed changes nothing")
+        assertTrue(notices.claim("enrollment-1"), "a released claim can be claimed again")
+    }
+
+    @Test
     fun `the notice record stays on this machine`() {
         val storage = EndedStudyNotices::class.java.getAnnotation(State::class.java).storages.single()
 

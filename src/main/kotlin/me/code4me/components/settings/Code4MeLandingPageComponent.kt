@@ -116,10 +116,10 @@ class LandingPageComponent {
                 runCatching {
                     me.code4me.services.agent.getParticipantAgentSetupService().currentStatus()
                 }.getOrNull()
-            show(
+            val steps =
                 if (status == null) "Sign in  →  Check server  →  Prepare agent  →  Ready: unavailable."
-                else "Sign in  →  Check server  →  Prepare agent  →  Ready: ${status.message}",
-            )
+                else "Sign in  →  Check server  →  Prepare agent  →  Ready: ${status.message}"
+            show(researchLossNotice()?.let { "$steps\n$it" } ?: steps)
         }
         return JPanel(BorderLayout()).apply {
             background = JBColor.background()
@@ -158,6 +158,23 @@ class LandingPageComponent {
             refresh()
         }
     }
+
+    /**
+     * The first open project's notice of research events lost on this computer
+     * ([me.code4me.research.status.ParticipantStatusPresentation.lossNotice]), or `null`. Only an
+     * already-created research service is asked (never constructed here); its state never reads
+     * the disk on this thread.
+     */
+    private fun researchLossNotice(): String? =
+        runCatching {
+            com.intellij.openapi.project.ProjectManager.getInstance().openProjects.asSequence()
+                .mapNotNull { project ->
+                    runCatching {
+                        project.getServiceIfCreated(me.code4me.research.session.ResearchSessionService::class.java)?.state()
+                    }.getOrNull()
+                }
+                .firstNotNullOfOrNull { me.code4me.research.status.ParticipantStatusPresentation.lossNotice(it) }
+        }.getOrNull()
 
     /**
      * Creates the header panel with the main title.

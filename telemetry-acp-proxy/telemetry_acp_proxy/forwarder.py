@@ -16,6 +16,11 @@ host stream instead and the chunk never reaches the agent. The intercepted chunk
 and the synthesized response both travel the normal telemetry path. With no
 interceptor configured the pump is exactly the original byte-preserving forward.
 
+An optional ``before_forward`` hook sees the frames a chunk completes before that
+chunk is written (outside every lock); it never changes the bytes. The proxy uses
+it to announce a study agent's ``fs/write_text_file`` to the IDE first
+(``write_intents``, decision 09).
+
 Closing semantics:
 
 * when the child closes its stdout, the host side is closed (EOF);
@@ -42,7 +47,7 @@ from typing import Any, BinaryIO, Callable, Optional
 from .framing import Frame, FrameReader
 from .observe import AcpDirection, Observer
 
-__all__ = ["AcpForwarder", "ForwardResult", "InterceptCallback"]
+__all__ = ["AcpForwarder", "BeforeForwardCallback", "ForwardResult", "InterceptCallback"]
 
 DEFAULT_BUFFER_SIZE = 64 * 1024
 SELF_EXIT_GRACE_SECONDS = 5.0
@@ -66,6 +71,13 @@ DeliveryCallback = Callable[[AcpDirection, bytes], Any]
 #: the byte-preserving forward exactly as before. Must be cheap and must not
 #: block: it runs on the forwarding pump thread.
 InterceptCallback = Callable[[AcpDirection, bytes, list[Frame], int], Optional[bytes]]
+#: Optional hook that sees the frames a chunk completes *before* the chunk is
+#: written to the other side (decision 09: a study agent's ``fs/write_text_file``
+#: is announced to the IDE before the host can apply it). It runs on the pump
+#: thread outside every lock, may wait (the write-intent tracker bounds itself to
+#: one second) and never changes the bytes; an exception is reported and the
+#: chunk is forwarded regardless.
+BeforeForwardCallback = Callable[[AcpDirection, list[Frame]], None]
 
 
 def read_available(stream: BinaryIO, size: int) -> bytes:
@@ -146,12 +158,14 @@ class AcpForwarder:
         buffer_size: int = DEFAULT_BUFFER_SIZE,
         on_frame: Optional[FrameCallback] = None,
         intercept: Optional[InterceptCallback] = None,
+        before_forward: Optional[BeforeForwardCallback] = None,
     ) -> None:
         self.observer = observer
         self.delivery: DeliveryCallback = delivery or observer.observe
         self.buffer_size = buffer_size
         self.on_frame = on_frame
         self.intercept = intercept
+        self.before_forward = before_forward
         self._diagnostics = diagnostics or (lambda message: print(message, file=sys.stderr))
 
     def _emit(self, message: str) -> None:
@@ -273,6 +287,13 @@ class AcpForwarder:
                         if self.on_frame is not None:
                             with observation_guard:
                                 self.on_frame(direction, chunk, frames)
+                    if frames and self.before_forward is not None:
+                        # Outside every lock, before this chunk (which completes the
+                        # frames) reaches the other side; the bytes are not touched.
+                        try:
+                            self.before_forward(direction, frames)
+                        except Exception as error:  # noqa: BLE001 - never stop forwarding
+                            self._emit(f"proxy: before-forward hook failed: {type(error).__name__}")
                     if self.intercept is not None:
                         replacement = self.intercept(
                             direction, chunk, frames, reader.buffered_bytes

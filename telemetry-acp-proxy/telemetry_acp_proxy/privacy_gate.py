@@ -43,6 +43,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "AGENT_CRASHED_KIND",
+    "DROPPED_TELEMETRY_COUNT_KEY",
     "PROXY_ERROR_KIND",
     "PROXY_LIFECYCLE_NORMALIZER_VERSION",
     "PROXY_PARSE_FAILED_KIND",
@@ -65,6 +66,9 @@ AGENT_CRASHED_KIND = "system_agent_crashed"
 
 #: Failure kind for a proxy-side lifecycle/config error.
 PROXY_ERROR_KIND = "system_proxy_error"
+
+#: The chat end report's count of telemetry the proxy lost locally (only when > 0).
+DROPPED_TELEMETRY_COUNT_KEY = "dropped_telemetry_count"
 
 
 def _failure_coverage(reason: str) -> Coverage:
@@ -203,6 +207,7 @@ def interaction_ended_event(
     event_id: Optional[UUID] = None,
     emitter_sequence: Optional[int] = None,
     allocator: Optional[SequenceAllocator] = None,
+    dropped_telemetry_count: int = 0,
 ) -> CanonicalEventV1:
     """Build the metadata-only ``interaction.completed`` that ends a chat's process.
 
@@ -211,12 +216,19 @@ def interaction_ended_event(
     marks a chat end: a user interrupt (``session/cancel``) has no lifecycle
     state, so this event never counts as a cancel. ``allocator`` shares the
     process's per-emitter sequence counter, like the other lifecycle builders.
+
+    ``dropped_telemetry_count`` is the telemetry this proxy lost locally up to
+    this report (its ``dropped`` status counter); only a positive count is
+    sent. A numeric ``*_count`` key is SYSTEM metadata to the privacy
+    classifier on both sides, so it survives a metadata-only study.
     """
     if end_reason not in PROXY_END_REASONS:
         raise ValueError(f"unknown chat end reason: {end_reason!r}")
-    payload = {END_REASON_KEY: end_reason}
+    payload: dict = {END_REASON_KEY: end_reason}
     if session_id is not None:
         payload[SESSION_ID_KEY] = session_id
+    if isinstance(dropped_telemetry_count, int) and dropped_telemetry_count > 0:
+        payload[DROPPED_TELEMETRY_COUNT_KEY] = dropped_telemetry_count
     return EventBuilder(allocator).build(
         emitter_id=emitter_id,
         event_type=CanonicalEventType.INTERACTION_COMPLETED,

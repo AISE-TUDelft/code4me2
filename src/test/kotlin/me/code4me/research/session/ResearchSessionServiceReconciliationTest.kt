@@ -346,6 +346,76 @@ class ResearchSessionServiceReconciliationTest {
             Files.writeString(directory.resolve("spool.log"), "{\"event_id\":\"evt-1\"}\n")
         }
 
+    // Issue 28 item 2: the project's enrollment hint decides whether someone whose login expired is shown as a
+    // participant. It is forgotten whenever this computer's tie to the study ends: a deliberate sign-out (and a
+    // server switch or an account deletion, which sign out), an opt-out with erase, a server switch noticed at the
+    // next reconciliation, a confirmed revocation. A login that is only marked expired never reaches this service.
+
+    @Test
+    fun `a deliberate sign-out forgets the project's enrollment hint`() {
+        val settings = ResearchEnrollmentSettings().also { it.setEnrollmentId("enrollment-1") }
+        val service = service(EnrollmentDiscovery.Unavailable("offline"), mock(), settings)
+        service.manager()
+
+        service.onLogout()
+
+        assertNull(settings.enrollmentId())
+    }
+
+    @Test
+    fun `a sign-in that replaced the login keeps the hint for its own reconciliation`() {
+        val settings = ResearchEnrollmentSettings().also { it.setEnrollmentId("enrollment-1") }
+        val service = service(EnrollmentDiscovery.Unavailable("offline"), mock(), settings)
+        service.manager()
+
+        service.onLogout(restoreGeneration = 2L)
+
+        assertEquals("enrollment-1", settings.enrollmentId())
+    }
+
+    @Test
+    fun `an opt-out with erase forgets the hint`() {
+        val settings = ResearchEnrollmentSettings().also { it.setEnrollmentId("enrollment-1") }
+        val service = service(EnrollmentDiscovery.Unavailable("offline"), mock(), settings)
+        service.manager()
+
+        service.onErase()
+
+        assertNull(settings.enrollmentId())
+    }
+
+    @Test
+    fun `a server switch noticed at the next reconciliation forgets the hint`() {
+        val settings = ResearchEnrollmentSettings().also { it.setEnrollmentId("enrollment-1") }
+        val server = java.util.concurrent.atomic.AtomicReference("https://a.example")
+        val service =
+            ResearchSessionService(
+                project,
+                discoveryOverride = { EnrollmentDiscovery.Unavailable("offline") },
+                managerFactoryOverride = { mock() },
+                enrollmentSettingsOverride = settings,
+                baseUrlOverride = { server.get() },
+            )
+        service.manager()
+        server.set("https://b.example")
+
+        service.reconcileFromServer()
+
+        assertNull(settings.enrollmentId(), "the hint of the old server's enrollment stayed")
+    }
+
+    @Test
+    fun `a confirmed revocation forgets the hint of the revoked enrollment only`() {
+        val settings = ResearchEnrollmentSettings().also { it.setEnrollmentId("enrollment-1") }
+        val service = service(EnrollmentDiscovery.Unavailable("offline"), mock(), settings)
+
+        service.enrollmentRevoked("enrollment-2")
+        assertEquals("enrollment-1", settings.enrollmentId(), "another enrollment's revocation")
+
+        service.enrollmentRevoked("enrollment-1")
+        assertNull(settings.enrollmentId())
+    }
+
     private fun service(
         discovery: EnrollmentDiscovery,
         manager: ResearchSessionManager,

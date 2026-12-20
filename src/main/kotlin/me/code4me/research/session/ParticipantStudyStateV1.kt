@@ -202,10 +202,12 @@ enum class StudyBlockReason(val value: String) {
  * @property manifestDigest canonical manifest digest, when a manifest is held.
  * @property blockReason typed reason collection/launch is blocked.
  * @property deliveryState participant-safe spool-uploader posture (Gap 3).
- * @property droppedTelemetryCount locally dropped proxy telemetry events as
- * reported by the proxy's content-free status document, or `null` when unknown.
+ * @property droppedTelemetryCount research events lost on this computer: what the
+ * chats' proxies dropped (their content-free status documents) plus the IDE events
+ * the spool could not store (`ide.json` beside them), or `null` when unknown.
  * Absence of a measurement is never a zero: the surface must not claim full
- * coverage it cannot prove.
+ * coverage it cannot prove. A positive count is shown in the status bar tooltip
+ * and the Settings status ([me.code4me.research.status.ParticipantStatusPresentation.lossNotice]).
  * @property discardedEventCount spooled events the uploader discarded after a
  * permanent server rejection (for example a tail that missed its ended
  * session's grace window), cumulative for the live uploader, or `null` when no

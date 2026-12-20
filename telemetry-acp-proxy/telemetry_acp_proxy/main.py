@@ -45,7 +45,10 @@ shutdown: canonical JSON of the delivery counters (``dropped`` and friends),
 never a payload, event id, path, or capability. The path resolves from
 ``--status-file``, then ``CODE4ME_RESEARCH_STATUS_FILE`` in the entry
 environment. Writing is best effort: a failure is logged and never changes the
-exit code, and with no path configured nothing is written.
+exit code, and with no path configured nothing is written. Every chat of a
+window shares the path, so each proxy writes its own counters to its own
+document in ``<status-file>.d/`` (the plugin sums them) and the shared document
+is their sum, written at startup and shutdown (``StatusReporter``).
 
 ``--spill-dir`` (or ``CODE4ME_RESEARCH_SPILL_DIR`` in the entry environment; the
 flag wins) names a plugin-owned directory inside the plugin's spool directory.
@@ -67,6 +70,17 @@ counted the same way. After an IDE crash the file is still there, so spilling
 goes on. Spilled delivery units are
 counted as ``spilled`` (status document and the final delivery line), never as
 dropped. Without the option nothing changes.
+
+With a loopback ``http(s)`` spool endpoint, every agent->host
+``fs/write_text_file`` is announced to the IDE before it is forwarded
+(``write_intents``, decision 09: ``POST /write-intent`` on the spool's server,
+same capability), so the IDE marks the change as this run's and chat's. A write
+waits at most one second for that notice and is forwarded regardless; the host's
+answer ends the notice. Once the chat wrote a file, ``write_intents_count`` and
+``write_intents_failed_count`` (writes forwarded without an acknowledged notice,
+which the IDE marks ``unknown``) are in its status document and in a final
+``write intents`` line. The path is never in a diagnostic, a status document or
+an event.
 
 When the proxy stops it reports how its chat's process ended: one
 ``interaction.completed`` with lifecycle ``completed`` whose ``end_reason`` says
@@ -113,10 +127,12 @@ place.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 from dataclasses import dataclass
 import re
 import os
+import shutil
 import signal
 import sys
 import tempfile
@@ -174,8 +190,10 @@ from .spool_client import (  # noqa: E402
     LocalSpoolClient,
     SpoolSendResult,
     generate_emitter_id,
+    write_intent_endpoint,
 )
 from .spill import SPILL_DIR_ENV_VAR, SpillWriter, resolve_spill_dir  # noqa: E402
+from .write_intents import WriteIntentTracker  # noqa: E402
 
 EXIT_OK = 0
 EXIT_USAGE = 2
@@ -235,6 +253,9 @@ __all__ = [
     "resolve_status_file",
     "run_proxy",
     "write_status_document",
+    "StatusReporter",
+    "STATUS_SIDECAR_SUFFIX",
+    "status_sidecar_directory",
 ]
 
 
@@ -635,27 +656,6 @@ def _carried_drop_counters(status_file: Optional[str]) -> dict[str, int]:
     return carried
 
 
-def _coalesce_delivery_batches(batches: Sequence[DeliveryBatch]) -> DeliveryBatch:
-    """Merge already-queued batches into one local-spool HTTP POST."""
-    first = batches[0]
-    return DeliveryBatch(
-        events=tuple(event for batch in batches for event in batch.events),
-        direction=first.direction,
-        session_id=first.session_id,
-        priority=any(batch.priority for batch in batches),
-        answered=first.answered,
-    )
-
-
-def _delivery_batch_bytes(batch: DeliveryBatch) -> int:
-    """Serialized JSON byte size of ``batch`` for enforcing IPC body limits."""
-    total = 64  # envelope overhead
-    for event in batch.events:
-        body = event.to_dict() if hasattr(event, "to_dict") else event
-        total += len(json.dumps(body, separators=(",", ":")).encode("utf-8")) + 1
-    return total
-
-
 def _compose_interceptors(interceptors: Sequence[InterceptCallback]) -> InterceptCallback:
     """Run every interceptor on each chunk; the first replacement wins.
 
@@ -740,6 +740,355 @@ def write_status_document(
                 os.unlink(temporary)
             except OSError:
                 pass
+
+
+#: The per-proxy status documents of one ``--status-file`` live in a directory
+#: named after it plus this suffix (``telemetry-status-<key>.json.d``).
+STATUS_SIDECAR_SUFFIX = ".d"
+
+#: The loss counters of a status document written before per-proxy documents
+#: existed, kept once as their own document.
+_LEGACY_STATUS_SIDECAR = "legacy.json"
+
+#: The counters the shared document sums over every proxy's document.
+_SUMMED_STATUS_COUNTERS = (
+    "enqueued",
+    "delivered",
+    "dropped_full",
+    "dropped_error",
+    "dropped_shutdown",
+    "spilled",
+    "write_intents_count",
+    "write_intents_failed_count",
+)
+#: Summed only when this proxy reports them too: ``spilled`` with ``--spill-dir``,
+#: the write-intent counters once its chat wrote a file (decision 09).
+_OPTIONAL_STATUS_COUNTERS = ("spilled", "write_intents_count", "write_intents_failed_count")
+_LOSS_STATUS_COUNTERS = ("dropped_full", "dropped_error", "dropped_shutdown")
+#: The shared document never shows less of these than it already did.
+_MONOTONIC_STATUS_COUNTERS = _LOSS_STATUS_COUNTERS + ("spilled",)
+#: How long a publisher waits for a running holder of the lock before going on without it.
+_PUBLISH_LOCK_SECONDS = 2.0
+
+#: At most one write of a proxy's own status document per this many seconds while
+#: frames, drops and spills flow (startup, shutdown and the first loss excepted).
+_STATUS_WRITE_INTERVAL_SECONDS = 0.25
+
+#: Threads of this process that publish one status file take turns here first:
+#: an OS record lock does not exclude two threads of one process (issue 22).
+_PROCESS_LOCKS: dict[str, threading.Lock] = {}
+_PROCESS_LOCKS_GUARD = threading.Lock()
+
+#: Answers of a lock attempt that mean "this file system cannot lock here" (issue 24): the
+#: caller publishes at once without the lock. Every other error (another holder: EACCES,
+#: EAGAIN; a transient one: EMFILE, ENFILE, ESTALE, EIO, EINTR) counts as busy and is retried
+#: until the deadline.
+_LOCK_UNSUPPORTED_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "ENOLCK", None),
+        getattr(errno, "EOPNOTSUPP", None),
+        getattr(errno, "ENOTSUP", None),
+        getattr(errno, "ENOSYS", None),
+        getattr(errno, "EINVAL", None),
+        getattr(errno, "EBADF", None),
+    )
+    if code is not None
+)
+
+#: Opening the lock file failed for a moment (too many open files, a stale handle, a scanner).
+_OPEN_TRANSIENT_ERRNOS = frozenset(
+    code
+    for code in (
+        getattr(errno, "EMFILE", None),
+        getattr(errno, "ENFILE", None),
+        getattr(errno, "ESTALE", None),
+        getattr(errno, "EIO", None),
+        getattr(errno, "EINTR", None),
+        getattr(errno, "EAGAIN", None),
+    )
+    if code is not None
+)
+
+
+def _process_lock(path: str) -> threading.Lock:
+    # By the real path (issue 23): two paths to one file (a symlink, /var vs /private/var)
+    # must take turns, or the second descriptor's close drops the first one's POSIX lock.
+    key = os.path.normcase(os.path.realpath(path))
+    with _PROCESS_LOCKS_GUARD:
+        return _PROCESS_LOCKS.setdefault(key, threading.Lock())
+
+
+def _try_os_lock(descriptor: int) -> Optional[bool]:
+    """Take the exclusive lock on byte 0 without waiting: True held, False busy, None impossible."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)  # type: ignore[attr-defined]
+        else:
+            import fcntl
+
+            # fcntl() record lock (POSIX), the lock family Java's FileChannel.tryLock uses.
+            fcntl.lockf(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB, 1, 0, os.SEEK_SET)
+        return True
+    except OSError as error:
+        return None if error.errno in _LOCK_UNSUPPORTED_ERRNOS else False
+
+
+def _release_os_lock(descriptor: int) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)  # type: ignore[attr-defined]
+        else:
+            import fcntl
+
+            fcntl.lockf(descriptor, fcntl.LOCK_UN, 1, 0, os.SEEK_SET)
+    except OSError:
+        pass  # closing the descriptor releases it too
+
+
+@contextmanager
+def _exclusive_file(path: str, timeout: float):
+    """Hold the publish lock ``path``; yields whether it is held.
+
+    The lock is the operating system's: an exclusive byte-range lock on byte 0 of
+    ``path`` (``fcntl`` record lock on POSIX, ``LockFile`` on Windows), the same
+    lock the plugin's ``ProxyDeliveryStatus`` takes with
+    ``FileChannel.tryLock(0, 1, false)``. The system releases it when its holder
+    ends, however it ends, so a killed holder never blocks anyone and nothing is
+    ever taken over; the file itself stays (it is never deleted, and its content
+    means nothing). One held by a running process is waited for up to
+    ``timeout``, then the caller goes on without it (every publisher max-merges,
+    so no count is lost). Best effort: where the file system cannot lock, the
+    caller is not made to wait.
+    """
+    deadline = time.monotonic() + timeout
+    guard = _process_lock(path)
+    descriptor: Optional[int] = None
+    held = False
+    if guard.acquire(timeout=max(0.0, timeout)):
+        try:
+            while True:
+                if descriptor is None:
+                    try:
+                        descriptor = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0), 0o600)
+                    except OSError as error:
+                        # Windows: a scanner holding the file a moment; anywhere: a transient error.
+                        transient = (os.name == "nt" and isinstance(error, PermissionError)) or (
+                            error.errno in _OPEN_TRANSIENT_ERRNOS
+                        )
+                        if not transient or time.monotonic() >= deadline:
+                            break
+                        time.sleep(0.01)
+                        continue
+                state = _try_os_lock(descriptor)
+                if state is True:
+                    held = True
+                    break
+                if state is None or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.01)
+        finally:
+            if not held:
+                try:
+                    if descriptor is not None:
+                        os.close(descriptor)
+                        descriptor = None
+                finally:
+                    guard.release()
+    try:
+        yield held
+    finally:
+        if held and descriptor is not None:
+            try:
+                _release_os_lock(descriptor)
+                os.close(descriptor)
+            finally:
+                guard.release()
+
+
+def status_sidecar_directory(status_file: str) -> str:
+    """Where the per-proxy status documents of ``status_file`` live."""
+    return os.path.abspath(status_file) + STATUS_SIDECAR_SUFFIX
+
+
+def _counter(document: Mapping[str, Any], key: str) -> int:
+    value = document.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else 0
+
+
+class StatusReporter:
+    """Writes one proxy's delivery status so concurrent chats never erase each other's loss.
+
+    Every chat of a project window runs its own proxy with the same
+    ``--status-file``. Each proxy writes only its own counters, atomically, to
+    its own document ``<status-file>.d/<random hex>.json``; no proxy ever
+    rewrites another's. The plugin sums the ``dropped`` counters of those
+    documents. The shared ``--status-file`` keeps its exact format and is the
+    sum over all of them, rewritten at startup and at shutdown (``publish_sum``).
+
+    A document stays after its proxy ended, so a drop stays counted across later
+    chats and restarts; a proxy that ends without any loss (nothing dropped,
+    nothing spilled) removes its own document, which keeps the directory to the
+    chats that lost something. The first proxy to create the directory keeps
+    the loss counters of a shared document written before this scheme
+    (``legacy.json``). Best effort: no failure here changes the exit code; when
+    the directory cannot be created the proxy writes its own counters to the
+    shared document as before.
+    """
+
+    def __init__(
+        self,
+        status_file: str,
+        diagnostics: Callable[[str], None],
+        *,
+        instance: Optional[str] = None,
+    ) -> None:
+        self.status_file = os.path.abspath(status_file)
+        self.directory = status_sidecar_directory(status_file)
+        self.own_path = os.path.join(self.directory, f"{instance or os.urandom(16).hex()}.json")
+        self._diagnostics = diagnostics
+        # Writes come from the forwarding thread and the delivery worker; each
+        # loss counter written is at least the last one written (review M1).
+        self._write_lock = threading.Lock()
+        self._last_written: dict[str, int] = {}
+        self._ready = self._prepare()
+
+    def _prepare(self) -> bool:
+        try:
+            if not os.path.isdir(self.directory):
+                # The directory appears at once with the older document's loss inside
+                # (built aside, then renamed into place): a chat starting meanwhile never
+                # sees it without that loss, and a kill midway leaves no half state.
+                carried = _carried_drop_counters(self.status_file)
+                staging: Optional[str] = f"{self.directory}.{os.urandom(8).hex()}.tmp"
+                os.mkdir(staging, 0o700)
+                try:
+                    if carried:
+                        legacy = _zero_delivery_snapshot(spill="spilled" in carried)
+                        legacy.update(carried)
+                        legacy["dropped"] = sum(_counter(legacy, key) for key in _LOSS_STATUS_COUNTERS)
+                        legacy["healthy"] = legacy["dropped"] == 0
+                        write_status_document(
+                            os.path.join(staging, _LEGACY_STATUS_SIDECAR), legacy, self._diagnostics
+                        )
+                    try:
+                        os.rename(staging, self.directory)
+                        staging = None
+                    except OSError:
+                        if not os.path.isdir(self.directory):
+                            raise
+                        # Another chat created it first, with the same older loss.
+                finally:
+                    if staging is not None:
+                        shutil.rmtree(staging, ignore_errors=True)
+            return True
+        except Exception as error:
+            self._diagnostics(f"proxy: cannot prepare the per-chat status directory: {error}")
+            return False
+
+    def write(
+        self, document: Mapping[str, Any], *, publish_sum: bool, closing: bool = False
+    ) -> None:
+        """Write this proxy's ``document``; with ``publish_sum`` also the shared sum.
+
+        ``closing`` is the shutdown write: what is still in flight then (``pending``:
+        an item whose spill outlived the shutdown window) ends with the process, so
+        it is counted as dropped (and ``pending`` reads 0 from then on), and the
+        document stays. Otherwise ``pending`` is what the plugin counts as dropped
+        when the process ends without this write (a hard kill).
+
+        No loss counter (nor ``spilled``) is ever written lower than this reporter
+        wrote it before: a snapshot taken before a drop, or a later write that does
+        not know the shutdown count, cannot take a counted loss back.
+        """
+        document = dict(document)
+        with self._write_lock:
+            if closing and _counter(document, "pending"):
+                in_flight = _counter(document, "pending")
+                document["dropped_shutdown"] = _counter(document, "dropped_shutdown") + in_flight
+                document["pending"] = 0
+                self._diagnostics(
+                    f"proxy: {in_flight} telemetry item(s) still in flight at shutdown; counted as dropped"
+                )
+            for key in _MONOTONIC_STATUS_COUNTERS:
+                if key in document or key in self._last_written:
+                    document[key] = max(_counter(document, key), self._last_written.get(key, 0))
+            document["dropped"] = sum(_counter(document, key) for key in _LOSS_STATUS_COUNTERS)
+            document["healthy"] = document["dropped"] == 0
+            self._last_written = {
+                key: _counter(document, key) for key in _MONOTONIC_STATUS_COUNTERS if key in document
+            }
+            if not self._ready:
+                write_status_document(self.status_file, document, self._diagnostics)
+                return
+            # The plugin folds the documents of proxies that ended (by process id).
+            write_status_document(self.own_path, dict(document, pid=os.getpid()), self._diagnostics)
+            if publish_sum:
+                self._publish(document)
+            if closing and _counter(document, "dropped") == 0 and _counter(document, "spilled") == 0:
+                try:
+                    os.unlink(self.own_path)
+                except OSError:
+                    pass
+
+    def _publish(self, own: Mapping[str, Any]) -> None:
+        """Rewrite the shared document as the sum, never lower than it already says.
+
+        Publishers take turns (an OS lock on a file beside the document, which the
+        plugin's fold of ended proxies takes too, see ``_exclusive_file``; a running
+        holder is waited for up to ``_PUBLISH_LOCK_SECONDS``), and each loss
+        counter is at least what the document holds: a proxy that summed before
+        another's drop reached disk can no longer replace a larger sum with its
+        own. A drop that lands while publishing (also from a publisher that gave up
+        waiting for the lock) is picked up by a second round.
+        """
+        with _exclusive_file(self.status_file + ".lock", _PUBLISH_LOCK_SECONDS):
+            published: Optional[dict[str, Any]] = None
+            for _ in range(3):
+                total = self.summed(own)
+                for key, value in _carried_drop_counters(self.status_file).items():
+                    if key == "spilled" and key not in total:
+                        continue
+                    total[key] = max(_counter(total, key), value)
+                total["dropped"] = sum(_counter(total, key) for key in _LOSS_STATUS_COUNTERS)
+                total["healthy"] = total["dropped"] == 0
+                if published is not None and all(
+                    _counter(total, key) <= _counter(published, key) for key in _MONOTONIC_STATUS_COUNTERS
+                ):
+                    return
+                write_status_document(self.status_file, total, self._diagnostics)
+                published = total
+
+    def summed(self, own: Mapping[str, Any]) -> dict[str, Any]:
+        """``own`` with the counters of every other proxy's document added."""
+        total = dict(own)
+        try:
+            names = sorted(os.listdir(self.directory))
+        except OSError:
+            names = []
+        for name in names:
+            path = os.path.join(self.directory, name)
+            if not name.endswith(".json") or path == self.own_path:
+                continue
+            try:
+                other = json.loads(shared_files.read_text(path))
+            except Exception:
+                continue
+            if not isinstance(other, Mapping):
+                continue
+            for key in _SUMMED_STATUS_COUNTERS:
+                if key in _OPTIONAL_STATUS_COUNTERS and key not in total:
+                    continue  # only a proxy that reports the counter sums it
+                total[key] = _counter(total, key) + _counter(other, key)
+        total["dropped"] = sum(_counter(total, key) for key in _LOSS_STATUS_COUNTERS)
+        total["healthy"] = total["dropped"] == 0
+        return total
 
 
 def _capability_from_environment(
@@ -893,9 +1242,10 @@ def _deliver_queued_spilling(
 ) -> None:
     """The delivery queue's step with ``--spill-dir``.
 
-    Like :func:`_deliver_queued`, except that a send whose endpoint could not be
-    reached raises :class:`DeliveryUnreachable` (the queue spills the batch)
-    and that, while the endpoint is unreachable, a batch gets a single attempt.
+    Like :func:`_deliver_queued`, except that a send nothing answered (the
+    endpoint could not be reached, or it failed with a 5xx past every retry)
+    raises :class:`DeliveryUnreachable` (the queue spills the batch) and that,
+    while the endpoint is unreachable, a batch gets a single attempt.
     A send the spool answered (a 2xx or 4xx at any attempt; a 5xx is no answer)
     but did not store in full is a loss, as before, even when a later attempt
     could not reach it. ``on_answer`` (the queue's ``mark_answered``) is called
@@ -913,7 +1263,12 @@ def _deliver_queued_spilling(
     reachability.observe(result, diagnostics)
     if result.ok:
         return
-    if result.unreachable and not result.answered:
+    if not result.answered:
+        # Nothing answered for the batch: the endpoint could not be reached, or it
+        # failed with a 5xx past every retry (the IDE could not store it). Either
+        # way it was not stored, so it is spilled for the next activation. A 2xx or
+        # 4xx (a refusal) is an answer and is never spilled. Reachability above
+        # stays keyed on transport failures only.
         raise DeliveryUnreachable(
             f"{result.dropped} event(s) not delivered: {result.error or 'spool unreachable'}"
         )
@@ -1011,12 +1366,27 @@ def _log_delivery(snapshot: Mapping[str, Any], diagnostics) -> None:
     )
 
 
+def _log_write_intents(counters: Mapping[str, int], diagnostics) -> None:
+    """The chat's write-intent line (decision 09): counts only, never a path."""
+    diagnostics(
+        "proxy: write intents: "
+        f"writes={counters.get('write_intents_count', 0)} "
+        f"unannounced={counters.get('write_intents_failed_count', 0)}"
+    )
+
+
 #: The signals that stop the proxy. SIGBREAK (Ctrl+Break) exists on Windows only.
 TERMINATION_SIGNAL_NAMES = ("SIGTERM", "SIGINT", "SIGBREAK")
 
 
-class ProxyTerminated(Exception):
-    """A termination signal reached the proxy (raised by the handlers ``main`` installs)."""
+class ProxyTerminated(BaseException):
+    """A termination signal reached the proxy (raised by the handlers ``main`` installs).
+
+    A ``BaseException``, like ``KeyboardInterrupt`` (issue 24): the handler may raise it in
+    the middle of any best-effort step, and no ``except Exception`` of such a step (a
+    status write, a probe, a diagnostic) may swallow the termination. Only ``run_proxy``'s
+    forwarding branch and ``main`` catch it.
+    """
 
 
 class _MainThreadFlag:
@@ -1286,6 +1656,18 @@ def run_proxy(
             emitter_id=emitter_id,
             diagnostics=diag,
         )
+    # Decision 09: a study agent's fs/write_text_file is announced to the IDE (the
+    # spool's loopback server, `/write-intent`) before it is forwarded, so the IDE
+    # can attribute the change to this run and chat. Only a loopback http(s) spool
+    # gets notices: the path they carry never leaves this machine or reaches a log.
+    write_intents: Optional[WriteIntentTracker] = None
+    post_write_intent = getattr(spool, "post_write_intent", None)
+    if (
+        spool_endpoint is not None
+        and write_intent_endpoint(spool_endpoint) is not None
+        and callable(post_write_intent)
+    ):
+        write_intents = WriteIntentTracker(post_write_intent, diagnostics=diag)
     # Telemetry the spool cannot be reached for is spilled to the plugin's
     # inbox instead of dropped: the same privacy-filtered events, never the
     # capability. Only with a spool, and only into an existing directory.
@@ -1311,46 +1693,91 @@ def run_proxy(
             return delivery.snapshot()
         return _zero_delivery_snapshot(spill=spiller is not None)
 
-    # One proxy process runs per chat, all writing the same per-enrollment
-    # document: carry the previous process's drop counters forward, or every
-    # new chat resets the loss the plugin reports to zero.
-    carried_drops = _carried_drop_counters(status_file)
+    # One proxy process runs per chat, and all chats of a window share one status
+    # path. Each proxy writes only its own counters, to its own document in
+    # `<status-file>.d/` (the plugin sums those), so a chat never overwrites
+    # another chat's drop; the shared document is their sum, written at startup
+    # and at shutdown. A drop stays counted after the chat ended.
+    status_reporter = StatusReporter(status_file, diag) if status_file is not None else None
 
-    # Throttle non-loss status file writes during streaming bursts so the
-    # forwarding pump does not create/rename a temp file on every streamed chunk.
-    # Startup, shutdown, and any increase in dropped/spilled counters always write immediately.
+    # Throttle status file writes during streaming bursts so neither the
+    # forwarding pump nor the delivery worker creates/renames a temp file for every
+    # streamed chunk, dropped batch or spill (issue 22, review 1.2): at most one
+    # write per _STATUS_WRITE_INTERVAL_SECONDS, and a write the throttle held back
+    # is made by one coalesced timer at the end of the window (review 2.2), so
+    # nothing stays unwritten longer than the window even when no frame follows.
+    # Startup, shutdown and the first loss always write at once, and so does a
+    # drained queue whose last write still showed work in flight (``pending`` is
+    # what a hard kill would lose, see StatusReporter.write; issue 23): it can follow
+    # at most each write that showed ``pending > 0``, so it adds no storm. The host
+    # closing the chat and a termination signal write at once too (``urgent``):
+    # IntelliJ follows both with SIGKILL within milliseconds.
     _status_lock = threading.Lock()
     _last_status_write = [0.0]
-    _last_loss_sig: list[tuple[int, int]] = [(-1, -1)]
+    _last_dropped = [0]
+    _last_pending = [0]
+    _status_timer: list[Optional[threading.Timer]] = [None]
+    _status_closed = [False]
+
+    def _write_held_back_status() -> None:
+        with _status_lock:
+            _status_timer[0] = None
+        write_status(force=False)
 
     def write_status(
-        snapshot: Optional[Mapping[str, Any]] = None, *, force: bool = True
+        snapshot: Optional[Mapping[str, Any]] = None,
+        *,
+        force: bool = True,
+        closing: bool = False,
+        idle: bool = False,
+        urgent: bool = False,
     ) -> None:
-        """Best-effort refresh of the content-free delivery status document."""
-        if status_file is None:
+        """Best-effort refresh of this proxy's content-free delivery status document.
+
+        ``force`` (startup and shutdown) also rewrites the shared sum;
+        ``closing`` marks a shutdown write; ``idle`` is the delivery worker's
+        report that the queue drained; ``urgent`` skips the throttle (the chat is
+        about to be killed). The snapshot is taken and written under
+        one lock (review M1): a frame's snapshot taken before the worker counted
+        a drop can no longer be written after the worker's write. After the
+        shutdown write only another shutdown write changes the document.
+        """
+        if status_reporter is None:
             return
-        document = dict(current_status() if snapshot is None else snapshot)
-        if carried_drops:
-            for key, value in carried_drops.items():
-                if key == "spilled" and key not in document:
-                    continue  # only a spilling proxy reports the counter
-                document[key] = int(document.get(key, 0)) + value
-            document["dropped"] = (
-                document["dropped_full"] + document["dropped_error"] + document["dropped_shutdown"]
-            )
-            document["healthy"] = document["dropped"] == 0
-        loss_sig = (int(document.get("dropped", 0)), int(document.get("spilled", 0)))
-        now_mono = time.monotonic()
         with _status_lock:
-            if (
-                not force
-                and loss_sig == _last_loss_sig[0]
-                and (now_mono - _last_status_write[0]) < 0.25
-            ):
+            if _status_closed[0] and not force:
                 return
+            document = dict(current_status() if snapshot is None else snapshot)
+            # Decision 09: once this chat wrote a file, its write-intent counters (counts
+            # only, never a path) are part of its status document.
+            if write_intents is not None and write_intents.active:
+                document.update(write_intents.counters())
+            dropped = int(document.get("dropped", 0) or 0)
+            pending = int(document.get("pending", 0) or 0)
+            now_mono = time.monotonic()
+            if not force and not urgent:
+                if idle and _last_pending[0] == 0:
+                    return  # the document already says nothing is in flight
+                drained = idle and pending == 0
+                if not drained and not (dropped > 0 and _last_dropped[0] == 0):
+                    wait = _STATUS_WRITE_INTERVAL_SECONDS - (now_mono - _last_status_write[0])
+                    if wait > 0:
+                        if _status_timer[0] is None:
+                            timer = threading.Timer(wait + 0.005, _write_held_back_status)
+                            timer.daemon = True
+                            timer.name = "proxy-status-write"
+                            _status_timer[0] = timer
+                            timer.start()
+                        return
+            if closing:
+                _status_closed[0] = True
+                if _status_timer[0] is not None:
+                    _status_timer[0].cancel()
+                    _status_timer[0] = None
             _last_status_write[0] = now_mono
-            _last_loss_sig[0] = loss_sig
-        write_status_document(status_file, document, diag)
+            _last_dropped[0] = max(_last_dropped[0], dropped)
+            _last_pending[0] = 0 if closing else pending
+            status_reporter.write(document, publish_sum=force, closing=closing)
 
     def deliverable(events: Sequence) -> list:
         """Stamp the activation's run id, then drop privacy-blocked events.
@@ -1426,8 +1853,9 @@ def run_proxy(
         delivery = DeliveryQueue(
             lambda batch: _deliver_queued(list(batch.events), spool, diag),
             diagnostics=diag,
-            coalesce=_coalesce_delivery_batches,
-            item_size=_delivery_batch_bytes,
+            # A drop counted on the worker is written by the worker (see below).
+            on_loss=lambda: write_status(force=False),
+            on_idle=lambda: write_status(force=False, idle=True),
         )
     elif spool is not None and spiller is not None:
         writer = spiller
@@ -1456,8 +1884,13 @@ def run_proxy(
             ),
             diagnostics=diag,
             spill=spill_batches,
-            coalesce=_coalesce_delivery_batches,
-            item_size=_delivery_batch_bytes,
+            # A drop or a spill counted on the worker is written by the worker, not at
+            # the next frame (the first loss at once, later ones within the throttle
+            # window): a proxy killed afterwards must not take the count with it.
+            on_loss=lambda: write_status(force=False),
+            # A drained queue is written too, so the document's `pending` (what the
+            # plugin counts as lost after a hard kill) does not stay above 0.
+            on_idle=lambda: write_status(force=False, idle=True),
         )
 
     # The opt-in compatibility mode answers a repeated `initialize` on this
@@ -1510,7 +1943,12 @@ def run_proxy(
         _compose_interceptors(interceptors) if interceptors else None
     )
 
-    forwarder = AcpForwarder(observer=observer, diagnostics=diag, intercept=intercept)
+    forwarder = AcpForwarder(
+        observer=observer,
+        diagnostics=diag,
+        intercept=intercept,
+        before_forward=write_intents.before_forward if write_intents is not None else None,
+    )
     watch_stop = threading.Event()
     if stale_guard is not None:
         # Between host frames too: a session torn down mid-turn stops the agent.
@@ -1574,6 +2012,8 @@ def run_proxy(
             session_id=normalizer.current_session_id,
             emitter_id=emitter_id,
             allocator=allocator,
+            # What this chat lost so far reaches the server with its end (review M3).
+            dropped_telemetry_count=_counter(current_status(), "dropped"),
         )
         return deliverable([gate.filter(ended)])
 
@@ -1582,9 +2022,13 @@ def run_proxy(
         kills the proxy tens of milliseconds later, long before the agent exits;
         its SIGTERM waits until the report is sent."""
         nonlocal end_events
-        if spool is None or end_events is not None:
-            return
+        # The signal IntelliJ sends next is held until this block ends (issue 24): it can
+        # neither cut the status write short nor turn the chat's end into another reason.
         with _holding_termination_signals():
+            # What is in flight now is on disk before the kill (issue 23).
+            write_status(force=False, urgent=True)
+            if spool is None or end_events is not None:
+                return
             end_events = chat_end_events()
             if report_end_directly(end_events):
                 end_events = []
@@ -1608,6 +2052,8 @@ def run_proxy(
         # (the signal never reaches it: its own process group) and shut down
         # like any other run so the rest of the telemetry is flushed.
         terminated = True
+        # First of all, what is in flight now goes on disk (issue 23).
+        write_status(force=False, urgent=True)
         # Unless the host closed the chat first and its end is already reported.
         if spool is not None and end_events is None:
             end_events = chat_end_events()
@@ -1617,6 +2063,9 @@ def run_proxy(
         process.terminate()
     _SHUTDOWN_STARTED.set()
     watch_stop.set()
+    if write_intents is not None:
+        # Writes the host never answered end now (bounded), not after the IDE's 120 s.
+        write_intents.close()
 
     # Shutdown: report how the chat ended unless that already reached the spool
     # (a failed direct report is queued as is), flush queued telemetry within a
@@ -1635,7 +2084,7 @@ def run_proxy(
                 )
             )
         final = delivery.close(timeout=DEFAULT_CLOSE_TIMEOUT_SECONDS)
-        write_status(final)
+        write_status(final, closing=True)
 
     # The delivery summary comes last, so it counts a spilled crash report too
     # (and is still logged when waiting for the agent fails).
@@ -1663,21 +2112,35 @@ def run_proxy(
                 allocator=allocator,
             )
             crash_events = deliverable([gate.filter(event)])
+            # Sent after the shutdown write: a crash report that is neither stored
+            # nor spilled is counted (and written) here, never only diagnosed
+            # (issue 22, review 2.5).
+            lost = False
+            spilled_now = False
             if spiller is not None and spool is not None and delivery is not None and crash_events:
                 try:
                     _deliver_queued_spilling(crash_events, spool, diag, reachability)
                 except DeliveryUnreachable:
                     if delivery.spill_now(DeliveryBatch(events=tuple(crash_events), priority=True)):
                         diag("proxy: the spool is unreachable; the agent crash report was spilled for recovery")
-                        final = delivery.snapshot()
-                        write_status(final)
+                        spilled_now = True
+                    else:
+                        lost = True
                 except SpoolDeliveryLost:
-                    pass  # reported as dropped, exactly like _deliver
+                    lost = True  # reported as dropped, exactly like _deliver
             else:
-                _deliver(crash_events, spool, diag)
+                result = _deliver(crash_events, spool, diag)
+                lost = result is not None and not result.ok
+            if delivery is not None and (lost or spilled_now):
+                if lost:
+                    delivery.count_lost()
+                final = delivery.snapshot()
+                write_status(final, closing=True)
     finally:
         if final is not None:
             _log_delivery(final, diag)
+        if write_intents is not None and write_intents.active:
+            _log_write_intents(write_intents.counters(), diag)
     if crashed:
         diag(f"proxy: agent exited unexpectedly with status {return_code}")
         return EXIT_AGENT_CRASH

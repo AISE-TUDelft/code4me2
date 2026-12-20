@@ -465,6 +465,321 @@ class AcpLoginReconciliationServiceTest {
         assertEquals(listOf(false to null), plain)
     }
 
+    /**
+     * Issue 26 item 2: once the stored login is marked expired the preparation ends (no sticky
+     * balloon) and the reconciliation asks the server nothing more: a retry waiting is cancelled
+     * and session readiness does not start one. The same login stored again starts it again (a
+     * new token does, as before, through its token event).
+     */
+    @Test
+    fun `an expired login ends the preparation and the retries until the login is stored again`() {
+        val scheduler = ManualScheduler()
+        val feedback = mutableListOf<Boolean>()
+        var attempts = 0
+        val controller = AcpLoginReconciliationController(
+            scheduler,
+            attempt = { attempts++; ReconciliationAttemptResult.RETRY },
+            cleanup = { _, _ -> },
+            retryDelaysMs = listOf(1L),
+            onPreparingChanged = feedback::add,
+        )
+        controller.start(initiallyAuthenticated = true)
+        scheduler.runImmediate()
+        assertEquals(1, scheduler.activeDelayedCount())
+
+        controller.loginExpired()
+
+        assertEquals(0, scheduler.activeDelayedCount(), "the retry waiting is cancelled")
+        assertEquals(listOf(true, false), feedback, "the preparation ends")
+        controller.trigger()
+        assertFalse(scheduler.hasImmediate(), "session readiness asks nothing while the login is expired")
+        assertEquals(1, attempts)
+
+        controller.loginConfirmed()
+
+        assertEquals(listOf(true, false, true), feedback)
+        scheduler.runImmediate()
+        assertEquals(2, attempts)
+    }
+
+    @Test
+    fun `an attempt with an expired login asks the server nothing, and one whose session request finds it expired completes`() {
+        var acquired = 0
+        assertEquals(
+            ReconciliationAttemptResult.COMPLETE,
+            reconcileUnlessLoginExpired(loginExpired = { true }, acquireSession = { acquired++ }) { ReconciliationAttemptResult.RETRY },
+        )
+        assertEquals(0, acquired, "nothing is asked with a refused login")
+
+        var expired = false
+        assertEquals(
+            ReconciliationAttemptResult.COMPLETE,
+            reconcileUnlessLoginExpired(
+                loginExpired = { expired },
+                acquireSession = {
+                    expired = true // the request marked the login expired
+                    throw me.code4me.api.generated.infrastructure.ClientException("Client error : 401", 401)
+                },
+            ) { ReconciliationAttemptResult.RETRY },
+        )
+
+        org.junit.jupiter.api.Assertions.assertThrows(java.io.IOException::class.java) {
+            reconcileUnlessLoginExpired(loginExpired = { false }, acquireSession = { throw java.io.IOException("offline") }) {
+                ReconciliationAttemptResult.COMPLETE
+            }
+        }
+        assertEquals(
+            ReconciliationAttemptResult.RETRY,
+            reconcileUnlessLoginExpired(loginExpired = { false }, acquireSession = { }) { ReconciliationAttemptResult.RETRY },
+        )
+    }
+
+    private fun expiryEvent(expired: Boolean) =
+        java.beans.PropertyChangeEvent(this, me.code4me.services.state.LOGIN_EXPIRED_PROPERTY, !expired, expired)
+
+    /** Runs everything the scheduler holds, delays included, until it is idle (bounded). */
+    private fun ManualScheduler.drain() {
+        repeat(100) {
+            when {
+                hasImmediate() -> runImmediate()
+                activeDelayedCount() > 0 -> runNextDelay()
+                else -> return
+            }
+        }
+        error("the reconciliation never went idle")
+    }
+
+    /**
+     * Issue 27 item 1 (Gemini M1): an attempt that found the login expired completes; when the same
+     * login is confirmed (its expiry event delivered) before that result is taken, one more attempt
+     * must run, not the completion of the expired one.
+     */
+    @Test
+    fun `a confirmation that arrives while an attempt runs leads to one more attempt`() {
+        val scheduler = ManualScheduler()
+        val feedback = mutableListOf<Boolean>()
+        var expired = true
+        var attempts = 0
+        lateinit var listener: java.beans.PropertyChangeListener
+        val controller = AcpLoginReconciliationController(
+            scheduler,
+            attempt = {
+                attempts++
+                if (attempts == 1) {
+                    // This attempt found the login expired and completes without asking; before its result is
+                    // taken the participant signs in again and gets the same, still valid login back.
+                    expired = false
+                    listener.propertyChange(expiryEvent(false))
+                }
+                ReconciliationAttemptResult.COMPLETE
+            },
+            cleanup = { _, _ -> },
+            retryDelaysMs = listOf(1L),
+            onPreparingChanged = feedback::add,
+            isLoginExpired = { expired },
+        )
+        listener = loginExpiryListenerFor(controller)
+
+        controller.start(initiallyAuthenticated = true)
+        scheduler.runImmediate()
+
+        assertTrue(scheduler.hasImmediate(), "the confirmation that arrived during the attempt starts no attempt")
+        scheduler.drain()
+        assertEquals(2, attempts)
+        assertEquals(false, feedback.last(), "the preparation ends")
+        controller.trigger()
+        assertFalse(scheduler.hasImmediate(), "the reconciliation completed")
+    }
+
+    /**
+     * Issue 27 items 1 and 2 (Gemini M1, M2): whatever order the expiry events ("expired" true,
+     * "confirmed" false) reach the reconciliation in, relative to the state changes and a new
+     * token, it ends as the live state says: signed in and not expired, it ran at least once after
+     * the last change and completed; expired, it is stopped (no attempt waiting, no preparation
+     * shown, and session readiness starts none). No event value is trusted on its own.
+     */
+    @Test
+    fun `after any order of expiry events and a new token the reconciliation ends as the live state says`() {
+        val changes = listOf("expire", "confirm", "newToken")
+        fun <T> permutations(items: List<T>): List<List<T>> =
+            if (items.size <= 1) listOf(items) else items.flatMap { item -> permutations(items - item).map { listOf(item) + it } }
+
+        for (order in permutations(changes)) {
+            // Each expiry event is delivered either at once or only after every change (a late delivery).
+            for (lateMask in 0 until 4) {
+                val scheduler = ManualScheduler()
+                val feedback = mutableListOf<Boolean>()
+                var expired = false
+                var attemptsSinceChange = 0
+                val controller = AcpLoginReconciliationController(
+                    scheduler,
+                    attempt = {
+                        if (!expired) attemptsSinceChange++
+                        ReconciliationAttemptResult.COMPLETE
+                    },
+                    cleanup = { _, _ -> },
+                    retryDelaysMs = listOf(1L),
+                    onPreparingChanged = feedback::add,
+                    isLoginExpired = { expired },
+                )
+                val listener = loginExpiryListenerFor(controller)
+                controller.start(initiallyAuthenticated = true)
+                scheduler.drain()
+
+                val late = mutableListOf<Boolean>()
+                var expiryEvents = 0
+                for (change in order) {
+                    attemptsSinceChange = 0
+                    when (change) {
+                        "expire", "confirm" -> {
+                            val value = change == "expire"
+                            if (expired == value) continue // no change, no event
+                            expired = value
+                            val isLate = (lateMask shr expiryEvents) and 1 == 1
+                            expiryEvents++
+                            if (isLate) late += value else listener.propertyChange(expiryEvent(value))
+                        }
+                        "newToken" -> {
+                            expired = false // a new token is a new login, never marked
+                            controller.authenticationChanged(true, null)
+                        }
+                    }
+                    scheduler.drain()
+                }
+                attemptsSinceChange = 0
+                late.forEach { listener.propertyChange(expiryEvent(it)) }
+                scheduler.drain()
+
+                val case = "order=$order late=$lateMask"
+                controller.trigger()
+                assertFalse(scheduler.hasImmediate(), "$case: session readiness started an attempt")
+                assertEquals(false, feedback.last(), "$case: the preparation is still shown")
+                if (!expired) {
+                    assertTrue(attemptsSinceChange >= 1 || late.isEmpty(), "$case: a late event left the live login without an attempt")
+                }
+            }
+        }
+    }
+
+    /**
+     * Issue 28 item 3 (Gemini L1): an attempt that fails for another reason after the login was
+     * marked expired (its expiry delivered while it ran) ends the generation; no retry is scheduled
+     * for a login the server refused.
+     */
+    @Test
+    fun `an attempt that fails after the login was marked expired ends the generation instead of retrying`() {
+        val scheduler = ManualScheduler()
+        val feedback = mutableListOf<Boolean>()
+        var expired = false
+        var attempts = 0
+        lateinit var listener: java.beans.PropertyChangeListener
+        val controller = AcpLoginReconciliationController(
+            scheduler,
+            attempt = {
+                attempts++
+                expired = true // a request of another part of the plugin found the login refused meanwhile
+                listener.propertyChange(expiryEvent(true))
+                ReconciliationAttemptResult.RETRY // this attempt failed for its own reason
+            },
+            cleanup = { _, _ -> },
+            retryDelaysMs = listOf(1L),
+            onPreparingChanged = feedback::add,
+            isLoginExpired = { expired },
+        )
+        listener = loginExpiryListenerFor(controller)
+
+        controller.start(initiallyAuthenticated = true)
+        scheduler.runImmediate()
+
+        assertEquals(0, scheduler.activeDelayedCount(), "a retry was scheduled for a login the server refused")
+        controller.trigger()
+        assertFalse(scheduler.hasImmediate(), "session readiness started an attempt for an expired login")
+        assertEquals(1, attempts)
+        assertEquals(false, feedback.last())
+    }
+
+    /**
+     * Issue 28 item 2: a login that is only marked expired never runs the cleanup (no quarantine, and
+     * the project's enrollment hint stays: it is what shows the participant the expiry).
+     */
+    @Test
+    fun `expiry events never run the cleanup`() {
+        val scheduler = ManualScheduler()
+        var expired = false
+        var cleanups = 0
+        val controller = AcpLoginReconciliationController(
+            scheduler,
+            attempt = { ReconciliationAttemptResult.COMPLETE },
+            cleanup = { _, _ -> cleanups++ },
+            retryDelaysMs = listOf(1L),
+            isLoginExpired = { expired },
+        )
+        val listener = loginExpiryListenerFor(controller)
+        controller.start(initiallyAuthenticated = true)
+        scheduler.drain()
+
+        expired = true
+        listener.propertyChange(expiryEvent(true))
+        scheduler.drain()
+        expired = false
+        listener.propertyChange(expiryEvent(false))
+        scheduler.drain()
+
+        assertEquals(0, cleanups)
+    }
+
+    /** Issue 27 item 2: a "confirmed" event delivered while the login is expired again leaves it stopped. */
+    @Test
+    fun `a confirmation event that arrives after the login expired again starts nothing`() {
+        val scheduler = ManualScheduler()
+        var expired = true
+        var asked = 0
+        val controller = AcpLoginReconciliationController(
+            scheduler,
+            attempt = {
+                if (!expired) asked++
+                ReconciliationAttemptResult.COMPLETE
+            },
+            cleanup = { _, _ -> },
+            retryDelaysMs = listOf(1L),
+            isLoginExpired = { expired },
+        )
+        val listener = loginExpiryListenerFor(controller)
+        controller.start(initiallyAuthenticated = true)
+        scheduler.drain()
+
+        listener.propertyChange(expiryEvent(false)) // stale: the login was confirmed, then refused again
+
+        assertFalse(scheduler.hasImmediate(), "an attempt started for a login that is expired")
+        assertEquals(0, asked)
+    }
+
+    /** Issue 27 item 2 (Gemini M2): an "expired" event delivered after a new sign-in never stops its reconciliation. */
+    @Test
+    fun `an expiry event delivered after a new sign-in does not stop its reconciliation`() {
+        val scheduler = ManualScheduler()
+        var attempts = 0
+        val controller = AcpLoginReconciliationController(
+            scheduler,
+            attempt = {
+                attempts++
+                if (attempts == 1) ReconciliationAttemptResult.RETRY else ReconciliationAttemptResult.COMPLETE
+            },
+            cleanup = { _, _ -> },
+            retryDelaysMs = listOf(1L),
+            isLoginExpired = { false }, // the new sign-in is not expired
+        )
+        val listener = loginExpiryListenerFor(controller)
+        controller.start(initiallyAuthenticated = true)
+        scheduler.runImmediate()
+        assertEquals(1, scheduler.activeDelayedCount(), "a retry waits after a transient failure")
+
+        listener.propertyChange(expiryEvent(true)) // the old login's refusal, announced only now
+
+        scheduler.drain()
+        assertEquals(2, attempts, "the new sign-in's reconciliation was stopped by a stale event")
+    }
+
     private class ManualScheduler : ReconciliationScheduler {
         private val immediate = ArrayDeque<() -> Unit>()
         private val delayed = ArrayDeque<Scheduled>()
@@ -512,5 +827,52 @@ class AcpLoginReconciliationServiceTest {
             val task: () -> Unit,
             var cancelled: Boolean = false,
         )
+    }
+}
+
+/**
+ * Issue 17 claim 1: every ACP grant needs the project activated in the current server session.
+ * The optimization overlapped that activation (on the common ForkJoinPool) with the research
+ * reconciliation, which registers the research ACP entry and starts the study session; when the
+ * activation failed, the attempt returned RETRY with the entry already registered, so a chat
+ * started before the retry got its grants refused (HTTP 401).
+ */
+class ReconcileProjectThenResearchTest {
+    @Test
+    fun `a project activation that fails leaves research setup untouched and retries`() {
+        var researchRuns = 0
+        val result =
+            reconcileProjectThenResearch(
+                activateProject = { false },
+                reconcileResearch = {
+                    researchRuns++
+                    me.code4me.research.session.ResearchReconciliationResult.NoEnrollment
+                },
+            )
+
+        assertNull(result, "the attempt must retry")
+        assertEquals(0, researchRuns, "nothing may be registered while grants would be refused")
+    }
+
+    @Test
+    fun `research setup runs once the project is activated, and the activation never runs on the common pool`() {
+        val activationThread = java.util.concurrent.atomic.AtomicReference<Thread>()
+        val order = mutableListOf<String>()
+        val result =
+            reconcileProjectThenResearch(
+                activateProject = {
+                    activationThread.set(Thread.currentThread())
+                    synchronized(order) { order += "activate" }
+                    true
+                },
+                reconcileResearch = {
+                    synchronized(order) { order += "research" }
+                    me.code4me.research.session.ResearchReconciliationResult.NoEnrollment
+                },
+            )
+
+        assertEquals(me.code4me.research.session.ResearchReconciliationResult.NoEnrollment, result)
+        assertEquals(listOf("activate", "research"), order)
+        assertFalse(activationThread.get() is java.util.concurrent.ForkJoinWorkerThread, "${activationThread.get()}")
     }
 }

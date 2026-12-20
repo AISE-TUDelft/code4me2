@@ -38,16 +38,12 @@ import java.nio.file.Path
 class EndedStudyNotices : SimplePersistentStateComponent<EndedStudyNoticeState>(EndedStudyNoticeState()) {
     /** `true` for the first caller for [enrollmentId] only, until [release]d. */
     @Synchronized
-    fun claim(enrollmentId: String): Boolean {
-        if (!state.notified.add(keyOf(enrollmentId))) return false
-        state.intIncrementModificationCount()
-        return true
-    }
+    fun claim(enrollmentId: String): Boolean = state.addNotified(keyOf(enrollmentId))
 
     /** Give a [claim] back when its notice could not be shown, so a later reconciliation shows it. */
     @Synchronized
     fun release(enrollmentId: String) {
-        if (state.notified.remove(keyOf(enrollmentId))) state.intIncrementModificationCount()
+        state.removeNotified(keyOf(enrollmentId))
     }
 
     private fun keyOf(enrollmentId: String): String = sha256Hex("code4me.research.ended-study-notice.v1:$enrollmentId").take(32)
@@ -56,6 +52,25 @@ class EndedStudyNotices : SimplePersistentStateComponent<EndedStudyNoticeState>(
 /** Persisted state for [EndedStudyNotices]. */
 class EndedStudyNoticeState : BaseState() {
     var notified by stringSet()
+
+    /**
+     * Adds [key] to [notified]; `true` when it was not there yet. An in-place change of the set is
+     * invisible to the platform, so the state is marked modified for the next settings save
+     * (through the public, protected [incrementModificationCount], not the internal
+     * `intIncrementModificationCount`).
+     */
+    fun addNotified(key: String): Boolean {
+        if (!notified.add(key)) return false
+        incrementModificationCount()
+        return true
+    }
+
+    /** Removes [key] from [notified]; `true` when it was there. Marks the state modified like [addNotified]. */
+    fun removeNotified(key: String): Boolean {
+        if (!notified.remove(key)) return false
+        incrementModificationCount()
+        return true
+    }
 }
 
 /**

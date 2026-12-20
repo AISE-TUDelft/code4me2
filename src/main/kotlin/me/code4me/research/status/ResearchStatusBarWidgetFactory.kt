@@ -8,7 +8,10 @@ import com.intellij.openapi.wm.StatusBarWidget
 import com.intellij.openapi.wm.StatusBarWidgetFactory
 import com.intellij.util.concurrency.AppExecutorUtil
 import kotlinx.coroutines.CoroutineScope
+import me.code4me.research.actions.ResearchEnrollmentSettings
+import me.code4me.research.session.ParticipantStudyStateV1
 import me.code4me.research.session.ResearchSessionService
+import me.code4me.services.state.AuthState
 import java.awt.Component
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
@@ -22,9 +25,44 @@ import java.util.concurrent.TimeUnit
 internal object ParticipantStatusSupport {
     fun of(project: Project): ParticipantStatusView =
         try {
-            ParticipantStatusPresentation.of(ResearchSessionService.getInstance(project).state())
+            viewOf(ResearchSessionService.getInstance(project).state(), storedLoginExpired()) { enrolledOnThisComputer(project) }
         } catch (_: Exception) {
             ParticipantStatusPresentation.unavailable()
+        }
+
+    /**
+     * The view for [state]; [enrolledOnThisComputer] (a project settings read, on the UI thread at
+     * every refresh) is asked only when it can matter: an expired login without a live study
+     * context (issue 28).
+     */
+    internal fun viewOf(
+        state: ParticipantStudyStateV1,
+        loginExpired: Boolean,
+        enrolledOnThisComputer: () -> Boolean,
+    ): ParticipantStatusView =
+        ParticipantStatusPresentation.of(state, loginExpired, loginExpired && !state.holdsStudyContext && enrolledOnThisComputer())
+
+    /**
+     * Whether this project joined a study: its enrollment hint, kept across IDE restarts and
+     * cleared when the server reports no or an ended enrollment (issue 27). A small project
+     * settings read; no network, no credential store.
+     */
+    private fun enrolledOnThisComputer(project: Project): Boolean =
+        try {
+            project.getService(ResearchEnrollmentSettings::class.java)?.enrollmentId() != null
+        } catch (_: Exception) {
+            false
+        }
+
+    /**
+     * Whether the server refused the stored login (issue 25). Asks only an auth service that
+     * exists: creating it reads the credential store, which never happens on the UI thread here.
+     */
+    private fun storedLoginExpired(): Boolean =
+        try {
+            ApplicationManager.getApplication()?.getServiceIfCreated(AuthState::class.java)?.state?.isLoginExpired() == true
+        } catch (_: Exception) {
+            false
         }
 }
 

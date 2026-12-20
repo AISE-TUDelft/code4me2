@@ -559,7 +559,13 @@ def test_a_missing_spill_directory_is_never_created_and_the_loss_is_counted(monk
 
     assert exit_code == proxy_main.EXIT_OK
     assert not inbox.exists()
-    assert sorted(tmp_path.iterdir()) == [status]
+    # Only the status document, its per-chat documents (issue 15) and the publish lock file
+    # (an OS lock since issue 22; the file stays): no spill file anywhere.
+    sidecars = tmp_path / (status.name + proxy_main.STATUS_SIDECAR_SUFFIX)
+    lock = tmp_path / (status.name + ".lock")
+    assert sorted(tmp_path.iterdir()) == sorted([status, sidecars, lock])
+    assert lock.stat().st_size == 0
+    assert all(path.suffix == ".json" for path in sidecars.iterdir())
     document = json.loads(status.read_text(encoding="utf-8"))
     assert document["spilled"] == 0
     assert document["dropped"] == document["enqueued"] >= 3

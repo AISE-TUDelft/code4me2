@@ -347,6 +347,8 @@ internal class AcpRegistryWriter(private val registryPath: java.nio.file.Path) {
                 Files.move(temp, registryPath, StandardCopyOption.REPLACE_EXISTING)
             }
         }
+        // Only a replaced registry is announced to AI Assistant (issue 27).
+        AcpRegistryVfs.noteWritten(registryPath)
     }
 
     /**

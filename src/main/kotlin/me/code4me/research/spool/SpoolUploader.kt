@@ -8,12 +8,9 @@ import okhttp3.Call
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
-import java.io.FileOutputStream
 import java.io.IOException
-import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardOpenOption
 import java.util.UUID
 
 /**
@@ -548,7 +545,12 @@ class SpoolUploader(
         }
     }
 
-    /** Persist the terminal state durably so it survives a restart (TS-06). */
+    /**
+     * Persist the terminal state durably so it survives a restart (TS-06). Not once the spool
+     * ended (a sign-out quarantined it): its path may hold a newer spool by now, which this
+     * session's refusal must never silence. The check and the write are one step under the
+     * spool's monitor ([DurableSpool.writeSideFile]), so a sign-out cannot land between them.
+     */
     private fun persistTerminalMarker(reason: String) {
         try {
             val payload =
@@ -559,30 +561,15 @@ class SpoolUploader(
                         "research_session_id" to currentSessionId(),
                     ),
                 )
-            FileOutputStream(terminalMarker.toFile(), false).use { output ->
-                output.write(payload.toByteArray(Charsets.UTF_8))
-                output.flush()
-                output.fd.sync()
-            }
-            fsyncDirectory(spool.directory)
+            spool.writeSideFile(TERMINAL_MARKER, payload.toByteArray(Charsets.UTF_8))
         } catch (_: Exception) {
         }
     }
 
-    /** Clear the terminal marker after a capability refresh (server reauthorization). */
+    /** Clear the terminal marker after a capability refresh (server reauthorization); never through an ended spool. */
     private fun clearTerminalMarker() {
         try {
-            Files.deleteIfExists(terminalMarker)
-            fsyncDirectory(spool.directory)
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun fsyncDirectory(path: Path) {
-        try {
-            FileChannel.open(path, StandardOpenOption.READ).use { channel ->
-                channel.force(true)
-            }
+            spool.deleteSideFile(TERMINAL_MARKER)
         } catch (_: Exception) {
         }
     }

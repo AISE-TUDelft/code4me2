@@ -3,6 +3,7 @@ package me.code4me.services.app
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.components.Service
 import com.intellij.openapi.components.service
+import com.intellij.openapi.components.serviceIfCreated
 import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.openapi.fileEditor.FileDocumentManager
 import com.intellij.openapi.project.Project
@@ -51,6 +52,8 @@ import me.code4me.services.config.getConfig
 import me.code4me.services.config.models.ServerConfig
 import me.code4me.services.project.getProjectTokenService
 import me.code4me.services.state.AuthSettings
+import me.code4me.services.state.AuthState
+import me.code4me.services.state.CredentialStoreBusyException
 import me.code4me.services.state.getAuthState
 import me.code4me.services.state.getPrefState
 import me.code4me.utils.api.fromSerializableMap
@@ -89,6 +92,35 @@ internal fun signOutForServerChange(authState: AuthSettings) {
     authState.clearUserData()
 }
 
+/**
+ * The sign-out of a server switch without touching the credential store on the UI thread (R2,
+ * issue 22): with the stored login already loaded ([loaded]) it is signed out at once in memory
+ * and its store removals run on the credential queue ([AuthSettings.clearUserData]); a login not
+ * loaded yet is loaded and signed out [inBackground], never read on the UI thread. A sign-in that
+ * happened before that ran (a newer token generation) belongs to the new server and stays: the
+ * check and the sign-out hold the token lock together, so a sign-in waits for them (issue 23).
+ * The store work inside is ordered by the credential queue's lock; the task itself runs on a
+ * pooled thread, not on the queue, so a UI-thread load of the login that waits on the queue (with
+ * its bound) never waits for this task's own load of it.
+ */
+internal fun signOutAfterServerChange(
+    onUiThread: Boolean,
+    loaded: AuthSettings?,
+    load: () -> AuthSettings,
+    inBackground: (Runnable) -> Unit,
+) {
+    if (!onUiThread || loaded != null) {
+        signOutForServerChange(loaded ?: load())
+        return
+    }
+    inBackground(
+        Runnable {
+            val authState = load()
+            authState.withTokenLock { if (authState.tokenGeneration() == 0L) signOutForServerChange(authState) }
+        },
+    )
+}
+
 internal fun deleteAccountAndClearLocalSession(
     authState: AuthSettings,
     expectedGeneration: Long,
@@ -103,14 +135,22 @@ internal fun deleteAccountAndClearLocalSession(
     // a lost response) still began a sign-out. A refused deletion leaves it begun until the
     // next sign-in, which only makes a later refused login count as a sign-out (fail closed).
     authState.beginSignOut()
-    // The HTTP interceptor reads AuthSettings.getToken() when it sends DELETE.
-    // Hold the token lock through the response so another login cannot redirect
-    // this irreversible request to a different account.
-    deleteAccount()
-    if (authState.tokenGeneration() != expectedGeneration) return@withTokenLock false
-    clearCookies()
-    clearAuth()
-    true
+    var cleared = false
+    try {
+        // The HTTP interceptor reads AuthSettings.getToken() when it sends DELETE.
+        // Hold the token lock through the response so another login cannot redirect
+        // this irreversible request to a different account.
+        deleteAccount()
+        if (authState.tokenGeneration() != expectedGeneration) return@withTokenLock false
+        clearCookies()
+        clearAuth()
+        cleared = true
+        true
+    } finally {
+        // A deletion that failed or was refused leaves the login in place: a later refusal of it
+        // is an expired login again (issue 27); later removals stay sign-outs (fail closed).
+        if (!cleared) authState.endSignOutAttempt()
+    }
 }
 
 /**
@@ -366,7 +406,17 @@ class AppService {
         serverConfig = effectiveServer
         apiBaseUrl = buildApiBaseUrl(effectiveServer.host, effectiveServer.port, effectiveServer.contextPath)
         if (previousBaseUrl != apiBaseUrl && !restoringSavedSelection) {
-            signOutForServerChange(getAuthState())
+            val application = ApplicationManager.getApplication()
+            signOutAfterServerChange(
+                onUiThread = application?.isDispatchThread == true,
+                loaded = application?.serviceIfCreated<AuthState>()?.state,
+                load = { getAuthState() },
+                inBackground = { task ->
+                    application.executeOnPooledThread {
+                        runCatching { task.run() }.onFailure { LOG.warn("Could not sign out after the server switch", it) }
+                    }
+                },
+            )
             ProjectManager.getInstance().openProjects.forEach { project ->
                 getProjectTokenService(project).clearProjectToken()
                 getProjectTokenService(project).setActivated(false)
@@ -701,19 +751,18 @@ class AppService {
         return acquireSessionWithStoredToken(publishReady = false)
     }
 
-    private fun acquireSessionWithStoredToken(publishReady: Boolean): AcquireSessionGetResponse {
-        val authSettings = getAuthState()
-        val storedToken = authSettings.getToken()
-
-        return if (storedToken?.isNotBlank() ?: false) {
-            // Only the reconciliation re-acquire (no readiness broadcast) treats a
-            // refused stored login as expected; the interactive path logs as before.
-            acquireSession(storedToken, publishReady, unauthorizedIsExpected = !publishReady)
-        } else {
-            LOG.info("No stored auth token found, using default token for session acquisition")
-            acquireSession("auth_token", publishReady)
+    /** An HTTP 401 for the stored login marks it expired ([me.code4me.services.state.AuthSettings.withStoredLogin]). */
+    private fun acquireSessionWithStoredToken(publishReady: Boolean): AcquireSessionGetResponse =
+        getAuthState().withStoredLogin { storedToken ->
+            if (storedToken?.isNotBlank() ?: false) {
+                // Only the reconciliation re-acquire (no readiness broadcast) treats a
+                // refused stored login as expected; the interactive path logs as before.
+                acquireSession(storedToken, publishReady, unauthorizedIsExpected = !publishReady)
+            } else {
+                LOG.info("No stored auth token found, using default token for session acquisition")
+                acquireSession("auth_token", publishReady)
+            }
         }
-    }
 
     /**
      * Refreshes the current session by acquiring a new session token.
@@ -1058,12 +1107,18 @@ class AppService {
         return try {
             val response = userApi.updateUserApiUserUpdatePut(updateUser)
 
-            // Update local user information if name or email was changed
-            updateUser.name?.takeIf { it.isNotBlank() }?.let { newName ->
-                getAuthState().setUserName(newName)
-            }
-            updateUser.email?.takeIf { it.isNotBlank() }?.let { newEmail ->
-                getAuthState().setUserEmail(newEmail)
+            // Update local user information if name or email was changed. The server applied the
+            // change already: a credential store that is busy on the UI thread (issue 24) only
+            // leaves the local copy as it was, it does not fail the update.
+            try {
+                updateUser.name?.takeIf { it.isNotBlank() }?.let { newName ->
+                    getAuthState().setUserName(newName)
+                }
+                updateUser.email?.takeIf { it.isNotBlank() }?.let { newEmail ->
+                    getAuthState().setUserEmail(newEmail)
+                }
+            } catch (_: CredentialStoreBusyException) {
+                // Logged (as a warning) by the setter.
             }
             LOG.info("User information updated successfully")
             response
@@ -1074,7 +1129,8 @@ class AppService {
     }
 
     /**
-     * Retrieves the currently authenticated user using the stored auth token.
+     * Retrieves the currently authenticated user using the stored auth token. An HTTP 401 marks
+     * the stored login expired ([me.code4me.services.state.AuthSettings.withStoredLogin]).
      *
      * @return GetUserGetResponse containing the current user's information
      * @throws IOException If there's a network connectivity issue
@@ -1084,7 +1140,7 @@ class AppService {
     @Throws(IOException::class, ClientException::class, ServerException::class)
     fun getCurrentUser(): GetUserGetResponse {
         try {
-            val response = userApi.getUserFromAuthTokenApiUserGetGet()
+            val response = getAuthState().withStoredLogin { userApi.getUserFromAuthTokenApiUserGetGet() }
             LOG.info("Current user retrieved successfully: ${response.user.email}")
             return response
         } catch (e: Exception) {
@@ -1119,17 +1175,24 @@ class AppService {
 
     // ============ User Verification Methods ============
 
-    fun isUserVerified(): Boolean {
-        // check if the user is verified by querying the user verification API
+    fun isUserVerified(): Boolean = checkUserVerified() ?: false
+
+    /**
+     * The server's answer whether the signed-in user is verified, or `null` when there is none (a
+     * network error, a refusal): an unanswered check is never stored as "not verified" (issue 26).
+     * `GET /api/user/verify/check` checks the stored login like the session and profile requests
+     * (an HTTP 401 only for a missing, unknown or expired login), so its 401 marks the login
+     * expired ([me.code4me.services.state.AuthSettings.withStoredLogin]).
+     */
+    fun checkUserVerified(): Boolean? =
         try {
-            val response = userVerificationApi.checkVerificationApiUserVerifyCheckGet()
+            val response = getAuthState().withStoredLogin { userVerificationApi.checkVerificationApiUserVerifyCheckGet() }
             LOG.info("User verification status retrieved successfully: $response")
-            return response.userIsVerified
+            response.userIsVerified
         } catch (e: Exception) {
-            LOG.warn("Failed to check user verification status", e)
-            return false
+            LOG.warn("Failed to check user verification status: ${e.message}")
+            null
         }
-    }
 
     fun resendVerificationEmail(): Boolean {
         // resend the verification email by calling the user verification API

@@ -45,6 +45,8 @@ internal class ManagedAuthBridge(
     },
     private val backendUrlProvider: () -> String = { getAppService().getAcpRuntimeBaseUrl() },
     private val signedInProvider: () -> Boolean = { me.code4me.services.state.getAuthState().isAuthenticated() },
+    /** The server refused the stored login (issue 25): every grant is refused as `login_expired` until the next sign-in. */
+    private val loginExpiredProvider: () -> Boolean = { me.code4me.services.state.getAuthState().isLoginExpired() },
     private val serverFactory: () -> HttpServer = { HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0) },
 ) : AutoCloseable {
     private val log = thisLogger()
@@ -112,6 +114,7 @@ internal class ManagedAuthBridge(
             if (closed || !runCatching(signedInProvider).getOrDefault(false)) {
                 return respond(exchange, 401, "{\"error\":\"signed_out\"}")
             }
+            if (loginExpired()) return respondLoginExpired(exchange)
             val rawBody = exchange.requestBody.readNBytes(MAX_REQUEST_BYTES + 1)
             if (rawBody.size > MAX_REQUEST_BYTES) {
                 return respond(exchange, 413, "{\"error\":\"request_too_large\"}")
@@ -170,10 +173,31 @@ internal class ManagedAuthBridge(
             }
             respond(exchange, 200, JsonObject(result).toString())
         } catch (e: Exception) {
+            if (loginExpired()) {
+                // The grant met the server's refusal of the stored login: an expected state, one line.
+                log.info("Managed grant refused: the stored login has expired")
+                return respondLoginExpired(exchange)
+            }
             log.warn("Managed grant bridge request failed", e)
             respond(exchange, 502, "{\"error\":\"grant_unavailable\"}")
         }
     }
+
+    private fun loginExpired(): Boolean = runCatching(loginExpiredProvider).getOrDefault(false)
+
+    /**
+     * `401 {"error":"login_expired","message":...}`: the agent runtime reads both (its bridge
+     * refusal reason); the sentence is what a participant must do.
+     */
+    private fun respondLoginExpired(exchange: HttpExchange) =
+        respond(
+            exchange,
+            401,
+            buildJsonObject {
+                put("error", "login_expired")
+                put("message", me.code4me.services.state.LoginExpiredTexts.AGENT_MESSAGE)
+            }.toString(),
+        )
 
     private fun handleStatus(exchange: HttpExchange) {
         if (exchange.requestMethod != "GET") return respond(exchange, 405, "{\"error\":\"method_not_allowed\"}")

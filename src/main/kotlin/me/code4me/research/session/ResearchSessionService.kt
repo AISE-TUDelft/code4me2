@@ -293,6 +293,8 @@ class ResearchSessionService internal constructor(
             accountEnrollmentIds = emptySet()
             revokeRestore()
             resetManager(quarantine = true, enrollmentHint = enrollmentSettings()?.enrollmentId())
+            // The hint names an enrollment of the old server (issue 28).
+            forgetEnrollmentHint()
         }
         val settings = enrollmentSettings()
         val discovery = discoverEnrollment()
@@ -389,7 +391,9 @@ class ResearchSessionService internal constructor(
      * server refused), the token generation of the sign-in that may restore the
      * quarantined copy once it proved it is the same participant
      * ([RestorableQuarantines]); `null` (every other sign-out) revokes what this
-     * context could still restore.
+     * context could still restore and forgets the project's enrollment hint
+     * (issue 28: it is what shows someone with an expired login as a participant;
+     * a new sign-in's reconciliation sets it again for a member).
      */
     fun onLogout(restoreGeneration: Long? = null) {
         accountEnrollmentIds = emptySet()
@@ -405,6 +409,20 @@ class ResearchSessionService internal constructor(
             restoreGeneration = restoreGeneration,
             restoreEraseEpoch = eraseEpoch,
         )
+        if (restoreGeneration == null) forgetEnrollmentHint()
+    }
+
+    /**
+     * The manager confirmed that the server revoked [enrollmentId]: the project's
+     * enrollment hint is forgotten when it names that enrollment (issue 28).
+     */
+    internal fun enrollmentRevoked(enrollmentId: String) {
+        runCatching { enrollmentSettings()?.takeIf { it.enrollmentId() == enrollmentId }?.clear() }
+    }
+
+    /** Forget the project's enrollment hint (after it was used to stop and quarantine or erase the context). */
+    private fun forgetEnrollmentHint() {
+        runCatching { enrollmentSettings()?.clear() }
     }
 
     /**
@@ -422,6 +440,7 @@ class ResearchSessionService internal constructor(
     fun onErase(): Boolean {
         revokeRestore()
         return resetManager(quarantine = true, discard = true, enrollmentHint = enrollmentSettings()?.enrollmentId())
+            .also { forgetEnrollmentHint() }
     }
 
     override fun dispose() {
@@ -476,7 +495,10 @@ class ResearchSessionService internal constructor(
             projectKey = projectKeyForSession(),
             transport = participantTransport(origin, { environment() }),
             compatibility = pluginCompatibility(),
-            spoolProvider = { enrollmentId -> DurableSpool(spoolDirectory(enrollmentId)) },
+            // One spool per directory in this process (DurableSpool.forDirectory): the spill
+            // import, the session's IPC endpoint and uploader, and an earlier manager still
+            // draining share it, so a compaction can never delete another opener's append.
+            spoolProvider = { enrollmentId -> DurableSpool.forDirectory(spoolDirectory(enrollmentId)) },
             spoolDirectoryProvider = { enrollmentId -> spoolDirectory(enrollmentId) },
             source = project.getService(IntellijIdeActivitySource::class.java),
             proxyRuntimeResolver =
@@ -506,7 +528,15 @@ class ResearchSessionService internal constructor(
             httpClient = CookieAwareApiClient.sharedOkHttpClient,
             hostPreflightProvider = { hostPreflight() },
             reauthenticate = { reacquireBackendSession() },
+            loginExpired = { runCatching { getAuthState().isLoginExpired() }.getOrDefault(false) },
+            onEnrollmentRevoked = { enrollmentId -> enrollmentRevoked(enrollmentId) },
             proxyPreflight = ProxyPreflight.PRODUCTION,
+            // The proxy preflight runs beside the agent self-check on an application pooled
+            // thread: both wait on subprocesses, which must never block the common ForkJoinPool.
+            preflightExecutor = com.intellij.util.concurrency.AppExecutorUtil.getAppExecutorService(),
+            // Decision 09: the IPC endpoint records the proxy's write intents where the IDE
+            // source that marks IDE events reads them (one project service, one registry).
+            agentWriteIntents = project.getService(IntellijIdeActivitySource::class.java).writeIntents,
         )
     }
 

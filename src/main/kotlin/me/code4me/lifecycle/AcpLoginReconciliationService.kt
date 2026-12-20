@@ -21,6 +21,7 @@ import me.code4me.services.agent.mayPrepareDeveloperAgents
 import me.code4me.services.app.getAppService
 import me.code4me.services.project.getProjectTokenService
 import me.code4me.services.state.AuthSettings
+import me.code4me.services.state.LOGIN_EXPIRED_PROPERTY
 import me.code4me.services.state.TOKEN_PROPERTY
 import me.code4me.services.state.TokenRemovalReason
 import me.code4me.services.state.getAuthState
@@ -29,7 +30,6 @@ import me.code4me.utils.notification.AcpPreparationLease
 import me.code4me.utils.notification.getAcpPreparationProgress
 import java.beans.PropertyChangeEvent
 import java.beans.PropertyChangeListener
-import java.util.concurrent.CompletableFuture
 
 fun getAcpLoginReconciliationService(project: Project): AcpLoginReconciliationService = project.service()
 
@@ -88,8 +88,16 @@ internal class AcpLoginReconciliationController(
     private val cleanup: (quarantine: Boolean, restoreGeneration: Long?) -> Unit,
     private val retryDelaysMs: List<Long> = DEFAULT_RETRY_DELAYS_MS,
     private val onPreparingChanged: (Boolean) -> Unit = {},
+    /** The live state: whether the stored login is marked expired now ([AuthSettings.isLoginExpired]). */
+    private val isLoginExpired: () -> Boolean = { false },
 ) {
     private val lock = Any()
+
+    /**
+     * Moves with every change of the login's expiry seen here ([loginExpiryChanged], [loginExpired],
+     * [loginConfirmed]); an attempt started before a change never ends its generation (issue 27).
+     */
+    private var expiryVersion = 0L
     private var disposed = false
     private var started = false
     private var authenticated = false
@@ -163,6 +171,63 @@ internal class AcpLoginReconciliationController(
         runGeneration?.let(::requestRun)
     }
 
+    /**
+     * The stored login was marked expired (issue 26): this generation asks the server nothing
+     * more. A retry waiting is cancelled, the preparation feedback ends, and session readiness
+     * does not start an attempt; an attempt still running ends by itself
+     * ([reconcileUnlessLoginExpired]). A new token starts a new generation as before.
+     */
+    fun loginExpired() {
+        synchronized(lock) { stopForExpiredLoginLocked() }
+    }
+
+    /** The same login was stored again and its expiry ended (no token event): reconcile again. */
+    fun loginConfirmed() {
+        val runGeneration = synchronized(lock) { resumeLocked() } ?: return
+        requestRun(runGeneration)
+    }
+
+    /**
+     * The login's expiry changed (`LOGIN_EXPIRED_PROPERTY`, issue 27): acts on the live state read
+     * under the controller lock, never on the event's value, which may arrive late (it is fired
+     * outside the auth lock) or out of order. Expired: stopped as [loginExpired]; signed in and not
+     * expired: one more attempt as [loginConfirmed], also when one is running (its result then
+     * does not end the generation).
+     */
+    fun loginExpiryChanged() {
+        val runGeneration =
+            synchronized(lock) {
+                if (isLoginExpired()) {
+                    stopForExpiredLoginLocked()
+                    null
+                } else {
+                    resumeLocked()
+                }
+            } ?: return
+        requestRun(runGeneration)
+    }
+
+    private fun stopForExpiredLoginLocked() {
+        if (disposed || !started || !authenticated) return
+        expiryVersion++
+        retryTask?.cancel()
+        retryTask = null
+        retryIndex = 0
+        rerunRequested = false
+        if (!running) completedGeneration = generation
+        reportPreparing(false)
+    }
+
+    /** The generation to run once more, or `null` when there is none. */
+    private fun resumeLocked(): Long? {
+        if (disposed || !started || !authenticated) return null
+        expiryVersion++
+        completedGeneration = -1L
+        retryIndex = 0
+        reportPreparing(true)
+        return generation
+    }
+
     /** Session readiness or an explicit retry signal. */
     fun trigger() {
         val currentGeneration = synchronized(lock) {
@@ -214,11 +279,15 @@ internal class AcpLoginReconciliationController(
                 return
             }
             running = true
-            scheduler.execute { runAttempt(requestedGeneration) }
+            val version = expiryVersion
+            scheduler.execute { runAttempt(requestedGeneration, version) }
         }
     }
 
-    private fun runAttempt(attemptGeneration: Long) {
+    private fun runAttempt(
+        attemptGeneration: Long,
+        attemptExpiryVersion: Long,
+    ) {
         val result =
             try {
                 attempt { isCurrent(attemptGeneration) }
@@ -238,7 +307,18 @@ internal class AcpLoginReconciliationController(
         synchronized(lock) {
             if (!isCurrentLocked(attemptGeneration)) {
                 stale = true
-            } else if (result == ReconciliationAttemptResult.COMPLETE) {
+            } else if (
+                result == ReconciliationAttemptResult.COMPLETE && attemptExpiryVersion != expiryVersion &&
+                !runCatching(isLoginExpired).getOrDefault(false)
+            ) {
+                // The expiry changed while this attempt ran (it may have completed for a login that
+                // was expired then) and the login is live now: one more attempt, never the end.
+                running = false
+                rerunRequested = false
+                runImmediately = true
+            } else if (result == ReconciliationAttemptResult.COMPLETE || runCatching(isLoginExpired).getOrDefault(false)) {
+                // An attempt that failed after the login was marked expired ends the generation too:
+                // nothing is retried with a refused login; the next sign-in starts again (issue 28).
                 running = false
                 completedGeneration = attemptGeneration
                 rerunRequested = false
@@ -383,6 +463,55 @@ internal fun restoreGenerationFor(
         )
     }.getOrNull()
 
+/**
+ * The reconciliation's listener for [me.code4me.services.state.LOGIN_EXPIRED_PROPERTY]: the event
+ * only says that the expiry changed; the controller reads the live state (issue 27).
+ */
+internal fun loginExpiryListenerFor(controller: AcpLoginReconciliationController): PropertyChangeListener =
+    PropertyChangeListener { controller.loginExpiryChanged() }
+
+/**
+ * One reconciliation attempt that never asks the server with a login it refused (issue 26): an
+ * expired login ([me.code4me.services.state.AuthSettings.isLoginExpired]) completes the attempt
+ * without a request, and so does a session request that found it expired. The generation then
+ * waits for a new sign-in (a token event) or the same login stored again
+ * ([AcpLoginReconciliationController.loginConfirmed]). Any other failure is rethrown (a retry).
+ */
+internal fun reconcileUnlessLoginExpired(
+    loginExpired: () -> Boolean,
+    acquireSession: () -> Unit,
+    reconcile: () -> ReconciliationAttemptResult,
+): ReconciliationAttemptResult {
+    if (loginExpired()) return ReconciliationAttemptResult.COMPLETE
+    try {
+        acquireSession()
+    } catch (failure: Exception) {
+        if (loginExpired()) return ReconciliationAttemptResult.COMPLETE
+        throw failure
+    }
+    return reconcile()
+}
+
+/**
+ * Activates the project in the current server session, then reconciles research; `null` when
+ * the activation is not ready (the attempt retries).
+ *
+ * Every ACP grant (the research proxy's included) needs the project activated, and the research
+ * reconciliation registers the research ACP entry and starts the study session. They used to
+ * overlap (the activation on the common ForkJoinPool): when the activation failed, the attempt
+ * retried with the entry already registered, and a chat started before the retry had its
+ * grants refused with HTTP 401. Serial again, as before the optimization: the activation is one
+ * request (none once the project is activated in this server session), small next to the agent
+ * preparation it now precedes.
+ */
+internal fun reconcileProjectThenResearch(
+    activateProject: () -> Boolean,
+    reconcileResearch: () -> ResearchReconciliationResult,
+): ResearchReconciliationResult? {
+    if (!activateProject()) return null
+    return reconcileResearch()
+}
+
 /** Persistent, project-scoped owner for post-login research/direct ACP setup. */
 @Service(Service.Level.PROJECT)
 class AcpLoginReconciliationService(private val project: Project) : Disposable {
@@ -405,6 +534,7 @@ class AcpLoginReconciliationService(private val project: Project) : Disposable {
                     automaticPreparation = null
                 }
             },
+            isLoginExpired = { authState.isLoginExpired() },
         )
     private val authListener =
         PropertyChangeListener { event ->
@@ -417,6 +547,7 @@ class AcpLoginReconciliationService(private val project: Project) : Disposable {
             preparationProgress.cancelAll()
             controller.authenticationChanged(!token.isNullOrBlank(), restoreGenerationFor(event, authState))
         }
+    private val loginExpiryListener = loginExpiryListenerFor(controller)
     private val sessionReadyListener: () -> Unit = { controller.trigger() }
     private var started = false
     private var disposed = false
@@ -426,6 +557,7 @@ class AcpLoginReconciliationService(private val project: Project) : Disposable {
         if (disposed || started || project.isDisposed) return
         started = true
         authState.addPropertyChangeListener(TOKEN_PROPERTY, authListener)
+        authState.addPropertyChangeListener(LOGIN_EXPIRED_PROPERTY, loginExpiryListener)
         appService.addSessionReadyListener(sessionReadyListener)
         controller.start(authState.isAuthenticated())
     }
@@ -434,17 +566,25 @@ class AcpLoginReconciliationService(private val project: Project) : Disposable {
         if (!isCurrent() || project.isDisposed) return ReconciliationAttemptResult.RETRY
         // The token notification is synchronous and precedes session acquisition.
         // Acquire here as part of the retry loop so a failed UI/startup handoff
-        // can recover without another login or project reopen.
-        appService.acquireSessionForReconciliation()
+        // can recover without another login or project reopen. A login the server
+        // refused is not asked with again (issue 26).
+        val result =
+            reconcileUnlessLoginExpired(
+                loginExpired = { authState.isLoginExpired() },
+                acquireSession = { appService.acquireSessionForReconciliation() },
+            ) { reconcileInSession(isCurrent) }
+        if (authState.isLoginExpired()) log.info("The stored login has expired; ACP reconciliation waits for a new sign-in")
+        return result
+    }
+
+    private fun reconcileInSession(isCurrent: () -> Boolean): ReconciliationAttemptResult {
         if (!isCurrent() || project.isDisposed) return ReconciliationAttemptResult.RETRY
-        // Every ACP grant (research proxy included) needs this project activated
-        // in the current server session, while research membership discovery and
-        // bootstrap only need the user session cookie. Overlap them so first login
-        // does not pay for an extra serial HTTP round-trip before starting setup.
-        val projectActivation = CompletableFuture.supplyAsync { ensureProjectActivated() }
-        val research = ResearchSessionService.getInstance(project).reconcileFromServer(isCurrent)
-        val projectActivated = runCatching { projectActivation.get() }.getOrDefault(false)
-        if (!projectActivated) {
+        val research =
+            reconcileProjectThenResearch(
+                activateProject = ::ensureProjectActivated,
+                reconcileResearch = { ResearchSessionService.getInstance(project).reconcileFromServer(isCurrent) },
+            )
+        if (research == null) {
             log.info("Project activation is not ready; ACP reconciliation will retry")
             return ReconciliationAttemptResult.RETRY
         }
@@ -536,6 +676,7 @@ class AcpLoginReconciliationService(private val project: Project) : Disposable {
         disposed = true
         if (started) {
             authState.removePropertyChangeListener(TOKEN_PROPERTY, authListener)
+            authState.removePropertyChangeListener(LOGIN_EXPIRED_PROPERTY, loginExpiryListener)
             appService.removeSessionReadyListener(sessionReadyListener)
         }
         controller.dispose()

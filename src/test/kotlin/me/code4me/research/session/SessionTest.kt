@@ -380,6 +380,8 @@ class ResearchSessionManagerTest {
             DurableSpool(root.resolve(ResearchSessionManager.opaqueSpoolKey(enrollmentId)))
         },
         projectKey: String = "project-under-test",
+        agentWriteIntents: me.code4me.research.ide.AgentWriteIntents? = null,
+        runIdFactory: () -> String = { "run-${java.util.UUID.randomUUID()}" },
     ): ResearchSessionManager =
         ResearchSessionManager(
             projectKey = projectKey,
@@ -391,7 +393,8 @@ class ResearchSessionManagerTest {
             clock = clock::nowMs,
             instantClock = clock::nowInstant,
             sessionIdFactory = { "session-${java.util.UUID.randomUUID()}" },
-            runIdFactory = { "run-${java.util.UUID.randomUUID()}" },
+            runIdFactory = runIdFactory,
+            agentWriteIntents = agentWriteIntents,
         )
 
     private fun activity(signalProjectKey: String = "project-under-test"): IdeActivitySignal =
@@ -664,6 +667,30 @@ class ResearchSessionManagerTest {
         assertTrue(reactivation is ResearchActivationResult.Blocked)
     }
 
+    /**
+     * Decision 09: a window's study-agent write intents belong to its activation's run; none
+     * outlives it. Review L5: the registry is the window's, so stopping one activation forgets only
+     * its own run's intents; another activation's stay.
+     */
+    @Test
+    fun `stopping the session forgets every study agent write intent of its run, and only those`() {
+        val intents = me.code4me.research.ide.AgentWriteIntents(realPath = { null })
+        val manager = manager(validTransport(), agentWriteIntents = intents, runIdFactory = { "run-1" })
+        assertTrue(manager.activate("enrollment-1") is ResearchActivationResult.Activated)
+        intents.begin("i-1", "/work/a.kt", "chat-1", "run-1")
+        intents.begin("i-2", "/work/b.kt", "chat-2", "run-2")
+        assertEquals(2, intents.size)
+
+        manager.stop()
+
+        assertEquals(emptyList<me.code4me.research.ide.AgentWriteMatch>(), intents.matching("/work/a.kt"), "this activation's intent outlived it")
+        assertEquals(
+            listOf(me.code4me.research.ide.AgentWriteMatch("run-2", "chat-2")),
+            intents.matching("/work/b.kt"),
+            "another activation's intent was cleared",
+        )
+    }
+
     @Test
     fun `stop before activation is safe and reports no session`() {
         val manager = manager(validTransport())
@@ -837,10 +864,41 @@ class ResearchSessionManagerTest {
                         it == "action_category" ||
                         it == "count" ||
                         it == "phase" ||
-                        it == "exit_code"
+                        it == "exit_code" ||
+                        // Decision 09: the closed-set actor mark of every ide.* event.
+                        it == "actor_kind" ||
+                        it == "actor_reason" ||
+                        it == "actor_run_id" ||
+                        it == "actor_session_id"
                 },
             )
         }
+    }
+
+    /**
+     * Repair round 1.5: an IDE event the spool could not store (its directory gone, the spool
+     * ended by a sign-out) was swallowed without a trace. Every loss must be counted (R6): it is
+     * reported with the local telemetry loss.
+     */
+    @Test
+    fun `an IDE event the spool could not store is counted as lost`() {
+        val source = FakeIdeSource()
+        val directory = root.resolve("lost-ide-event-spool")
+        val spool = DurableSpool(directory)
+        val manager = manager(validTransport(), source = source, spoolProvider = { spool })
+        assertTrue(manager.activate("enrollment-1") is ResearchActivationResult.Activated)
+        source.push(activity())
+        assertEquals(1, spool.pending().count { it.event.unknownEventType == null })
+        assertNull(manager.state().droppedTelemetryCount, "nothing lost and no proxy status: unknown")
+
+        assertTrue(DurableSpool.deleteDirectory(directory))
+        source.push(activity())
+
+        // Review L4: without a status file the proxies' loss is unknown, and unknown plus the lost
+        // IDE event must stay unknown, never a definite 1. With a status file the loss is a
+        // definite count in ide.json (ResearchProxyStatusTest, ProxyDeliveryStatusTest).
+        assertNull(manager.state().droppedTelemetryCount, "unknown plus one lost IDE event is not a definite 1")
+        manager.stop()
     }
 
     private companion object {
@@ -2872,6 +2930,7 @@ class ResearchSessionMaintenanceTest {
         discovery: (() -> EnrollmentDiscovery)? = null,
         source: IdeActivitySource? = null,
         clockMs: () -> Long = { VALID_NOW.toEpochMilli() },
+        onEnrollmentRevoked: (String) -> Unit = { },
     ): ResearchSessionManager =
         ResearchSessionManager(
             projectKey = "project-under-test",
@@ -2889,6 +2948,7 @@ class ResearchSessionMaintenanceTest {
             sessionIdFactory = { "session-1" },
             runIdFactory = { "run-1" },
             enrollmentDiscoveryProvider = discovery,
+            onEnrollmentRevoked = onEnrollmentRevoked,
         )
 
     // ------------------------------------------------------------------
@@ -3323,6 +3383,34 @@ class ResearchSessionMaintenanceTest {
         assertEquals(SessionState.REVOKED, manager.currentSession?.state)
         assertTrue(delivery.closed, "revocation must tear the uploader down")
         assertTrue(scheduler.cancelled.isNotEmpty())
+    }
+
+    /**
+     * Issue 28 item 2: a confirmed revocation tells the research service, which forgets the project's
+     * enrollment hint; a refusal that is not a confirmed revocation (a stopped study) does not.
+     */
+    @Test
+    fun `a confirmed revocation is reported once with its enrollment, and a stopped study is not`() {
+        for ((code, reported) in listOf("REVOKED" to listOf("enrollment-1"), "STUDY_STOPPED" to emptyList())) {
+            var refused = false
+            val http =
+                MaintenanceHttp { request ->
+                    when {
+                        request.url.encodedPath.endsWith("/heartbeat") && refused -> jsonResponse(request, 403, terminalBody(code))
+                        request.url.encodedPath.endsWith("/heartbeat") -> jsonResponse(request, 200, heartbeatBody(30L))
+                        else -> jsonResponse(request, 201, createBody(30L))
+                    }
+                }
+            val revocations = mutableListOf<String>()
+            val transport = SequenceTransport(listOf(manifestWithCapability("capability-1", "2026-01-01T01:00:00Z", "session-1")))
+            val manager = manager(http, transport, FakeDelivery(), FakeScheduler(), onEnrollmentRevoked = { revocations += it })
+            manager.activate("enrollment-1")
+            refused = true
+
+            manager.performMaintenance()
+
+            assertEquals(reported, revocations, code)
+        }
     }
 
     @Test
@@ -4158,6 +4246,56 @@ class ResearchSessionMaintenanceTest {
         assertFalse(Files.exists(credentialFile), "deactivation must delete the credential file")
         assertNull(credentialFileIn(fixture.researchRoot))
         assertFalse(Files.readString(fixture.registry).contains(AcpHostRegistration.DEFAULT_ENTRY_NAME), "the entry is removed on stop")
+    }
+
+    /**
+     * Issue 06: Goose keeps its secrets in the OS keyring by default, and that keychain item
+     * trusts only the Goose binary that created it (macOS asks for the login password). A study
+     * Goose gets every setting from the plugin, so it is told not to use the keyring at all.
+     */
+    @Test
+    fun `a study Goose is launched without the OS keyring, and a non-Goose arm is left alone`() {
+        val fixture = gatewayFixture()
+        val goose = gatewayManager(fixture, sessionsHttp { 30L }, SequenceTransport(listOf(gooseManifest("capability-1", "session-1"))))
+
+        val launched = goose.activate("enrollment-1")
+
+        assertTrue(launched is ResearchActivationResult.Activated, (launched as? ResearchActivationResult.Blocked)?.detail)
+        val args = entryArgs(fixture.registry)
+        val overrides = agentEnvOverrides(args)
+        assertTrue(overrides.contains("GOOSE_DISABLE_KEYRING=1"), overrides.toString())
+        assertTrue(
+            args.indexOf("GOOSE_DISABLE_KEYRING=1") < args.indexOf(AcpHostRegistration.AGENT_CMD_FLAG),
+            "agent env flags must precede the --agent-cmd REMAINDER",
+        )
+        // Provider settings come from the plugin: the gateway host, the provider and the plugin's state directory.
+        assertTrue(overrides.any { it.startsWith("OPENAI_HOST=") } && overrides.contains("GOOSE_PROVIDER=openai"), overrides.toString())
+        assertTrue(overrides.any { it.startsWith("GOOSE_PATH_ROOT=") }, overrides.toString())
+        goose.stop()
+
+        val neutral = gatewayFixture()
+        val other =
+            gatewayManager(
+                neutral,
+                sessionsHttp { 30L },
+                SequenceTransport(
+                    listOf(
+                        gooseManifest(
+                            "capability-1",
+                            "session-1",
+                            inferenceCapabilityId = null,
+                            bindings = gatewayBindings(includeRuntime = false),
+                            agentId = "acp-agent",
+                            agentPackage = "acp-agent",
+                            agentCommand = "acp-agent",
+                        ),
+                    ),
+                ),
+            )
+        val result = other.activate("enrollment-1")
+        assertTrue(result is ResearchActivationResult.Activated, (result as? ResearchActivationResult.Blocked)?.detail)
+        assertFalse(agentEnvOverrides(entryArgs(neutral.registry)).any { it.startsWith("GOOSE_DISABLE_KEYRING=") })
+        other.stop()
     }
 
     @Test

@@ -50,10 +50,10 @@ import socket
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 from urllib import error as urllib_error
 from urllib import request as urllib_request
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 
 from research.telemetry.models import CanonicalEventV1
 
@@ -69,7 +69,15 @@ __all__ = [
     "is_answer",
     "is_connection_cut",
     "is_transport_failure",
+    "write_intent_endpoint",
 ]
+
+#: The plugin's write-intent path (decision 09), on the same loopback server as the spool.
+WRITE_INTENT_PATH = "/write-intent"
+
+#: Socket timeout of one write-intent POST. The caller (``write_intents``) bounds the
+#: whole notice by the same second, whatever the socket does.
+WRITE_INTENT_TIMEOUT_SECONDS = 1.0
 
 SCHEMA_VERSION = "1"
 
@@ -325,6 +333,22 @@ def _open_url(request: urllib_request.Request, *, timeout: float):
     return urllib_request.urlopen(request, timeout=timeout)  # noqa: S310
 
 
+def write_intent_endpoint(spool_endpoint: str) -> Optional[str]:
+    """The plugin's ``/write-intent`` URL beside ``spool_endpoint``, or ``None``.
+
+    Only a loopback ``http(s)`` spool has one: a write intent names a file, so it
+    never leaves this machine (a ``file://`` sink or any other host gets none).
+    """
+    try:
+        parsed = urlparse(spool_endpoint)
+        parsed.port  # noqa: B018 - raises ValueError for a malformed port
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http", "https"} or not is_loopback_host(parsed.hostname):
+        return None
+    return urlunparse(parsed._replace(path=WRITE_INTENT_PATH, params="", query="", fragment=""))
+
+
 def _http_transport(endpoint: str, capability: str, payload: dict) -> dict:
     body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     request = urllib_request.Request(
@@ -440,6 +464,47 @@ class LocalSpoolClient:
             if self._capability_value is None:
                 self._capability_value = self._capability.consume()
             return self._capability_value
+
+    @property
+    def write_intent_endpoint(self) -> Optional[str]:
+        """The plugin's ``/write-intent`` URL for this spool, or ``None`` (not loopback http)."""
+        return write_intent_endpoint(self.endpoint)
+
+    def post_write_intent(
+        self,
+        notice: Mapping[str, Any],
+        *,
+        timeout: float = WRITE_INTENT_TIMEOUT_SECONDS,
+    ) -> int:
+        """POST one write-intent notice (decision 09) and return the HTTP status.
+
+        One attempt, never retried, never through an HTTP proxy, with the spool's
+        capability. Raises on a transport failure (refused, reset, timed out) and
+        ``ValueError`` when the spool has no loopback write-intent endpoint. The
+        notice names a file: it goes to the loopback endpoint only and is never put
+        in a diagnostic by this method.
+        """
+        url = self.write_intent_endpoint
+        if url is None:
+            raise ValueError("the spool has no loopback write-intent endpoint")
+        body = json.dumps(dict(notice), separators=(",", ":")).encode("utf-8")
+        request = urllib_request.Request(
+            url,
+            data=body,
+            headers={
+                "Content-Type": "application/json",
+                "X-Research-Capability": self._capability_token(),
+            },
+            method="POST",
+        )
+        try:
+            with _open_url(request, timeout=timeout) as response:
+                response.read()
+                return int(getattr(response, "status", 200))
+        except urllib_error.HTTPError as error:
+            status = int(error.code)
+            error.close()
+            return status
 
     def _emit(self, message: str) -> None:
         if self._diagnostics is not None:

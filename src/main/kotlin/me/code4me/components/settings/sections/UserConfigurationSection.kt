@@ -27,8 +27,10 @@ import me.code4me.services.app.DataErasureException
 import me.code4me.services.app.ErasedDataCounts
 import me.code4me.services.app.accountDeletionRefusal
 import me.code4me.services.app.getAppService
+import me.code4me.services.state.AuthSettings
+import me.code4me.services.state.CredentialStoreBusyException
 import me.code4me.services.state.AuthState
-import me.code4me.services.state.tokenRemovalReasonOf
+import me.code4me.services.state.LoginExpiredTexts
 import me.code4me.settings.Code4MeConfigurable
 import java.awt.BorderLayout
 import java.awt.Component
@@ -51,6 +53,59 @@ import javax.swing.JLabel
 import javax.swing.JPanel
 import javax.swing.Timer
 import javax.swing.border.AbstractBorder
+
+/** The profile the server returned for the signed-in user. */
+internal data class FetchedProfile(
+    val name: String,
+    val email: String,
+    val verified: Boolean?,
+)
+
+/**
+ * Opening the user page fetches the profile and stores it. A failure never removes the sign-in
+ * (issue 25): an HTTP 401 marks the stored login expired ([AuthSettings.withStoredLogin]), and the
+ * Code4Me page then offers the sign-in form; a network error, a timeout or a 5xx leaves the sign-in
+ * and the stored profile as they were. A credential store that is busy on the UI thread
+ * ([CredentialStoreBusyException]) is not a failure of the sign-in either (issue 24).
+ */
+internal fun refreshProfileOnOpen(
+    authState: AuthSettings,
+    fetchProfile: () -> FetchedProfile,
+) {
+    try {
+        val profile = authState.withStoredLogin { fetchProfile() }
+        authState.setUserName(profile.name)
+        authState.setUserEmail(profile.email)
+        authState.setVerified(profile.verified)
+    } catch (_: CredentialStoreBusyException) {
+        // Logged (as a warning) by the setter; the next opening stores the profile.
+    } catch (e: Exception) {
+        PROFILE_LOG.warn("The Code4Me profile could not be refreshed; the sign-in is kept: ${e.message}")
+    }
+}
+
+private val PROFILE_LOG = com.intellij.openapi.diagnostic.Logger.getInstance(UserSection::class.java)
+
+/**
+ * The profile dialog's save: [update] (`AppService.updateUser`) sends [updateUser] and stores the
+ * new name and e-mail once the server accepted them; they are not stored a second time here, which
+ * kept the UI thread waiting up to three times the busy-store bound (issue 26, Gemini L4).
+ */
+internal fun saveProfileEdit(
+    updateUser: UpdateUser,
+    update: (UpdateUser) -> Unit,
+) {
+    update(updateUser)
+}
+
+/** Runs a store call from a UI action; a busy credential store (issue 24) skips it, the action goes on. */
+internal fun storeIfNotBusy(store: () -> Unit) {
+    try {
+        store()
+    } catch (_: CredentialStoreBusyException) {
+        // Logged (as a warning) where it was thrown; nothing was stored, nothing else changes.
+    }
+}
 
 /**
  * Settings section for user profile management.
@@ -126,14 +181,9 @@ class UserSection(
             LOG.warn("UserSection initialized without authentication")
             authState.clearUserData()
         } else {
-            try {
-                val currentUser = getAppService().getCurrentUser()
-                authState.setUserName(currentUser.user.name)
-                authState.setUserEmail(currentUser.user.email)
-                authState.setVerified(currentUser.user.verified)
-            } catch (e: Exception) {
-                // remove user data if fetching fails; only an HTTP 401 counts as a refused login
-                authState.clearUserData(tokenRemovalReasonOf(e))
+            refreshProfileOnOpen(authState) {
+                val user = getAppService().getCurrentUser().user
+                FetchedProfile(user.name, user.email, user.verified)
             }
             LOG.debug("UserSection initialized")
         }
@@ -420,8 +470,20 @@ class UserSection(
                         val recheckButton = createStyledButton("Recheck Status", ButtonType.SECONDARY)
                         recheckButton.toolTipText = "Check if your account has been verified"
                         recheckButton.addActionListener {
-                            val verified = appService.isUserVerified()
-                            authState.setVerified(verified)
+                            // No answer (offline, or a login the server refused) is no "not verified".
+                            val verified = appService.checkUserVerified()
+                            if (verified == null) {
+                                Messages.showInfoMessage(
+                                    if (authState.isLoginExpired()) {
+                                        LoginExpiredTexts.STATUS_HINT
+                                    } else {
+                                        "The verification status could not be checked. Try again later."
+                                    },
+                                    "Verification Status",
+                                )
+                                return@addActionListener
+                            }
+                            storeIfNotBusy { authState.setVerified(verified) }
                             if (verified) {
                                 // Update the UI to show verified status
                                 updateVerificationContent(verificationCard)
@@ -684,10 +746,7 @@ class UserSection(
                 return
             }
 
-            appService.updateUser(updateUser)
-
-            updateUser.name?.let { authState.setUserName(it) }
-            updateUser.email?.let { authState.setUserEmail(it) }
+            saveProfileEdit(updateUser, appService::updateUser)
 
             refreshUserInfoUI()
             refreshVerificationUI()

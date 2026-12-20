@@ -468,6 +468,16 @@ class AuthenticationSection : SettingsSection {
         LOG.debug("Switched back to login mode")
     }
 
+    /**
+     * Fills in [email] (the account whose login expired, issue 25) unless the participant typed one,
+     * and shows the login (not the sign-up) form.
+     */
+    fun prefillEmail(email: String?) {
+        if (email.isNullOrBlank() || emailField.text.isNotBlank()) return
+        emailField.text = email
+        if (authModeToggle.isSelected || currentAuthMode != AuthMode.LOGIN) switchToLoginMode()
+    }
+
     override fun applyTo(
         builder: FormBuilder,
         stateValueFields: MutableList<StateValueField<*>>,
@@ -819,10 +829,10 @@ class AuthenticationSection : SettingsSection {
             val token = if (isSignupMode) performSignup(fullName, email, password) else performLogin(email, password)
 
             if (token != null) {
-                // Store authentication data
-                authState.setToken(token)
-                authState.setUserEmail(email)
-
+                // AppService.authenticateUser already stored this login (token, name, e-mail).
+                // Storing the token a second time here moved the token generation past the restore
+                // grant of the expired login it replaced, so what that login held back was never
+                // restored (issue 26).
                 if (isSignupMode) {
                     authState.setUserName(fullName)
                 }

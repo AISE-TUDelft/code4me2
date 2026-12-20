@@ -490,6 +490,68 @@ class ResearchSpoolIpcServerTest {
 
     private fun tempSpool(): DurableSpool = DurableSpool(Files.createTempDirectory("spool-ipc"))
 
+    /**
+     * Issue 15 claim 4: after the one-write batch append failed, the per-event fallback asked
+     * which ids exist and appended in two separate spool calls. Two IPC threads delivering the
+     * same event id (a proxy resending after a timeout) could both find it absent and both
+     * append it.
+     */
+    @Test
+    fun `the per-event fallback never appends one event id twice for two concurrent requests`() {
+        val directory = Files.createTempDirectory("spool-ipc-fallback-race")
+        val spool = io.mockk.spyk(DurableSpool(directory))
+        // The one-write batch append fails (a disk hiccup), so both requests take the fallback.
+        io.mockk.every { spool.appendUniqueBatch(match<List<CanonicalEvent>> { it.size > 1 }) } throws java.io.IOException("disk hiccup")
+        // Both requests look the ids up before either appends (the window the fallback had).
+        val bothLookedUp = java.util.concurrent.CyclicBarrier(2)
+        io.mockk.every { spool.existingEventIds(any()) } answers {
+            val known = callOriginal()
+            runCatching { bothLookedUp.await(5, java.util.concurrent.TimeUnit.SECONDS) }
+            known
+        }
+        val (shared, first, second) = events(3)
+        withServer(spool) { server ->
+            val responses = java.util.concurrent.ConcurrentHashMap<Int, Map<String, Any?>>()
+            val requests =
+                listOf(listOf(shared, first), listOf(shared, second)).mapIndexed { index, batch ->
+                    Thread { responses[index] = json(post(server.endpointUrl, body(batch), server.capability)) }.apply { start() }
+                }
+            requests.forEach { it.join(10_000) }
+
+            val acceptedShared = responses.values.count { shared.eventId in stringList(it, "accepted") }
+            val duplicateShared = responses.values.count { shared.eventId in stringList(it, "duplicate") }
+            assertEquals(1, acceptedShared, "$responses")
+            assertEquals(1, duplicateShared, "$responses")
+        }
+        // Reopened from disk: three events, each stored once.
+        assertEquals(3, DurableSpool(directory).stats().totalCount, "an event id was appended twice")
+        assertEquals(setOf(shared.eventId, first.eventId, second.eventId), DurableSpool(directory).pending().map { it.eventId }.toSet())
+    }
+
+    /**
+     * Repair round 1.5: a request none of whose events could be stored (the spool directory is
+     * gone, the spool was ended by a sign-out, a scanner locks the file) was answered 200 with
+     * every event `append_failed`. The proxy takes any 2xx as an answer: it neither retries nor
+     * spills, so the events were dropped. The documented contract (`spool_client.py`) is a 5xx,
+     * which the proxy retries and, once the IDE is gone, spills.
+     */
+    @Test
+    fun `events the spool could not store are answered with a 5xx, so the proxy retries or spills them`() {
+        for (how in listOf("directory gone", "spool ended")) {
+            val directory = Files.createTempDirectory("spool-ipc-unstorable").resolve("spool")
+            val spool = DurableSpool.forDirectory(directory)
+            withServer(spool) { server ->
+                when (how) {
+                    "directory gone" -> SpoolDirectories.deleteTree(directory) // as baseline 948e337 saw it
+                    "spool ended" -> spool.quarantine()
+                }
+                val response = post(server.endpointUrl, body(events(2)), server.capability)
+
+                assertEquals(500, response.statusCode(), "$how: ${response.body()}")
+            }
+        }
+    }
+
     @Test
     fun `proxy events are bound to the IPC session before durable acknowledgement`() {
         val directory = Files.createTempDirectory("spool-ipc-context")
@@ -885,6 +947,66 @@ class SpoolUploaderTest {
         )
         assertTrue(spool.pending().isEmpty())
         assertEquals(0, uploader.state().discardedCount)
+    }
+
+    /**
+     * Repair round 1.5: an uploader whose spool was ended (a sign-out quarantined it) while its
+     * request was in flight must not write its terminal marker into the directory a newer spool
+     * recreated at the same path: it would silence the next account's delivery.
+     */
+    @Test
+    fun `an uploader whose spool ended mid-request never writes its terminal marker into the new directory`() {
+        val directory = Files.createTempDirectory("spool-uploader-ended").resolve("spool")
+        val spool = DurableSpool.forDirectory(directory)
+        spool.append(events(1).single())
+        val inFlight = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val (uploader, _) =
+            uploader(spool) {
+                inFlight.countDown()
+                assertTrue(release.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                response(401, "")
+            }
+        val upload = Thread { uploader.uploadOnce() }.apply { start() }
+        assertTrue(inFlight.await(10, java.util.concurrent.TimeUnit.SECONDS))
+
+        assertNotNull(spool.quarantine())
+        val fresh = DurableSpool.forDirectory(directory)
+        release.countDown()
+        upload.join(10_000)
+
+        assertFalse(Files.exists(fresh.directory.resolve(SpoolUploader.TERMINAL_MARKER)), "the old session's 401 silenced the new spool")
+    }
+
+    /**
+     * Repair round 2 (review 3.1): the check that the spool is still open and the marker write
+     * were two steps; a sign-out between them let the old session's marker land in the directory
+     * a newer spool had recreated. The check and the write are now one step under the spool.
+     */
+    @Test
+    fun `a sign-out between the ended check and the marker write never lets the marker into the new directory`() {
+        val directory = Files.createTempDirectory("spool-uploader-marker-race").resolve("spool")
+        val real = DurableSpool.forDirectory(directory)
+        real.append(events(1).single())
+        val spool = io.mockk.spyk(real)
+        val signedOut = java.util.concurrent.atomic.AtomicBoolean(false)
+        // Right as the uploader goes to write its marker, a sign-out quarantines the spool and
+        // the next activation recreates the directory. (Before the fix the hook was on
+        // `isEnded`, the separate check the uploader made first: it failed with the marker in
+        // the new directory. The check and the write are now one call, so the hook moved here.)
+        io.mockk.every { spool.writeSideFile(any(), any()) } answers {
+            if (signedOut.compareAndSet(false, true)) {
+                spool.quarantine()
+                DurableSpool.forDirectory(directory)
+            }
+            callOriginal()
+        }
+        val (uploader, _) = uploader(spool) { response(401, "") }
+
+        uploader.uploadOnce()
+
+        assertTrue(signedOut.get(), "the uploader never wrote its marker")
+        assertFalse(Files.exists(directory.resolve(SpoolUploader.TERMINAL_MARKER)), "the old session's marker landed in the new directory")
     }
 
     @Test

@@ -463,6 +463,7 @@ class SessionRotationTest {
         authRetryBlockAfterMs: Long = ResearchSessionManager.AUTH_RETRY_BLOCK_AFTER_MS,
         authRetryInitialDelayMs: Long = ResearchSessionManager.AUTH_RETRY_INITIAL_DELAY_MS,
         authRetryMaxDelayMs: Long = ResearchSessionManager.AUTH_RETRY_MAX_DELAY_MS,
+        loginExpired: () -> Boolean = { false },
         hostPreflight: (() -> HostPreflightResult)? = null,
         projectKey: String = PROJECT_KEY,
         ipc: FakeIpcServer? = FakeIpcServer(),
@@ -511,6 +512,7 @@ class SessionRotationTest {
                 authRetryBlockAfterMs = authRetryBlockAfterMs,
                 authRetryInitialDelayMs = authRetryInitialDelayMs,
                 authRetryMaxDelayMs = authRetryMaxDelayMs,
+                loginExpired = loginExpired,
                 eventExecutor = eventExecutor,
                 spoolDirectoryProvider = spoolDirectoryProvider,
                 spillInboxFiles = spillInboxFiles,
@@ -1018,6 +1020,43 @@ class SessionRotationTest {
 
         assertEquals(3, transport.fetches.get(), "the next tick tries at once, inside the old delay")
         assertEquals(2, reauths.get())
+    }
+
+    /**
+     * Issue 27 item 8 (Opus L4): while the stored login is marked expired, the capability refresh
+     * sends neither a bootstrap nor a sign-in renewal with it, also once a retry delay ran out; the
+     * study keeps collecting into its spool. Once the login is live again the next tick refreshes.
+     */
+    @Test
+    fun `while the stored login is marked expired the capability refresh sends nothing with it`() {
+        var expired = false
+        val reauths = AtomicInteger()
+        val transport = ScriptedTransport(manifest("capability-1", "2026-01-01T00:31:00Z", "session-1"), notAuthenticated())
+        val h =
+            harness(transport, reauthenticate = {
+                reauths.incrementAndGet()
+                false
+            }, loginExpired = { expired })
+        h.activateRunning()
+        val fetchesBefore = transport.fetches.get()
+
+        expired = true
+        h.instant.set(Instant.parse("2026-01-01T00:32:00Z")) // inside the refresh margin
+        repeat(3) {
+            h.manager.performMaintenance()
+            h.epochMs.addAndGet(ResearchSessionManager.AUTH_RETRY_INITIAL_DELAY_MS) // past the first retry delay
+        }
+
+        assertEquals(fetchesBefore, transport.fetches.get(), "a bootstrap was sent with the refused login")
+        assertEquals(0, reauths.get(), "a sign-in renewal was sent with the refused login")
+        assertEquals(SessionState.RUNNING, h.manager.currentSession?.state, "collection goes on")
+
+        expired = false
+        transport.steps.clear()
+        transport.steps.addLast(manifest("capability-2", "2026-01-01T00:40:00Z", "session-1"))
+        h.manager.performMaintenance()
+
+        assertEquals(fetchesBefore + 1, transport.fetches.get(), "the live login refreshes at the next tick")
     }
 
     @Test

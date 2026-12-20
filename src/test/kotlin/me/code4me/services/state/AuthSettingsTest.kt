@@ -1,5 +1,6 @@
 package me.code4me.services.state
 
+import com.intellij.credentialStore.generateServiceName
 import com.intellij.openapi.application.Application
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.project.ProjectManager
@@ -45,14 +46,20 @@ class AuthSettingsTest {
         }
     }
 
+    /**
+     * Issue 26 changed the reused-token case: storing the token already stored is the same login
+     * (the same token is the same account's login), not a newer one, so the deferred work still
+     * runs. A newer login with another token, and a sign-in after a sign-out with the old token
+     * (the test above), still skip it.
+     */
     @Test
-    fun `deferred signed-in work skips a signed-out state and a newer login including a reused token`() {
+    fun `deferred signed-in work skips a signed-out state and a newer login, not the same login stored again`() {
         val signedOut = AuthSettings(null, null, null) { }
         var workRan = false
         assertFalse(signedOut.runIfSignedIn(signedOut.tokenGeneration()) { workRan = true })
         assertFalse(workRan)
 
-        for (replacement in listOf("new-token", "old-token")) {
+        for ((replacement, newerLogin) in listOf("new-token" to true, "old-token" to false)) {
             val settings = AuthSettings(null, null, "old-token") { }
             val erasedGeneration = settings.tokenGeneration()
             assertTrue(settings.runIfSignedIn(erasedGeneration) { workRan = true })
@@ -60,8 +67,8 @@ class AuthSettingsTest {
 
             workRan = false
             settings.setToken(replacement)
-            assertFalse(settings.runIfSignedIn(erasedGeneration) { workRan = true })
-            assertFalse(workRan)
+            assertEquals(!newerLogin, settings.runIfSignedIn(erasedGeneration) { workRan = true }, replacement)
+            assertEquals(!newerLogin, workRan, replacement)
         }
     }
 
@@ -442,11 +449,15 @@ class AuthSettingsTest {
     }
 
     @Test
-    fun `no save is attempted while the IDE does not allow saving, and a cancelled save is not thrown`() {
+    fun `nothing is written while the IDE does not allow saving, and a cancelled save is not thrown`() {
         val pooled = mutableListOf<Runnable>()
         var saves = 0
-        AuthState.saveCredentialStoreSoon(fakeApplication(pooled, saveAllowed = false) { saves++ })
+        val requested = AtomicInteger()
+        // The fake's saveSettings() skips the write while saving is not allowed, as the platform's
+        // ApplicationImpl.saveSettings() does; asking the internal isSaveAllowed() throws.
+        AuthState.saveCredentialStoreSoon(fakeApplication(pooled, saveAllowed = false, requested = requested) { saves++ })
         pooled.single().run()
+        assertEquals(1, requested.get(), "the save is asked of the platform, which decides whether saving is allowed")
         assertEquals(0, saves)
 
         val cancelled = mutableListOf<Runnable>()
@@ -457,13 +468,57 @@ class AuthSettingsTest {
     }
 
     /**
-     * An [Application] that queues [Application.executeOnPooledThread] tasks in [pooled], answers
-     * [Application.isSaveAllowed] with [saveAllowed], runs [saveSettings] for
-     * [Application.saveSettings] and ignores other calls without a result (`invokeLater`).
+     * Issue 06: a macOS Keychain item trusts only the application that created it, and the
+     * item name every JetBrains IDE (and the sandbox IDE) shared made the next IDE that read it
+     * ask for the login password at start-up.
+     */
+    @Test
+    fun `each IDE product and a sandbox IDE store the sign-in under their own item, never the shared legacy one`() {
+        val legacy = generateServiceName(AUTH_STATE_NAME, TOKEN_PROPERTY)
+        val intellij = AuthState.credentialServiceName(TOKEN_PROPERTY, AuthState.credentialScopeOf("IU", sandbox = false))
+        val pycharm = AuthState.credentialServiceName(TOKEN_PROPERTY, AuthState.credentialScopeOf("PY", sandbox = false))
+        val sandbox = AuthState.credentialServiceName(TOKEN_PROPERTY, AuthState.credentialScopeOf("IU", sandbox = true))
+
+        assertEquals(generateServiceName("me.code4me.credentials.IU", TOKEN_PROPERTY), intellij)
+        assertEquals(generateServiceName("me.code4me.credentials.IU-sandbox", TOKEN_PROPERTY), sandbox)
+        assertEquals(4, setOf(legacy, intellij, pycharm, sandbox).size, "every scope has its own item: $intellij, $pycharm, $sandbox")
+        // Stable for one product, so a restart or an IDE update finds the sign-in again.
+        assertEquals(intellij, AuthState.credentialServiceName(TOKEN_PROPERTY, AuthState.credentialScopeOf("IU", sandbox = false)))
+        // Each stored value has its own item within a scope.
+        val email = AuthState.credentialServiceName(USER_EMAIL_PROPERTY, AuthState.credentialScopeOf("IU", sandbox = false))
+        assertTrue(email != intellij)
+
+        assertEquals("unknown", AuthState.credentialScopeOf(null, sandbox = false))
+        assertEquals("unknown-sandbox", AuthState.credentialScopeOf("  ", sandbox = true))
+        assertEquals("IU", AuthState.credentialScopeOf("I U—\n", sandbox = false), "only letters and digits are kept")
+    }
+
+    @Test
+    fun `the plugin's credential attributes never name the legacy shared item`() {
+        val name = AuthState.createCredentialAttributes(TOKEN_PROPERTY).serviceName
+
+        assertTrue(name != generateServiceName(AUTH_STATE_NAME, TOKEN_PROPERTY), name)
+        assertTrue(name.startsWith("IntelliJ Platform me.code4me.credentials."), name)
+        assertTrue(name.endsWith(TOKEN_PROPERTY), name)
+    }
+
+    @Test
+    fun `only an IDE the Gradle plugin started counts as a sandbox IDE`() {
+        assertTrue(AuthState.isSandboxIde { if (it == "idea.required.plugins.id") "me.code4me" else null })
+        assertFalse(AuthState.isSandboxIde { null })
+        assertFalse(AuthState.isSandboxIde { if (it == "idea.required.plugins.id") " " else null })
+    }
+
+    /**
+     * An [Application] that queues [Application.executeOnPooledThread] tasks in [pooled], runs
+     * [saveSettings] for [Application.saveSettings] only when [saveAllowed] (the platform's
+     * `ApplicationImpl.saveSettings()` checks its own save-allowed flag the same way), fails on
+     * the internal `isSaveAllowed()` and ignores other calls without a result (`invokeLater`).
      */
     private fun fakeApplication(
         pooled: MutableList<Runnable>,
         saveAllowed: Boolean = true,
+        requested: AtomicInteger = AtomicInteger(),
         saveSettings: () -> Unit,
     ): Application =
         Proxy.newProxyInstance(Application::class.java.classLoader, arrayOf(Application::class.java)) { _, method, args ->
@@ -472,8 +527,11 @@ class AuthSettingsTest {
                     pooled += args!![0] as Runnable
                     CompletableFuture.completedFuture(null)
                 }
-                "saveSettings" -> saveSettings()
-                "isSaveAllowed" -> saveAllowed
+                "saveSettings" -> {
+                    requested.incrementAndGet()
+                    if (saveAllowed) saveSettings() else null
+                }
+                "isSaveAllowed" -> throw AssertionError("Application.isSaveAllowed() is internal API and must not be called")
                 else -> if (method.returnType == Void.TYPE) null else throw UnsupportedOperationException(method.name)
             }
         } as Application

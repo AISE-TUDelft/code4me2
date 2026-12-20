@@ -1236,6 +1236,11 @@ class BootstrapRejectionTest {
         }
         // Distinct reasons never collapse to the same sentence.
         assertEquals(messages.toSet().size, messages.size)
+        // R1: no message sends a participant to the deleted join dialog or research settings page.
+        messages.forEach { message ->
+            assertFalse(message.contains("join code from your invitation") || message.contains("research settings"), message)
+        }
+        assertTrue(BootstrapRejection.ENROLLMENT_NOT_FOUND.participantMessage.contains("on the Code4Me website"))
     }
 
     @Test

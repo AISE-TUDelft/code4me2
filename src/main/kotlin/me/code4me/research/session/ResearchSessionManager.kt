@@ -75,6 +75,7 @@ import me.code4me.research.session.ParticipantStudyStateV1
 import me.code4me.research.session.SpoolDeliveryState
 import me.code4me.research.session.StudyBlockReason
 import me.code4me.research.session.StudyComponentState
+import me.code4me.services.agent.GooseRuntime
 import me.code4me.services.agent.LockedFileRetry
 import me.code4me.services.agent.ManagedRuntimeInstaller
 import okhttp3.Call
@@ -116,7 +117,7 @@ class ResearchSessionManager(
     private val transport: BootstrapTransport,
     private val compatibility: PluginCompatibility,
     private val spoolProvider: (String) -> DurableSpool = { enrollmentId ->
-        DurableSpool(defaultSpoolRoot().resolve(opaqueSpoolKey(enrollmentId)))
+        DurableSpool.forDirectory(defaultSpoolRoot().resolve(opaqueSpoolKey(enrollmentId)))
     },
     private val source: IdeActivitySource? = null,
     private val proxyRuntimeResolver: ProxyRuntimeResolver? = null,
@@ -207,6 +208,15 @@ class ResearchSessionManager(
      */
     private val reauthenticate: (() -> ReauthenticationResult)? = null,
     /**
+     * Whether the stored login is marked expired now (the server refused it,
+     * `AuthSettings.isLoginExpired`). While it is, [reacquireManifest] sends no
+     * bootstrap and no sign-in renewal with it (issue 27); collection goes on
+     * into the spool, and the next tick after a new sign-in refreshes.
+     */
+    private val loginExpired: () -> Boolean = { false },
+    /** A confirmed revocation of the enrollment this manager answers for (issue 28); never throws into the manager. */
+    private val onEnrollmentRevoked: (enrollmentId: String) -> Unit = { },
+    /**
      * How long refresh authentication may keep failing *after the held
      * capability expired* before the typed `AUTHENTICATION_REQUIRED` block is
      * shown. The runtime stays registered either way.
@@ -248,6 +258,21 @@ class ResearchSessionManager(
      * participant signed in again ([QuarantineRestorer]); tests simulate Windows.
      */
     private val quarantineRestoreFiles: QuarantineRestoreFiles = QuarantineRestoreFiles.SYSTEM,
+    /**
+     * Runs the proxy preflight while the agent self-check runs on the activating thread. Both
+     * start subprocesses and wait for them (up to minutes on Windows), so never the shared
+     * `ForkJoinPool.commonPool`. The IDE service passes the application's pooled threads; the
+     * default uses them too when an application is running, and a daemon thread otherwise.
+     */
+    private val preflightExecutor: java.util.concurrent.Executor = DEFAULT_PREFLIGHT_EXECUTOR,
+    /**
+     * The window's study-agent write intents (decision 09), shared with the IDE source
+     * that marks IDE events: the activation's IPC endpoint feeds it from the proxy's
+     * `POST /write-intent` notices, with this activation's run as the only run id it
+     * ever records. Cleared on deactivation. `null` (pure tests) answers those notices
+     * with 404, so every agent write reads as `unknown`.
+     */
+    private val agentWriteIntents: me.code4me.research.ide.AgentWriteIntents? = null,
 ) {
     init {
         require(projectKey.isNotBlank()) { "projectKey must not be blank" }
@@ -694,14 +719,23 @@ class ResearchSessionManager(
                             proxyPreflight != null && acpHostRegistration != null && proxyRuntimeResolver != null
                         val siblingAborted = AtomicBoolean(false)
                         val sharedCurrent = { current() && !siblingAborted.get() }
+                        // On an application pooled thread, never the common ForkJoinPool: the
+                        // preflight starts the proxy and waits for it. An executor that refuses
+                        // the task (the IDE shutting down) leaves the preflight to run after the
+                        // self-check, on this thread, as without overlap.
                         val proxyFuture: CompletableFuture<ProxyPreflightOutcome>? =
                             if (preparedAgent != null && needsProxyPreflight) {
-                                CompletableFuture.supplyAsync {
-                                    preflightProxy(sharedCurrent).also { outcome ->
-                                        if (outcome is ProxyPreflightOutcome.Blocked || outcome is ProxyPreflightOutcome.Cancelled) {
-                                            siblingAborted.set(true)
+                                try {
+                                    CompletableFuture.supplyAsync({
+                                        preflightProxy(sharedCurrent).also { outcome ->
+                                            if (outcome is ProxyPreflightOutcome.Blocked || outcome is ProxyPreflightOutcome.Cancelled) {
+                                                siblingAborted.set(true)
+                                            }
                                         }
-                                    }
+                                    }, preflightExecutor)
+                                } catch (refused: java.util.concurrent.RejectedExecutionException) {
+                                    log.info("The proxy preflight could not run beside the agent self-check; it runs after it: ${refused.message}")
+                                    null
                                 }
                             } else {
                                 null
@@ -710,17 +744,38 @@ class ResearchSessionManager(
                             preparedAgent?.let { ready ->
                                 // Cancellable like the proxy preflight: on Windows the self-check
                                 // can run for two minutes, and Cancel, sign-out or stop() must end it.
-                                packagedAgentInstaller.validate(ready, sharedCurrent).also { detail ->
-                                    if (detail != null) siblingAborted.set(true)
+                                try {
+                                    packagedAgentInstaller.validate(ready, sharedCurrent).also { detail ->
+                                        if (detail != null) siblingAborted.set(true)
+                                    }
+                                } catch (failure: Throwable) {
+                                    // Never leave the proxy preflight (a subprocess and a pooled
+                                    // thread) running after this activation ended.
+                                    siblingAborted.set(true)
+                                    proxyFuture?.let { runCatching { it.join() } }
+                                    throw failure
                                 }
                             }
                         if (agentValidationError != null) {
-                            // Wait briefly for any sibling proxy preflight to unwind cleanly.
-                            proxyFuture?.let { runCatching { it.join() } }
-                            // A check stopped by a cancellation decided nothing: not a failure.
-                            if (!current() || agentValidationError == ManagedRuntimeInstaller.SELF_CHECK_CANCELLED) {
+                            // Wait for the sibling proxy preflight to unwind (it sees siblingAborted)
+                            // and keep what it decided.
+                            val siblingOutcome = proxyFuture?.let { runCatching { it.join() }.getOrNull() }
+                            // A real Cancel, sign-out or stop() decided nothing: not a failure.
+                            if (!current()) {
                                 return ResearchActivationResult.Blocked(StudyBlockReason.PREPARATION_CANCELLED, "Agent preparation cancelled.")
                             }
+                            if (agentValidationError == ManagedRuntimeInstaller.SELF_CHECK_CANCELLED) {
+                                // The self-check was stopped without a verdict. When the proxy
+                                // preflight stopped it (a blocked proxy, e.g. Windows Smart App
+                                // Control), the participant must see the proxy's reason, not
+                                // "cancelled"; otherwise (an interrupt) it decided nothing.
+                                if (siblingOutcome is ProxyPreflightOutcome.Blocked) {
+                                    markBlocked(siblingOutcome.failure.reason, siblingOutcome.failure.detail)
+                                    return ResearchActivationResult.Blocked(siblingOutcome.failure.reason, siblingOutcome.failure.detail)
+                                }
+                                return ResearchActivationResult.Blocked(StudyBlockReason.PREPARATION_CANCELLED, "Agent preparation cancelled.")
+                            }
+                            // The agent's own failure wins over whatever the proxy preflight found.
                             markBlocked(StudyBlockReason.PREPARATION_FAILED, agentValidationError)
                             return ResearchActivationResult.Blocked(StudyBlockReason.PREPARATION_FAILED, agentValidationError)
                         }
@@ -732,6 +787,9 @@ class ResearchSessionManager(
                         // promptly instead of after its timeout.
                         val preflightOutcome =
                             if (proxyFuture != null) proxyFuture.join() else preflightProxy(current)
+                        // A real Cancel, sign-out or stop() that landed while the preflight
+                        // finished decides, whatever verdict the preflight reached meanwhile.
+                        if (!current()) return ResearchActivationResult.Blocked(StudyBlockReason.PREPARATION_CANCELLED, "Agent preparation cancelled.")
                         val preResolvedProxy =
                             when (preflightOutcome) {
                                 is ProxyPreflightOutcome.Blocked -> {
@@ -1081,6 +1139,7 @@ class ResearchSessionManager(
     ) {
         val revocationCode = serverCode == REVOKED_CODE || serverCode == ENROLLMENT_NOT_ACTIVE_CODE
         val persist = revocationCode && revocationConfirmed()
+        val revokedEnrollment = manifest?.enrollmentId ?: spoolEnrollmentId
         revoke(
             persistRevoked = persist,
             // Only a definitive end revokes what proxies spilled: a confirmed
@@ -1094,6 +1153,7 @@ class ResearchSessionManager(
                         else -> "study enrollment was revoked"
                     },
         )
+        if (persist && revokedEnrollment != null) runCatching { onEnrollmentRevoked(revokedEnrollment) }
     }
 
     /**
@@ -1541,6 +1601,7 @@ class ResearchSessionManager(
                             authoritativeSession.sessionId,
                             agentRunId = agentRun.runId,
                         ),
+                        writeIntents = agentWriteIntents,
                     )
             } catch (exception: Exception) {
                 val detail = exception.message ?: "the local spool IPC server could not start"
@@ -1848,6 +1909,11 @@ class ResearchSessionManager(
         // Read before the gate and before any request: an explicit clear from
         // here on keeps this attempt from closing the gate ([closeAuthRetryGate]).
         val generation = authRetryGeneration.get()
+        if (runCatching(loginExpired).getOrDefault(false)) {
+            // A login the server refused is not sent again until a new sign-in (issue 27).
+            noteAuthenticationFailure(held)
+            return BootstrapResult(BootstrapStatus.BLOCKED, reason = "the stored login has expired", rejection = BootstrapRejection.NOT_AUTHENTICATED)
+        }
         val gate = authRetryGate.get()
         if (gate != null && clock() < gate.notBeforeMs) {
             noteAuthenticationFailure(held)
@@ -1930,7 +1996,13 @@ class ResearchSessionManager(
         return expires != null && !instantClock().isBefore(expires)
     }
 
-    @Volatile private var lastImmediateRefreshAttemptMs: Long = 0L
+    /** When the last immediate refresh was started; `null` before the first (whatever the clock reads). */
+    @Volatile private var lastImmediateRefreshAttemptMs: Long? = null
+
+    private fun immediateRefreshDebounced(now: Long): Boolean {
+        val last = lastImmediateRefreshAttemptMs ?: return false
+        return now - last < IMMEDIATE_REFRESH_DEBOUNCE_MS
+    }
 
     /**
      * Trigger a debounced off-thread capability refresh when the spool uploader
@@ -1939,11 +2011,11 @@ class ResearchSessionManager(
      * periodic refresh tick. Never throws and never blocks the uploader thread.
      */
     private fun requestImmediateCapabilityRefresh() {
-        val now = clock()
-        if (now - lastImmediateRefreshAttemptMs < IMMEDIATE_REFRESH_DEBOUNCE_MS) return
+        if (immediateRefreshDebounced(clock())) return
         synchronized(authRetryLock) {
-            if (clock() - lastImmediateRefreshAttemptMs < IMMEDIATE_REFRESH_DEBOUNCE_MS) return
-            lastImmediateRefreshAttemptMs = clock()
+            val now = clock()
+            if (immediateRefreshDebounced(now)) return
+            lastImmediateRefreshAttemptMs = now
         }
         val thread =
             Thread(
@@ -3055,7 +3127,10 @@ class ResearchSessionManager(
             val targetSpool = spool ?: return
             try {
                 targetSpool.append(sanitized)
-            } catch (_: Exception) {
+            } catch (exception: Exception) {
+                // Never silent (R6): counted with the local telemetry loss, which the status bar
+                // tooltip and the Settings status show (ParticipantStatusPresentation.lossNotice).
+                recordUnstoredIdeEvent(exception)
                 return
             }
             // Only documented IDE activity qualifies as session activity; a
@@ -3188,6 +3263,9 @@ class ResearchSessionManager(
         ipcServer = null
         runCatching { currentCollector?.deactivate() }
         runCatching { currentCollector?.stop() }
+        // Write intents belong to this activation's run (decision 09): none outlives it. Only
+        // this run's: the registry is the window's, and a newer activation's intents stay (L5).
+        runCatching { agentWriteIntents?.clearRun(currentRun?.runId) }
         runCatching { currentUploader?.close() }
         if (currentIpc != null && ipcGraceMs > 0L) {
             // Project close: the assistant's agent processes flush their last
@@ -3249,6 +3327,27 @@ class ResearchSessionManager(
         AcpHostRegistration.cleanupInferenceCredentialFile(credential?.file)
     }
 
+    /**
+     * IDE events the spool could not store (its directory gone, ended by a sign-out) while no status
+     * file was known, so they could not be written to `ide.json`: counted in memory, never silent.
+     */
+    private val unstoredIdeEvents = java.util.concurrent.atomic.AtomicInteger()
+
+    private val unstoredIdeEventLogged = java.util.concurrent.atomic.AtomicBoolean()
+
+    /**
+     * Count one IDE event the spool could not store: in `<status file>.d/ide.json`
+     * ([ProxyDeliveryStatus.recordIdeLoss]) so it survives a restart and joins the proxies' sum, or,
+     * without a status file, in memory.
+     */
+    private fun recordUnstoredIdeEvent(exception: Exception) {
+        val status = currentProxyStatus()
+        if (status != null) status.recordIdeLoss(preflightExecutor) else unstoredIdeEvents.incrementAndGet()
+        if (unstoredIdeEventLogged.compareAndSet(false, true)) {
+            log.warn("An IDE event could not be stored in the research spool; it is counted as lost: ${exception.javaClass.simpleName}")
+        }
+    }
+
     /** The participant-visible delivery posture and local telemetry loss. */
     private data class DeliveryPosture(
         val state: SpoolDeliveryState,
@@ -3267,7 +3366,10 @@ class ResearchSessionManager(
      * fabricated zero: the surface must not claim full coverage it cannot prove.
      */
     private fun currentDeliveryState(): DeliveryPosture {
-        val dropped = readDroppedTelemetryCount()
+        val proxyDropped = readDroppedTelemetryCount()
+        val unstored = unstoredIdeEvents.get()
+        // Unknown plus a number stays unknown, never a smaller definite count (review L4).
+        val dropped = if (unstored == 0) proxyDropped else proxyDropped?.plus(unstored)
         val current = uploader ?: return DeliveryPosture(SpoolDeliveryState.UNAVAILABLE, dropped)
         val snapshot =
             try {
@@ -3286,40 +3388,24 @@ class ResearchSessionManager(
     }
 
     /**
-     * Read the proxy's content-free status document and return its `dropped`
-     * counter, or `null` when no status file is configured or it cannot be read.
-     *
-     * Only the integer counter is consumed; the document carries no payload,
-     * event id, path, or capability.
+     * The locally dropped telemetry for the current status file ([ProxyDeliveryStatus]: the
+     * proxies' documents and `ide.json`): the value last read, never read on the caller's thread
+     * (the status bar widget asks for its tooltip on the EDT); a refresh runs on
+     * [preflightExecutor] (the application's pooled threads). `null` while unknown.
      */
-    private data class CachedDroppedCount(
-        val path: Path,
-        val mtimeNanos: Long,
-        val size: Long,
-        val dropped: Int?,
-    )
+    @Volatile private var proxyStatus: ProxyDeliveryStatus? = null
 
-    @Volatile private var cachedDroppedCount: CachedDroppedCount? = null
+    /** One [ProxyDeliveryStatus] per status file, so an IDE loss held in memory is never dropped with a duplicate. */
+    private val proxyStatusLock = Any()
 
-    private fun readDroppedTelemetryCount(): Int? {
+    private fun currentProxyStatus(): ProxyDeliveryStatus? {
         val path = statusFile ?: return null
-        return try {
-            val attrs = Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes::class.java)
-            val mtimeNanos = attrs.lastModifiedTime().toInstant().let { it.epochSecond * 1_000_000_000L + it.nano }
-            val size = attrs.size()
-            val cached = cachedDroppedCount
-            if (cached != null && cached.path == path && cached.mtimeNanos == mtimeNanos && cached.size == size) {
-                return cached.dropped
-            }
-            val parsed = parseCanonicalJson(Files.readString(path, StandardCharsets.UTF_8))
-            val dropped = ((parsed as? Map<*, *>)?.get("dropped") as? Number)?.toInt()
-            cachedDroppedCount = CachedDroppedCount(path, mtimeNanos, size, dropped)
-            dropped
-        } catch (_: Exception) {
-            cachedDroppedCount = null
-            null
+        return proxyStatus?.takeIf { it.statusFile == path } ?: synchronized(proxyStatusLock) {
+            proxyStatus?.takeIf { it.statusFile == path } ?: ProxyDeliveryStatus(path).also { proxyStatus = it }
         }
     }
+
+    private fun readDroppedTelemetryCount(): Int? = currentProxyStatus()?.cached(preflightExecutor)
 
     /** Typed runtime setup outcome; a failure blocks activation. */
     private sealed interface RuntimeSetup {
@@ -3761,7 +3847,10 @@ class ResearchSessionManager(
                 AgentPlan.Ready(
                     argv = resolution.argv + mapping.args,
                     digest = resolution.identity.digest,
-                    agentEnv = mapping.env,
+                    // A study Goose always runs on settings the plugin controls (the gateway,
+                    // its own state directory): it must never touch the OS keyring, whose item
+                    // trusts only the Goose binary that created it (macOS password prompts).
+                    agentEnv = if (isGooseRelease(release)) mapping.env + GooseRuntime.KEYRING_OPT_OUT else mapping.env,
                     inferenceCredential = credential,
                 )
         }
@@ -4279,6 +4368,54 @@ class ResearchSessionManager(
         private const val STATUS_FILE_PREFIX = "telemetry-status-"
         private const val STATUS_FILE_EXTENSION = ".json"
 
+        /**
+         * Each chat's proxy writes its own counters to `<status file>.d/<random>.json`
+         * (`telemetry_acp_proxy.main.StatusReporter`); the shared file is their sum,
+         * rewritten at a proxy's start and end only.
+         */
+        private const val STATUS_SIDECAR_SUFFIX = ".d"
+
+        /** The per-chat status documents of [statusFile], sorted; empty when there are none. */
+        internal fun statusSidecarsOf(statusFile: Path): List<Path> {
+            val directory = statusFile.resolveSibling(statusFile.fileName.toString() + STATUS_SIDECAR_SUFFIX)
+            if (!Files.isDirectory(directory)) return emptyList()
+            return Files.list(directory).use { entries ->
+                entries.filter { it.fileName.toString().endsWith(STATUS_FILE_EXTENSION) && Files.isRegularFile(it) }.sorted().toList()
+            }
+        }
+
+        /**
+         * The telemetry the proxies of one window dropped locally: the sum of the per-chat
+         * documents' `dropped` counters when there are any, otherwise the shared document's
+         * (a proxy that ended without loss removes its own document; an older proxy wrote only
+         * the shared one). Several chats of a window run at once, each with its own proxy, and
+         * a proxy never rewrites another's counters, so a drop by one chat is never hidden by
+         * another chat's zero. `null` (unknown) when a document exists but cannot be read; a
+         * per-chat document removed between the listing and the read had nothing to count.
+         * Only the integer counters are consumed: the documents carry no payload, id, path or
+         * capability.
+         */
+        internal fun droppedTelemetryCount(statusFile: Path): Int? {
+            val sidecars = statusSidecarsOf(statusFile)
+            if (sidecars.isEmpty()) return droppedIn(statusFile)
+            var total = 0
+            for (sidecar in sidecars) {
+                val dropped =
+                    try {
+                        droppedIn(sidecar)
+                    } catch (_: java.nio.file.NoSuchFileException) {
+                        0
+                    } ?: return null
+                total += dropped
+            }
+            return total
+        }
+
+        private fun droppedIn(document: Path): Int? {
+            val parsed = parseCanonicalJson(Files.readString(document, StandardCharsets.UTF_8))
+            return ((parsed as? Map<*, *>)?.get("dropped") as? Number)?.toInt()
+        }
+
         /** Stable, plugin-owned inference credential file name (gateway-bound agents). */
         private const val INFERENCE_CREDENTIAL_FILE_PREFIX = "inference-credential-"
         private const val INFERENCE_CREDENTIAL_FILE_EXTENSION = ".json"
@@ -4361,6 +4498,31 @@ class ResearchSessionManager(
 
         /** Shared default HTTP client for uploads when none is injected. */
         private val defaultHttpClient: Call.Factory by lazy { OkHttpClient() }
+
+        /**
+         * The default [preflightExecutor]: the application's pooled threads when an application
+         * is running (the IDE), otherwise a new daemon thread per preflight (pure tests). Never
+         * the common ForkJoinPool, whose few threads must not wait on subprocesses.
+         */
+        private val DEFAULT_PREFLIGHT_EXECUTOR =
+            java.util.concurrent.Executor { task ->
+                val application = runCatching { com.intellij.openapi.application.ApplicationManager.getApplication() }.getOrNull()
+                if (application == null) {
+                    Thread(task, "Code4Me proxy preflight").apply { isDaemon = true }.start()
+                    return@Executor
+                }
+                // An application being disposed refuses pooled tasks with its own exception
+                // (AlreadyDisposedException): report it as a refusal, so the preflight runs
+                // after the self-check on the activating thread instead of failing activation.
+                if (application.isDisposed) throw java.util.concurrent.RejectedExecutionException("the application is being disposed")
+                try {
+                    application.executeOnPooledThread(task)
+                } catch (refused: java.util.concurrent.RejectedExecutionException) {
+                    throw refused
+                } catch (refused: Exception) {
+                    throw java.util.concurrent.RejectedExecutionException(refused.message, refused)
+                }
+            }
 
         /** Logger for the production uploader's diagnostics (a companion cannot use the instance logger). */
         private val uploaderLog: Logger by lazy { Logger.getInstance(ResearchSessionManager::class.java) }

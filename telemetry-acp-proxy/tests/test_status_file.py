@@ -346,3 +346,93 @@ def test_events_the_spool_refuses_count_as_lost_in_the_status_document(monkeypat
     assert document["dropped_error"] >= 1 and document["dropped"] >= 1
     assert document["healthy"] is False
     assert any("refused by the spool" in message for message in diagnostics)
+
+
+class _HeldHostStream:
+    """Host stdin: one ``initialize`` frame, then EOF only once ``release`` is set."""
+
+    def __init__(self, release: threading.Event) -> None:
+        self._release = release
+        self._sent = False
+
+    def read1(self, _size: int = -1) -> bytes:
+        if not self._sent:
+            self._sent = True
+            return INITIALIZE_FRAME
+        assert self._release.wait(20), "the held proxy was never released"
+        return b""
+
+    read = read1
+
+
+def _plugin_reported_dropped(status_path) -> int:
+    """What the plugin shows (``ResearchSessionManager.readDroppedTelemetryCount``):
+    the sum over the per-proxy documents in ``<status>.d`` when there are any,
+    otherwise the shared document's ``dropped``."""
+    from pathlib import Path
+
+    sidecars = Path(str(status_path) + ".d")
+    documents = sorted(sidecars.glob("*.json")) if sidecars.is_dir() else []
+    if documents:
+        return sum(json.loads(path.read_text(encoding="utf-8"))["dropped"] for path in documents)
+    return json.loads(status_path.read_text(encoding="utf-8"))["dropped"]
+
+
+def _run_proxy_with(status_path, capability: str, host_read) -> int:
+    return proxy_main.run_proxy(
+        agent_cmd=[sys.executable, str(fixture_path("echo_agent.py"))],
+        agent_digest=python_digest(),
+        spool_endpoint="file:///tmp/status-file-spool.jsonl",
+        capability=capability,
+        status_file=str(status_path),
+        host_read=host_read,
+        host_write=io.BytesIO(),
+        diagnostics=lambda _message: None,
+    )
+
+
+def test_a_drop_by_one_proxy_survives_another_proxy_of_the_window_and_a_restart(monkeypatch, tmp_path):
+    """Issue 15 claim 3: every chat of a window writes the same status document. A
+    proxy that started before another one's drop must not overwrite that drop
+    with its own zero, neither while both run nor after both ended."""
+    status_path = tmp_path / "status.json"
+
+    class PerChatSpool:
+        def __init__(self, endpoint, capability, **kwargs):
+            self.refuses = capability == "cap-dropping"
+
+        def send(self, events):
+            if self.refuses:
+                return SpoolSendResult(sent=0, dropped=len(events))
+            return SpoolSendResult(sent=len(events), dropped=0)
+
+    monkeypatch.setattr(proxy_main, "LocalSpoolClient", PerChatSpool)
+
+    # Chat B starts first and stays open while chat A drops events and ends.
+    release_b = threading.Event()
+    result_b: list[int] = []
+    chat_b = threading.Thread(
+        target=lambda: result_b.append(_run_proxy_with(status_path, "cap-clean", _HeldHostStream(release_b)))
+    )
+    chat_b.start()
+    deadline = __import__("time").monotonic() + 10
+    while not status_path.exists() and __import__("time").monotonic() < deadline:
+        __import__("time").sleep(0.01)
+    assert status_path.exists(), "chat B never wrote its startup status"
+
+    assert _run_proxy_with(status_path, "cap-dropping", io.BytesIO(INITIALIZE_FRAME)) == proxy_main.EXIT_OK
+    dropped_by_a = _plugin_reported_dropped(status_path)
+    assert dropped_by_a >= 1, "chat A's refused events must count as dropped"
+
+    release_b.set()
+    chat_b.join(20)
+    assert result_b == [proxy_main.EXIT_OK]
+    assert _plugin_reported_dropped(status_path) == dropped_by_a, "chat B overwrote chat A's drop"
+    document = json.loads(status_path.read_text(encoding="utf-8"))
+    assert set(document) == STATUS_DOCUMENT_KEYS
+    assert document["dropped"] == dropped_by_a and document["healthy"] is False
+
+    # A later chat of the same window (a proxy restart) still reports it.
+    assert _run_proxy_with(status_path, "cap-clean", io.BytesIO(INITIALIZE_FRAME)) == proxy_main.EXIT_OK
+    assert _plugin_reported_dropped(status_path) == dropped_by_a
+    assert json.loads(status_path.read_text(encoding="utf-8"))["dropped"] == dropped_by_a
