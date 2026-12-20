@@ -10,7 +10,10 @@ import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeAll
+import org.junit.jupiter.api.MethodOrderer
+import org.junit.jupiter.api.Order
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.TestMethodOrder
 import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable
 import java.net.HttpURLConnection
 import java.net.URI
@@ -42,6 +45,14 @@ import java.util.concurrent.TimeUnit
  *   CODE4ME_UI_ROBOT_URL            robot-server base URL (default http://localhost:8082)
  *   CODE4ME_UI_PROJECT_DIR          directory opened as the test project (optional)
  *   CODE4ME_UI_RESULT_FILE          where the per-step results JSON is written (optional)
+ *   CODE4ME_UI_IDE_VERSION          the sandbox IDE version the gate chose (recorded only)
+ *
+ * Every IDE call targets the test project by its base path, never "the first open project":
+ * IntelliJ 2026.3 opens an "IntelliJ IDEA Home" project at start-up (issue 08).
+ *
+ * [signInAgain] is the gate's entry point after it restarted the IDE (issue 11): run alone
+ * (`--tests ui.Code4MeUiNavigationTest.signInAgain`) it signs in with the same steps as [navigate];
+ * in the full run it follows [navigate] and does nothing.
  *
  * Every step is recorded as PASS / BLOCKED / FAIL in the results JSON so the
  * harness can report a typed reason. A step that cannot be driven on macOS
@@ -61,9 +72,12 @@ import java.util.concurrent.TimeUnit
  * own pre-launch snapshot after the IDE exits as a backstop.
  */
 @EnabledIfEnvironmentVariable(named = "CODE4ME_UI_TEST", matches = "1")
+@TestMethodOrder(MethodOrderer.OrderAnnotation::class)
 class Code4MeUiNavigationTest {
     @Test
+    @Order(1)
     fun navigate() {
+        navigationRan = true
         val steps =
             listOf(
                 Step("plugin_loaded", ::pluginLoaded),
@@ -80,6 +94,44 @@ class Code4MeUiNavigationTest {
         }
     }
 
+    /**
+     * Sign in again after the gate restarted the sandbox IDE (issue 11): credentials are
+     * `MEMORY_ONLY`, so a restarted IDE is signed out. The gate runs only this method; it reuses
+     * [settingsNavigation] and [signIn] and fails (the gate then reports BLOCKED) when the sign-in
+     * does not complete. In the full run it comes after [navigate], which signed in already and
+     * owns the results file, and returns at once. It never writes the results file.
+     */
+    @Test
+    @Order(2)
+    fun signInAgain() {
+        if (navigationRan) return
+        // The Code4Me settings page shows its sign-in form when the plugin holds no sign-in or the
+        // server refused the one it holds (AuthSettings.isLoginExpired, issue 25: the login is kept,
+        // marked expired, until the next sign-in). The cookie jar `authToken()` reads says nothing
+        // about that: the server switch before every run (`configurePluginServer`) empties it, and
+        // the JDK drops the cookie at its expiry by itself.
+        if (pluginSignedIn() && !pluginLoginExpired()) {
+            throw AssertionError(
+                "cannot sign in again: the plugin holds a sign-in the server has not refused, so the Code4Me " +
+                    "settings page shows the signed-in view and no sign-in form. The plugin marks a login expired " +
+                    "when the server answers HTTP 401 to a request made with it; was the backend login really " +
+                    "expired, and was a request refused since? (cookie jar auth_token present: ${authToken().isNotBlank()})",
+            )
+        }
+        settingsNavigation()
+        try {
+            signIn()
+            // The cookie jar has the new login as soon as the server answered; the plugin stores it just after.
+            waitFor(90_000, "signing in again left the plugin's login expired or signed out") {
+                pluginSignedIn() && !pluginLoginExpired()
+            }
+        } finally {
+            closeSettings()
+        }
+        assertTrue(authToken().isNotBlank(), "signing in again stored no auth token")
+        assertTrue(pluginSignedIn(), "signing in again left the plugin signed out")
+    }
+
     // ------------------------------------------------------------------
     // 1. Plugin loaded
     // ------------------------------------------------------------------
@@ -94,9 +146,9 @@ class Code4MeUiNavigationTest {
             robot.callJs<Boolean>(
                 """
                 (function() {
-                    const projects = com.intellij.openapi.project.ProjectManager.getInstance().getOpenProjects();
-                    if (!projects || projects.length === 0) return false;
-                    const bar = com.intellij.openapi.wm.WindowManager.getInstance().getStatusBar(projects[0]);
+                    const project = ${testProjectJs()};
+                    if (project === null) return false;
+                    const bar = com.intellij.openapi.wm.WindowManager.getInstance().getStatusBar(project);
                     return bar !== null && bar.getWidget("me.code4me.research.status") !== null;
                 })()
                 """.trimIndent(),
@@ -143,11 +195,21 @@ class Code4MeUiNavigationTest {
         // The authentication section only exists on the Code4Me page, and the
         // page content renders after the tree selection; wait for it instead of
         // asserting immediately.
-        waitFor(30_000, "the Code4Me settings page never rendered its authentication section") {
-            exists(CREDENTIALS_TITLE_XPATH) &&
-                exists(EMAIL_LABEL_XPATH) &&
-                exists(PASSWORD_LABEL_XPATH) &&
-                exists(LOGIN_BUTTON_XPATH)
+        try {
+            waitFor(30_000, "the Code4Me settings page never rendered its authentication section") {
+                exists(CREDENTIALS_TITLE_XPATH) &&
+                    exists(EMAIL_LABEL_XPATH) &&
+                    exists(PASSWORD_LABEL_XPATH) &&
+                    exists(LOGIN_BUTTON_XPATH)
+            }
+        } catch (error: AssertionError) {
+            // What the page showed instead, for the rerun: the sign-in state the page decides by,
+            // and the visible labels and buttons of the Settings dialog (never a field's content).
+            throw AssertionError(
+                "${error.message}; plugin signed in: ${runCatching { pluginSignedIn() }.getOrElse { "unknown (${it.message})" }}; " +
+                    "settings dialog shows: ${settingsDialogTexts()}",
+                error,
+            )
         }
         assertTrue(
             exists(CREDENTIALS_TITLE_XPATH),
@@ -162,8 +224,7 @@ class Code4MeUiNavigationTest {
     /** Whether the open project is still indexing (dumb mode). */
     private fun isDumb(): Boolean =
         robot.callJs<Boolean>(
-            "(function() { const p = com.intellij.openapi.project.ProjectManager.getInstance()" +
-                ".getOpenProjects()[0]; return p ? com.intellij.openapi.project.DumbService" +
+            "(function() { const p = ${testProjectJs()}; return p ? com.intellij.openapi.project.DumbService" +
                 ".getInstance(p).isDumb() : false; })()",
             true,
         )
@@ -212,7 +273,8 @@ class Code4MeUiNavigationTest {
         // Enrollment/consent now happen on the web. Reopen the project after
         // sign-in to exercise the real startup discovery/activation hook.
         val script = """
-            const project = com.intellij.openapi.project.ProjectManager.getInstance().getOpenProjects()[0];
+            const project = ${testProjectJs()};
+            if (project === null) { throw new Error("the test project is not open"); }
             const path = project.getBasePath();
             const runnable = new java.lang.Runnable({ run: function() {
                 const pm = com.intellij.openapi.project.ex.ProjectManagerEx.getInstanceEx();
@@ -223,10 +285,9 @@ class Code4MeUiNavigationTest {
             true
         """.trimIndent()
         robot.callJs<Boolean>(script, true)
-        waitFor(120_000, "project did not reopen after login") {
-            robot.callJs<Boolean>(
-                "com.intellij.openapi.project.ProjectManager.getInstance().getOpenProjects().length > 0", true)
-        }
+        // Wait for the close first: the reopened test project, not the one being disposed.
+        Thread.sleep(2_000)
+        waitFor(120_000, "project did not reopen after login") { testProjectOpen() }
         // Activation is asynchronous (bootstrap + runtime setup). The participant
         // status only becomes "active" once the session collects a qualifying IDE
         // activity signal, so drive the editor while we wait.
@@ -306,7 +367,7 @@ class Code4MeUiNavigationTest {
             const am = com.intellij.openapi.actionSystem.ActionManager.getInstance();
             const action = am.getAction("me.code4me.actions.PrepareAcpAgentSessionAction");
             if (action === null) { throw new Error("Prepare agent action is missing"); }
-            const project = com.intellij.openapi.project.ProjectManager.getInstance().getOpenProjects()[0];
+            const project = ${testProjectJs()};
             const dc = com.intellij.openapi.actionSystem.impl.SimpleDataContext.getProjectContext(project);
             const event = com.intellij.openapi.actionSystem.AnActionEvent.createFromAnAction(action, null, "ToolsMenu", dc);
             const runnable = new java.lang.Runnable({ run: function() { action.actionPerformed(event); } });
@@ -507,6 +568,60 @@ class Code4MeUiNavigationTest {
 
     private fun exists(xpath: String): Boolean = robot.findAll<ComponentFixture>(byXpath(xpath)).isNotEmpty()
 
+    /** Whether the plugin holds a sign-in (`AuthSettings.isAuthenticated`), the state its settings page renders. */
+    private fun pluginSignedIn(): Boolean {
+        val script =
+            """
+            const pd = com.intellij.ide.plugins.PluginManagerCore.getPlugin(com.intellij.openapi.extensions.PluginId.getId(${jsQuote(PLUGIN_ID)}));
+            const cl = pd.getPluginClassLoader();
+            const auth = cl.loadClass("me.code4me.services.state.AuthStateKt").getMethod("getAuthState").invoke(null);
+            auth.getClass().getMethod("isAuthenticated").invoke(auth) == true
+            """.trimIndent()
+        // Off the UI thread: the first getAuthState() may load the stored login.
+        return robot.callJs(script, false)
+    }
+
+    /** Whether the server refused the plugin's stored login (AuthSettings.isLoginExpired, issue 25). */
+    private fun pluginLoginExpired(): Boolean {
+        val script =
+            """
+            const pd = com.intellij.ide.plugins.PluginManagerCore.getPlugin(com.intellij.openapi.extensions.PluginId.getId(${jsQuote(PLUGIN_ID)}));
+            const cl = pd.getPluginClassLoader();
+            const auth = cl.loadClass("me.code4me.services.state.AuthStateKt").getMethod("getAuthState").invoke(null);
+            auth.getClass().getMethod("isLoginExpired").invoke(auth) == true
+            """.trimIndent()
+        return robot.callJs(script, false)
+    }
+
+    /** Diagnostic only: the visible label and button texts of an open Settings dialog (no text with an `@`). */
+    private fun settingsDialogTexts(): String {
+        val script =
+            """
+            (function() {
+              const out = [];
+              const windows = java.awt.Window.getWindows();
+              for (let i = 0; i < windows.length; i++) {
+                const w = windows[i];
+                if (!w.isShowing() || !(w instanceof java.awt.Dialog) || String(w.getTitle()).indexOf("Settings") < 0) continue;
+                const stack = [w];
+                while (stack.length > 0 && out.length < 60) {
+                  const c = stack.pop();
+                  if ((c instanceof javax.swing.JLabel || c instanceof javax.swing.AbstractButton) && c.isShowing()) {
+                    const t = String(c.getText() || "");
+                    if (t.length > 0 && t.indexOf("@") < 0) out.push(c.getClass().getSimpleName() + ":" + t.substring(0, 60));
+                  }
+                  if (c instanceof java.awt.Container) {
+                    const kids = c.getComponents();
+                    for (let k = 0; k < kids.length; k++) stack.push(kids[k]);
+                  }
+                }
+              }
+              return out.length === 0 ? "<no open Settings dialog>" : out.join(" | ");
+            })()
+            """.trimIndent()
+        return runCatching { robot.callJs<String>(script, true) }.getOrElse { "<dump failed: ${it.message}>" }
+    }
+
     private fun authToken(): String {
         val script =
             """
@@ -528,9 +643,8 @@ class Code4MeUiNavigationTest {
         val script =
             """
             (function() {
-              const projects = com.intellij.openapi.project.ProjectManager.getInstance().getOpenProjects();
-              if (projects.length === 0) return "";
-              const project = projects[0];
+              const project = ${testProjectJs()};
+              if (project === null) return "";
               const sb = com.intellij.openapi.wm.WindowManager.getInstance().getStatusBar(project);
               if (sb === null) return "";
               sb.updateWidget("me.code4me.research.status");
@@ -544,7 +658,7 @@ class Code4MeUiNavigationTest {
     private fun researchStatusTooltip(): String {
         val script =
             """
-            const project = com.intellij.openapi.project.ProjectManager.getInstance().getOpenProjects()[0];
+            const project = ${testProjectJs()};
             const widget = com.intellij.openapi.wm.WindowManager.getInstance().getStatusBar(project)
                 .getWidget("me.code4me.research.status");
             String(widget.getPresentation().getTooltipText())
@@ -562,7 +676,8 @@ class Code4MeUiNavigationTest {
         val script =
             """
             com.intellij.openapi.application.WriteIntentReadAction.run(new java.lang.Runnable({ run: function() {
-            const project = com.intellij.openapi.project.ProjectManager.getInstance().getOpenProjects()[0];
+            const project = ${testProjectJs()};
+            if (project === null) { throw new Error("the test project is not open"); }
             const basePath = project.getBasePath();
             const dir = com.intellij.openapi.vfs.LocalFileSystem.getInstance().findFileByPath(basePath);
             if (dir === null) { throw new Error("project base dir not found: " + basePath); }
@@ -584,7 +699,7 @@ class Code4MeUiNavigationTest {
             """
             const pd = com.intellij.ide.plugins.PluginManagerCore.getPlugin(com.intellij.openapi.extensions.PluginId.getId(${jsQuote(PLUGIN_ID)}));
             const cl = pd.getPluginClassLoader();
-            const project = com.intellij.openapi.project.ProjectManager.getInstance().getOpenProjects()[0];
+            const project = ${testProjectJs()};
             const cls = cl.loadClass("me.code4me.research.session.ResearchSessionService");
             const companion = cls.getField("Companion").get(null);
             const svc = companion.getClass()
@@ -604,7 +719,7 @@ class Code4MeUiNavigationTest {
         // dialog's nested event loop still serves subsequent robot calls.
         val script =
             """
-            const project = com.intellij.openapi.project.ProjectManager.getInstance().getOpenProjects()[0];
+            const project = ${testProjectJs()};
             const runnable = new java.lang.Runnable({
                 run: function() {
                     com.intellij.openapi.options.ShowSettingsUtil.getInstance()
@@ -630,7 +745,7 @@ class Code4MeUiNavigationTest {
             const am = com.intellij.openapi.actionSystem.ActionManager.getInstance();
             const action = am.getAction("me.code4me.research.actions.JoinResearchStudyAction");
             if (action === null) { throw new Error("Join Research Study action is not registered"); }
-            const project = com.intellij.openapi.project.ProjectManager.getInstance().getOpenProjects()[0];
+            const project = ${testProjectJs()};
             const dc = com.intellij.openapi.actionSystem.impl.SimpleDataContext.getProjectContext(project);
             const event = com.intellij.openapi.actionSystem.AnActionEvent.createFromAnAction(action, null, "ToolsMenu", dc);
             const runnable = new java.lang.Runnable({ run: function() { action.actionPerformed(event); } });
@@ -680,6 +795,12 @@ class Code4MeUiNavigationTest {
         private val results = mutableListOf<StepResult>()
         private var blockedPrerequisite: Pair<String, String>? = null
 
+        /** The directory of the test project (CODE4ME_UI_PROJECT_DIR, or a fresh one). */
+        private var testProjectDir: String = ""
+
+        /** Whether [navigate] ran in this JVM: it owns the results file, [signInAgain] then does nothing. */
+        private var navigationRan = false
+
         private data class StepResult(val id: String, val status: String, val reason: String)
 
         @BeforeAll
@@ -709,6 +830,8 @@ class Code4MeUiNavigationTest {
         @AfterAll
         @JvmStatic
         fun tearDown() {
+            // A run of signInAgain alone has no steps and must not replace the navigation results.
+            if (!navigationRan) return
             writeResults()
             val failed = results.filter { it.status != "PASS" }
             if (failed.isNotEmpty()) {
@@ -772,20 +895,16 @@ class Code4MeUiNavigationTest {
          * bar, research session) only exist with a project open.
          */
         private fun ensureProjectOpen() {
-            val alreadyOpen =
-                robot.callJs<Boolean>(
-                    "com.intellij.openapi.project.ProjectManager.getInstance().getOpenProjects().length > 0",
-                    true,
-                )
-            if (!alreadyOpen) {
-                val projectDir =
-                    System.getenv("CODE4ME_UI_PROJECT_DIR")?.trim().orEmpty()
-                        .ifEmpty { Files.createTempDirectory("code4me-ui-project").toString() }
-                Files.createDirectories(Path.of(projectDir))
-
+            // Only the test project counts: IntelliJ 2026.3 opens an "IntelliJ IDEA Home"
+            // project at start-up, so "some project is open" is not enough (issue 08).
+            testProjectDir =
+                System.getenv("CODE4ME_UI_PROJECT_DIR")?.trim().orEmpty()
+                    .ifEmpty { Files.createTempDirectory("code4me-ui-project").toString() }
+            Files.createDirectories(Path.of(testProjectDir))
+            if (!testProjectOpen()) {
                 val script =
                     """
-                    const path = new java.io.File(${jsQuote(projectDir)}).toPath();
+                    const path = new java.io.File(${jsQuote(testProjectDir)}).toPath();
                     com.intellij.ide.trustedProjects.TrustedProjects.setProjectTrusted(path, true);
                     const pm = com.intellij.openapi.project.ex.ProjectManagerEx.getInstanceEx();
                     const task = com.intellij.ide.impl.OpenProjectTask.build().asNewProject();
@@ -795,12 +914,7 @@ class Code4MeUiNavigationTest {
                     """.trimIndent()
                 robot.callJs<Boolean>(script, true)
 
-                waitFor(180_000, "the sandbox IDE never opened the test project") {
-                    robot.callJs<Boolean>(
-                        "com.intellij.openapi.project.ProjectManager.getInstance().getOpenProjects().length > 0",
-                        true,
-                    )
-                }
+                waitFor(180_000, "the sandbox IDE never opened the test project") { testProjectOpen() }
             }
 
             // Wait for smart mode before opening Settings. Calling ShowSettings
@@ -810,8 +924,8 @@ class Code4MeUiNavigationTest {
             waitFor(240_000, "the test project never reached smart mode") {
                 robot.callJs<Boolean>(
                     """
-                    const project = com.intellij.openapi.project.ProjectManager.getInstance().getOpenProjects()[0];
-                    !com.intellij.openapi.project.DumbService.isDumb(project)
+                    const project = ${testProjectJs()};
+                    project !== null && !com.intellij.openapi.project.DumbService.isDumb(project)
                     """.trimIndent(),
                     true,
                 )
@@ -821,10 +935,7 @@ class Code4MeUiNavigationTest {
             // activity signal (the research session only starts collecting on real
             // IDE activity).
             runCatching {
-                val basePath = robot.callJs<String>(
-                    "com.intellij.openapi.project.ProjectManager.getInstance().getOpenProjects()[0].getBasePath()",
-                    true,
-                )
+                val basePath = robot.callJs<String>("String(${testProjectJs()}.getBasePath())", true)
                 if (basePath.isNotBlank()) {
                     val probe = Path.of(basePath, "Activity.kt")
                     if (!Files.exists(probe)) {
@@ -833,6 +944,27 @@ class Code4MeUiNavigationTest {
                 }
             }
         }
+
+        /**
+         * A JavaScript expression for the open project whose base path is [testProjectDir] (also
+         * through a symlink, e.g. `/var` and `/private/var` on macOS), or `null` when it is not open.
+         */
+        private fun testProjectJs(): String =
+            """
+            (function() {
+                var ps = com.intellij.openapi.project.ProjectManager.getInstance().getOpenProjects();
+                var want = ${jsQuote(testProjectDir)};
+                var real = function(p) { try { return String(java.nio.file.Path.of(p).toRealPath()); } catch (e) { return String(p); } };
+                var wantReal = real(want);
+                for (var i = 0; i < ps.length; i++) {
+                    var base = ps[i].getBasePath();
+                    if (base !== null && (String(base) == want || real(base) == wantReal)) return ps[i];
+                }
+                return null;
+            })()
+            """.trimIndent()
+
+        private fun testProjectOpen(): Boolean = robot.callJs("${testProjectJs()} !== null", true)
 
         /**
          * Point the plugin at the disposable backend.
@@ -888,6 +1020,11 @@ class Code4MeUiNavigationTest {
                     append("  \"base_url\": ")
                         .append(jsonString(if (::baseUrl.isInitialized) baseUrl else ""))
                         .append(",\n")
+                    // Issue 08: which IDE the gate asked for and which one ran.
+                    append("  \"ide_version\": ")
+                        .append(jsonString(System.getenv("CODE4ME_UI_IDE_VERSION")?.trim().orEmpty()))
+                        .append(",\n")
+                    append("  \"ide_build\": ").append(jsonString(runningIdeBuild())).append(",\n")
                     append("  \"steps\": [\n")
                     results.forEachIndexed { index, step ->
                         append("    { \"id\": ").append(jsonString(step.id))
@@ -907,6 +1044,15 @@ class Code4MeUiNavigationTest {
             }.onFailure { System.err.println("WARNING: could not write $path: $it") }
             println("ui-test-results: $json")
         }
+
+        /** The running sandbox IDE's build (e.g. `IU-263.9005.84`), or "" when the robot cannot tell. */
+        private fun runningIdeBuild(): String =
+            runCatching {
+                robot.callJs<String>(
+                    "String(com.intellij.openapi.application.ApplicationInfo.getInstance().getBuild().asString())",
+                    true,
+                )
+            }.getOrDefault("")
 
         private fun jsonString(value: String): String {
             val escaped =

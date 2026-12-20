@@ -1250,9 +1250,33 @@ tasks.register("integrationTest") {
 // DON'T make check depend on integration tests to avoid circular dependency
 // Users can run integration tests separately with ./gradlew integrationTest
 
+// Issue 08: the e2e gate chooses the IDE of the UI sandbox with `-Pcode4me.uiIdeVersion=<v>` (and
+// passes the same value to the UI test as CODE4ME_UI_IDE_VERSION); nobody edits this file for it.
+// Each supported version names the AI Assistant build its sandbox needs. Without the property, or
+// with the compile target's own version, the UI sandbox is exactly the platform the plugin builds
+// against (`platformVersion` + `platformPlugins`), as before. Any other value fails the build.
+// The compile target never changes: only the UI sandbox IDE does.
+val uiIdeAiAssistantBuilds =
+    mapOf(
+        "2026.2.2" to "262.10315.125",
+        "2026.3.2" to "263.9005.84",
+    )
+val uiIdeVersion: String? =
+    providers.gradleProperty("code4me.uiIdeVersion").orNull?.trim()?.takeIf { it.isNotEmpty() }
+if (uiIdeVersion != null && uiIdeVersion !in uiIdeAiAssistantBuilds) {
+    throw GradleException(
+        "Unsupported -Pcode4me.uiIdeVersion=$uiIdeVersion; supported: ${uiIdeAiAssistantBuilds.keys.joinToString()}",
+    )
+}
+val uiIdeOverride: String? = uiIdeVersion?.takeIf { it != providers.gradleProperty("platformVersion").get() }
+
 intellijPlatformTesting {
     runIde {
         register("runIdeForUiTests") {
+            if (uiIdeOverride != null) {
+                type = org.jetbrains.intellij.platform.gradle.IntelliJPlatformType.IntellijIdea
+                version = uiIdeOverride
+            }
             task {
                 // The harness supplies a private home/config/system directory.
                 // No test touches the developer's ACP registry or saved accounts.
@@ -1277,6 +1301,8 @@ intellijPlatformTesting {
 
             plugins {
                 robotServerPlugin()
+                // The AI Assistant build of the chosen UI sandbox IDE (issue 08).
+                if (uiIdeOverride != null) plugin("com.intellij.ml.llm", uiIdeAiAssistantBuilds.getValue(uiIdeOverride))
             }
         }
     }
