@@ -162,6 +162,25 @@ def _spilled_lines(directory: Path) -> list[dict]:
     return lines
 
 
+def _has_spilled_line(directory: Path) -> bool:
+    """True once at least one complete LF-terminated batch line is on disk.
+
+    Safe to poll while the proxy is concurrently appending: an in-flight
+    append may briefly expose an empty file or a mid-page partial tail before
+    its terminating LF is visible, and on Windows a concurrent open may see a
+    transient sharing violation. Full format validation belongs after the
+    writer thread stops (``_spilled_lines``).
+    """
+    for path in directory.glob("*.jsonl"):
+        try:
+            data = path.read_bytes()
+        except OSError:
+            continue
+        if any(line for line in data.split(b"\n")[:-1]):
+            return True
+    return False
+
+
 def _spilled_events(directory: Path) -> list[dict]:
     return [event for line in _spilled_lines(directory) for event in line["events"]]
 
@@ -505,7 +524,7 @@ def test_a_chat_torn_down_mid_run_spills_what_came_before_but_never_its_end_repo
         frame = encode_message(_prompt(3, "chat-1"))
         host_input.write(frame)
         assert host_output.read_line() == frame  # echoed: the chat is live
-        assert _wait_until(lambda: len(_spilled_lines(inbox)) >= 1)  # spilled while live
+        assert _wait_until(lambda: _has_spilled_line(inbox))  # spilled while live
         capability_file.unlink()  # the plugin tore the research session down
         assert _wait_closed(host_output)
     finally:
