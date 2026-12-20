@@ -118,6 +118,26 @@ def test_a_transient_sharing_violation_on_replace_is_retried(monkeypatch, tmp_pa
     assert slept == [DELAY, DELAY]
 
 
+def test_replace_retries_enough_waves_for_concurrent_writers_within_a_bounded_budget(monkeypatch, tmp_path):
+    source, target = tmp_path / "status.json.tmp", tmp_path / "status.json"
+    source.write_text("{}", encoding="utf-8")
+    target.write_text("old", encoding="utf-8")
+    monkeypatch.setattr(os, "replace", _Flaky(os.replace, failures=16))
+    slept: list[float] = []
+
+    shared_files.replace(source, target, retry_sharing_violations=True, sleep=slept.append)
+
+    assert target.read_text(encoding="utf-8") == "{}"
+    assert slept == [DELAY] * 16
+
+    monkeypatch.setattr(os, "replace", _Flaky(os.replace, failures=10**6))
+    slept.clear()
+    with pytest.raises(PermissionError):
+        shared_files.replace(source, target, retry_sharing_violations=True, sleep=slept.append)
+    assert len(slept) == shared_files.REPLACE_RETRY_ATTEMPTS - 1
+    assert sum(slept) < 1.0
+
+
 # ---------------------------------------------------------------------------
 # The stale-session guard: never more eager than on POSIX
 # ---------------------------------------------------------------------------

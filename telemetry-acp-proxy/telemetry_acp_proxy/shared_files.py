@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Callable, Optional, Sequence, TypeVar
 
 __all__ = [
+    "REPLACE_RETRY_ATTEMPTS",
     "SHARING_RETRY_ATTEMPTS",
     "SHARING_RETRY_DELAY_SECONDS",
     "STARTUP_RETRY_DELAYS_SECONDS",
@@ -37,6 +38,12 @@ __all__ = [
 #: At most ``(attempts - 1) * delay`` (175 ms) of waiting per operation.
 SHARING_RETRY_ATTEMPTS = 8
 SHARING_RETRY_DELAY_SECONDS = 0.025
+
+#: More attempts for atomic file replacement: when many writers or antivirus
+#: collide on the same target on Windows, each wave of ``MoveFileExW`` lets
+#: only one or two succeed, so 8 synchronized attempts can be exhausted even
+#: when every collision is transient. Still bounded (~0.6 s at 25 ms).
+REPLACE_RETRY_ATTEMPTS = 24
 
 #: The waits between attempts of a start-up read whose failure stops the launch:
 #: doubling from 25 ms, about 1.6 s in all. Third-party antivirus can hold a
@@ -146,7 +153,7 @@ def replace(
     *,
     retry_sharing_violations: Optional[bool] = None,
     sleep: Callable[[float], None] = time.sleep,
-    attempts: int = SHARING_RETRY_ATTEMPTS,
+    attempts: int = REPLACE_RETRY_ATTEMPTS,
     delay: float = SHARING_RETRY_DELAY_SECONDS,
 ) -> None:
     """``os.replace(source, target)``, retrying a transient sharing violation."""
