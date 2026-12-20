@@ -4,6 +4,7 @@ import com.intellij.openapi.vfs.AsyncFileListener
 import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.openapi.vfs.VirtualFileManager
 import com.intellij.openapi.vfs.newvfs.events.VFileEvent
+import com.intellij.openapi.vfs.newvfs.impl.VfsRootAccess
 import com.intellij.testFramework.PlatformTestUtil
 import com.intellij.testFramework.fixtures.BasePlatformTestCase
 import java.nio.file.Files
@@ -25,7 +26,10 @@ class AcpRegistryVfsTest : BasePlatformTestCase() {
 
     override fun setUp() {
         super.setUp()
-        home = Files.createTempDirectory("acp-registry-vfs")
+        // Canonicalize so Windows 8.3 temp paths (RUNNER~1) and macOS /var symlinks match VFS event paths,
+        // and allow the canonical root in IntelliJ's test VFS sandbox (macOS /private/var differs from /var).
+        home = Files.createTempDirectory("acp-registry-vfs").toRealPath()
+        VfsRootAccess.allowRootAccess(testRootDisposable, home.toString())
         registry = home.resolve(".jetbrains").resolve("acp.json")
         // What the assistant does at its start, while the file (and here its directory) is missing.
         LocalFileSystem.getInstance().addRootToWatch(registry.toString(), false)

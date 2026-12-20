@@ -236,6 +236,7 @@ def test_the_proxy_and_the_ide_exclude_each_other(tmp_path):
     source = tmp_path / "LockHolder.java"
     source.write_text(_JAVA_HOLDER, encoding="utf-8")
     classes = tmp_path / "classes"
+    classes.mkdir()
     subprocess.run([javac, "-d", str(classes), str(source)], check=True, timeout=120)
     lock = tmp_path / "status.json.lock"
 

@@ -14,8 +14,9 @@ import sys
 
 
 def _send(message: dict) -> None:
-    sys.stdout.write(json.dumps(message, separators=(",", ":")) + "\n")
-    sys.stdout.flush()
+    # Write raw UTF-8 LF bytes so Windows text-mode stdout does not translate LF to CRLF.
+    sys.stdout.buffer.write((json.dumps(message, separators=(",", ":")) + "\n").encode("utf-8"))
+    sys.stdout.buffer.flush()
 
 
 def main() -> int:
