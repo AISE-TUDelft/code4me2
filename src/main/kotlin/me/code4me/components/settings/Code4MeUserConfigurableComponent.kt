@@ -7,6 +7,8 @@ import com.intellij.openapi.options.ex.Settings
 import com.intellij.util.ui.FormBuilder
 import me.code4me.components.settings.fields.StateValueField
 import me.code4me.components.settings.sections.UserSection
+import me.code4me.services.state.LOGIN_EXPIRED_PROPERTY
+import me.code4me.services.state.LoginExpiredTexts
 import me.code4me.services.state.TOKEN_PROPERTY
 import me.code4me.services.state.getAuthState
 import java.awt.BorderLayout
@@ -31,7 +33,7 @@ class UserConfigurable : SearchableConfigurable {
      */
     private val tokenChangeListener =
         PropertyChangeListener { event ->
-            if (event.propertyName == TOKEN_PROPERTY) {
+            if (event.propertyName == TOKEN_PROPERTY || event.propertyName == LOGIN_EXPIRED_PROPERTY) {
                 SwingUtilities.invokeLater { refreshUI() }
             }
         }
@@ -53,9 +55,13 @@ class UserConfigurable : SearchableConfigurable {
             panel.removeAll()
             fieldStates.clear()
 
-            if (!authService.isAuthenticated()) {
+            // An expired login (issue 26) is no signed-in profile: nothing here may be read, changed
+            // or signed out with a login the server refused, and opening the page asks nothing.
+            val expired = authService.isLoginExpired()
+            if (!authService.isAuthenticated() || expired) {
                 // Show login prompt
-                panel.add(JLabel("Please sign in first to access user settings.", SwingConstants.CENTER), BorderLayout.CENTER)
+                val prompt = if (expired) LoginExpiredTexts.SETTINGS_NOTICE else "Please sign in first to access user settings."
+                panel.add(JLabel(prompt, SwingConstants.CENTER), BorderLayout.CENTER)
                 val goToLoginButton =
                     JButton("Go to Login").apply {
                         addActionListener {
@@ -73,7 +79,7 @@ class UserConfigurable : SearchableConfigurable {
                 val userSection =
                     UserSection(
                         onBackToConfiguration = {
-                            navigateToConfigurationConfigurable()
+                            navigateToMainConfigurable()
                         },
                     )
                 userSection.applyTo(builder, fieldStates)
@@ -127,43 +133,6 @@ class UserConfigurable : SearchableConfigurable {
                 // Fallback: open new dialog
                 com.intellij.openapi.options.ShowSettingsUtil.getInstance()
                     .showSettingsDialog(null, Code4MeConfigurable::class.java)
-            }
-        }
-    }
-
-    /**
-     * Navigates to the Configuration page instead of the parent landing page.
-     */
-    private fun navigateToConfigurationConfigurable() {
-        ApplicationManager.getApplication().invokeLater {
-            try {
-                val dataContext = settingsDataContext()
-                if (dataContext != null) {
-                    val settingsDialog = Settings.KEY.getData(dataContext)
-
-                    if (settingsDialog != null) {
-                        val configurable = settingsDialog.find(ConfigurationConfigurable::class.java)
-                        if (configurable != null) {
-                            settingsDialog.select(configurable)
-                        } else {
-                            // Fallback: open new dialog
-                            com.intellij.openapi.options.ShowSettingsUtil.getInstance()
-                                .showSettingsDialog(null, ConfigurationConfigurable::class.java)
-                        }
-                    } else {
-                        // Fallback: open new dialog
-                        com.intellij.openapi.options.ShowSettingsUtil.getInstance()
-                            .showSettingsDialog(null, ConfigurationConfigurable::class.java)
-                    }
-                } else {
-                    // Fallback: open new dialog
-                    com.intellij.openapi.options.ShowSettingsUtil.getInstance()
-                        .showSettingsDialog(null, ConfigurationConfigurable::class.java)
-                }
-            } catch (e: Exception) {
-                // Fallback: open new dialog
-                com.intellij.openapi.options.ShowSettingsUtil.getInstance()
-                    .showSettingsDialog(null, ConfigurationConfigurable::class.java)
             }
         }
     }

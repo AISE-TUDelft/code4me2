@@ -68,7 +68,33 @@ class ParticipantStatusPresentationTest {
         assertEquals(ParticipantStatusPresentation.INACTIVE_HEADLINE, view.headline)
         assertEquals(ParticipantStatusSeverity.INFO, view.severity)
         assertFalse(ParticipantStatusPresentation.shouldNotify(view))
-        assertTrue(view.actionHint?.contains("research settings") == true)
+        // Joining happens on the website now; the "Code4Me research settings" page no longer exists.
+        assertTrue(view.actionHint?.contains("Code4Me website") == true)
+    }
+
+    /**
+     * R1: a hint must say what to do in a place that exists. The Code4Me research settings page is
+     * gone; joining, rejoining and consent are on the Code4Me website, and Prepare agent is on the
+     * Settings > Tools > Code4Me V2 page. No setting takes an agent path any more.
+     */
+    @Test
+    fun `every hint points to a place that exists`() {
+        val views =
+            StudyBlockReason.entries.map { ParticipantStatusPresentation.of(state(blockReason = it)) } +
+                ParticipantStatusPresentation.of(state(consent = StudyComponentState.PAUSED)) +
+                ParticipantStatusPresentation.of(state(session = StudyComponentState.UNAVAILABLE, manifestDigest = null))
+        views.forEach { view ->
+            assertFalse(view.actionHint.orEmpty().contains("research settings"), "${view.reasonCode}: ${view.actionHint}")
+            assertFalse(view.actionHint.orEmpty().contains("set its path"), "${view.reasonCode}: ${view.actionHint}")
+        }
+        assertEquals(
+            "Install the agent this study requires, then choose Prepare agent in Settings > Tools > Code4Me V2.",
+            ParticipantStatusPresentation.of(state(blockReason = StudyBlockReason.AGENT_NOT_FOUND)).actionHint,
+        )
+        val ended = ParticipantStatusPresentation.of(state(blockReason = StudyBlockReason.SESSION_ENDED)).actionHint.orEmpty()
+        assertTrue(ended.contains("Prepare agent in Settings > Tools > Code4Me V2") && ended.contains("Code4Me website"), ended)
+        val consent = ParticipantStatusPresentation.of(state(consent = StudyComponentState.PAUSED)).actionHint.orEmpty()
+        assertTrue(consent.startsWith("Resume the study consent on the Code4Me website"), consent)
     }
 
     @Test
@@ -228,6 +254,111 @@ class ParticipantStatusPresentationTest {
         }
     }
 
+    /**
+     * Issue 25: once the server refused the stored login, the status bar itself says what to do, within
+     * one refresh, whatever the study was showing that signing in again can lift; collection may still
+     * be running on the held capability, which the hint does not deny.
+     */
+    @Test
+    fun `an expired login asks the participant to sign in again in the status bar itself`() {
+        val liftedBySignIn =
+            listOf(
+                state(),
+                state(session = StudyComponentState.UNAVAILABLE),
+                state(blockReason = StudyBlockReason.SESSION_ROTATING),
+                state(blockReason = StudyBlockReason.AUTHENTICATION_REQUIRED),
+                state(delivery = SpoolDeliveryState.RECOVERING),
+            )
+        liftedBySignIn.forEach { shown ->
+            val view = ParticipantStatusPresentation.of(shown, loginExpired = true)
+
+            assertEquals("Research: sign in again", view.headline, shown.toString())
+            assertEquals(ParticipantStatusSeverity.WARNING, view.severity)
+            assertEquals("AUTHENTICATION_REQUIRED", view.reasonCode)
+            assertEquals(
+                "Your Code4Me login has expired. Sign in again in Settings > Tools > Code4Me V2; " +
+                    "what was recorded on this computer is kept.",
+                view.actionHint,
+            )
+            assertEquals(
+                "Code4Me research is waiting for you to sign in again. Reason code: AUTHENTICATION_REQUIRED. " +
+                    "Your Code4Me login has expired. Sign in again in Settings > Tools > Code4Me V2; " +
+                    "what was recorded on this computer is kept.",
+                view.tooltip,
+            )
+            assertTrue(ParticipantStatusPresentation.shouldNotify(view))
+        }
+    }
+
+    /**
+     * Issue 26 item 7: a signed-in non-participant (no study context) whose login expired keeps the
+     * status-bar text, but gets no editor banner: the banner is for participants.
+     */
+    @Test
+    fun `an expired login of a non-participant shows in the status bar only, never as an editor banner`() {
+        val view =
+            ParticipantStatusPresentation.of(state(session = StudyComponentState.UNAVAILABLE, manifestDigest = null), loginExpired = true)
+
+        assertEquals("Research: sign in again", view.headline)
+        assertEquals("AUTHENTICATION_REQUIRED", view.reasonCode)
+        assertTrue(view.tooltip.contains("Sign in again in Settings > Tools > Code4Me V2"), view.tooltip)
+        assertFalse(ParticipantStatusPresentation.shouldNotify(view), "a banner on every file of a non-participant")
+    }
+
+    /**
+     * Issue 27 item 6 (Opus M1): a participant whose IDE starts with an expired login has no study
+     * context yet (research does not start while the login is expired), but this computer knows the
+     * enrollment: the banner is shown. Without either, the editor gets no banner (above).
+     */
+    @Test
+    fun `a participant known on this computer gets the banner even before the study context exists`() {
+        val beforeActivation = state(session = StudyComponentState.UNAVAILABLE, manifestDigest = null)
+
+        val view = ParticipantStatusPresentation.of(beforeActivation, loginExpired = true, enrolledOnThisComputer = true)
+
+        assertEquals("Research: sign in again", view.headline)
+        assertEquals(ParticipantStatusSeverity.WARNING, view.severity)
+        assertTrue(ParticipantStatusPresentation.shouldNotify(view))
+    }
+
+    /**
+     * Issue 28 item 4 (Gemini L2): the project's enrollment settings are read only when they can matter, an
+     * expired login without a live study context; the status bar refreshes every 5 s on the UI thread.
+     */
+    @Test
+    fun `the enrollment hint is read only for an expired login without a study context`() {
+        var reads = 0
+        val enrolled = { reads++; true }
+        val withoutContext = state(session = StudyComponentState.UNAVAILABLE, manifestDigest = null)
+
+        ParticipantStatusSupport.viewOf(state(), loginExpired = false, enrolledOnThisComputer = enrolled)
+        ParticipantStatusSupport.viewOf(withoutContext, loginExpired = false, enrolledOnThisComputer = enrolled)
+        ParticipantStatusSupport.viewOf(state(), loginExpired = true, enrolledOnThisComputer = enrolled)
+        assertEquals(0, reads, "read while it could not matter")
+
+        val view = ParticipantStatusSupport.viewOf(withoutContext, loginExpired = true, enrolledOnThisComputer = enrolled)
+        assertEquals(1, reads)
+        assertTrue(ParticipantStatusPresentation.shouldNotify(view))
+    }
+
+    @Test
+    fun `a valid login shows the study as before, and an expired one never hides what signing in cannot lift`() {
+        assertEquals(ParticipantStatusPresentation.of(state()), ParticipantStatusPresentation.of(state(), loginExpired = false))
+        val notLiftedBySignIn =
+            listOf(
+                state(blockReason = StudyBlockReason.REVOKED),
+                state(blockReason = StudyBlockReason.CONSENT_REQUIRED),
+                state(blockReason = StudyBlockReason.KILL_SWITCH_ENGAGED),
+                state(blockReason = StudyBlockReason.AI_ASSISTANT_MISSING),
+                state(delivery = SpoolDeliveryState.REVOKED),
+                state(consent = StudyComponentState.PAUSED),
+                state(compatibility = StudyComponentState.BLOCKED),
+            )
+        notLiftedBySignIn.forEach { shown ->
+            assertEquals(ParticipantStatusPresentation.of(shown), ParticipantStatusPresentation.of(shown, loginExpired = true), shown.toString())
+        }
+    }
+
     @Test
     fun `status view never leaks study internals or canaries`() {
         val canaries =
@@ -330,6 +461,36 @@ class ParticipantStatusPresentationTest {
     /** A collecting, launchable state (the shared fixture carries no expiry) holding [budget]. */
     private fun activeWithBudget(budget: InferenceBudgetState): ParticipantStudyStateV1 =
         state().copy(manifestExpiry = "2026-01-01T01:00:00Z", inferenceBudget = budget)
+
+    /**
+     * Review M3(a)/L4: research events lost on this computer were counted but shown nowhere. A
+     * positive count is one short sentence in the tooltip; zero and unknown show nothing (unknown
+     * is never shown as a number); the headline and severity do not change.
+     */
+    @Test
+    fun `a positive local loss is one short tooltip sentence, and zero or unknown show nothing`() {
+        val quiet = ParticipantStatusPresentation.of(state())
+        for (lost in listOf(null, 0)) {
+            val view = ParticipantStatusPresentation.of(state().copy(droppedTelemetryCount = lost))
+            assertNull(ParticipantStatusPresentation.lossNotice(state().copy(droppedTelemetryCount = lost)), "$lost")
+            assertEquals(quiet, view, "nothing is shown for $lost")
+            assertFalse(view.tooltip.contains("could not be saved"), view.tooltip)
+        }
+
+        val one = ParticipantStatusPresentation.of(state().copy(droppedTelemetryCount = 1))
+        val many = ParticipantStatusPresentation.of(state().copy(droppedTelemetryCount = 12))
+
+        assertTrue(one.tooltip.endsWith(" 1 research event could not be saved on this computer; please tell the research team."), one.tooltip)
+        assertTrue(many.tooltip.contains("12 research events could not be saved on this computer"), many.tooltip)
+        assertTrue(many.tooltip.contains("tell the research team"), many.tooltip)
+        assertEquals(quiet.headline, many.headline)
+        assertEquals(quiet.severity, many.severity)
+        assertFalse(ParticipantStatusPresentation.shouldNotify(many), "information only: no editor banner")
+        // A blocked study still shows its own tooltip first, then the loss.
+        val blocked = ParticipantStatusPresentation.of(state(blockReason = StudyBlockReason.REVOKED).copy(droppedTelemetryCount = 2))
+        assertTrue(blocked.tooltip.contains(StudyBlockReason.REVOKED.value), blocked.tooltip)
+        assertTrue(blocked.tooltip.endsWith("2 research events could not be saved on this computer; please tell the research team."), blocked.tooltip)
+    }
 
     @Test
     fun `an exhausted AI budget warns with a banner but never blocks`() {
@@ -487,6 +648,60 @@ class ResearchStatusSurfaceTest : BasePlatformTestCase() {
 
         assertTrue(presentation.getText().isNotBlank())
         assertTrue(presentation.getTooltipText()?.isNotBlank() == true)
+    }
+
+    /** Issue 25: the widget reads the stored login's expiry at each refresh (it never constructs the auth service). */
+    fun testAnExpiredStoredLoginShowsSignInAgainInTheStatusBar() {
+        val auth = com.intellij.openapi.components.service<me.code4me.services.state.AuthState>()
+        val original = auth.state
+        val settings =
+            me.code4me.services.state.AuthSettings(
+                null, null, "stored-token",
+                userInfoWriter = { _, _ -> }, secureDataRemover = { }, persistRemoval = { }, onSignOutBegun = { },
+            ) { }
+        auth.loadState(settings)
+        try {
+            val presentation = ResearchStatusBarWidget(project).getPresentation() as StatusBarWidget.TextPresentation
+            assertFalse(presentation.getText().contains("sign in again"))
+
+            runCatching {
+                settings.withStoredLogin<Unit> { throw me.code4me.api.generated.infrastructure.ClientException("unauthorized", 401) }
+            }
+
+            assertEquals("Research: sign in again", presentation.getText())
+            assertTrue(presentation.getTooltipText()!!.contains("Settings > Tools > Code4Me V2"))
+        } finally {
+            auth.loadState(original)
+        }
+    }
+
+    /** Issue 27 item 6: the editor banner reads the project's enrollment hint, which outlives an IDE restart. */
+    fun testAnExpiredLoginOfAProjectThatJoinedAStudyShowsTheEditorBanner() {
+        val auth = com.intellij.openapi.components.service<me.code4me.services.state.AuthState>()
+        val original = auth.state
+        val enrollment = me.code4me.research.actions.getResearchEnrollmentSettings(project)
+        val hint = enrollment.enrollmentId()
+        val settings =
+            me.code4me.services.state.AuthSettings(
+                null, null, "stored-token",
+                userInfoWriter = { _, _ -> }, secureDataRemover = { }, persistRemoval = { }, onSignOutBegun = { },
+            ) { }
+        auth.loadState(settings)
+        try {
+            runCatching {
+                settings.withStoredLogin<Unit> { throw me.code4me.api.generated.infrastructure.ClientException("unauthorized", 401) }
+            }
+            val file = myFixture.configureByText("Sample.kt", "fun main() {}").virtualFile
+            val editor = FileEditorManager.getInstance(project).getSelectedEditor(file)!!
+            assertNull(ResearchEditorNotificationProvider().collectNotificationData(project, file).apply(editor), "a non-participant got a banner")
+
+            enrollment.setEnrollmentId("enrollment-1")
+
+            assertNotNull(ResearchEditorNotificationProvider().collectNotificationData(project, file).apply(editor))
+        } finally {
+            enrollment.setEnrollmentId(hint)
+            auth.loadState(original)
+        }
     }
 
     fun testEditorNotificationReturnsADecisionFunction() {

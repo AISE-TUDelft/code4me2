@@ -5,12 +5,16 @@ import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.openapi.options.SearchableConfigurable
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.util.NlsContexts
+import com.intellij.ui.components.JBLabel
 import com.intellij.util.ui.FormBuilder
+import com.intellij.util.ui.JBUI
 import me.code4me.api.generated.model.UpdateUser
 import me.code4me.components.settings.LandingPageComponent
 import me.code4me.components.settings.fields.StateValueField
 import me.code4me.components.settings.sections.AuthenticationSection
 import me.code4me.services.app.getAppService
+import me.code4me.services.state.LOGIN_EXPIRED_PROPERTY
+import me.code4me.services.state.LoginExpiredTexts
 import me.code4me.services.state.TOKEN_PROPERTY
 import me.code4me.services.state.getAuthState
 import me.code4me.services.state.getPrefState
@@ -27,7 +31,9 @@ import javax.swing.SwingUtilities
  * Main configuration entry point for the Code4Me plugin settings.
  *
  * This configurable dynamically shows different content based on authentication state:
- * - When not authenticated: Shows login/signup form
+ * - When not authenticated, or when the server refused the stored login (issue 25: an expired
+ *   login, kept until the next sign-in): Shows login/signup form, for an expired login with a
+ *   notice and the account's e-mail filled in, so no Log out is needed first
  * - When authenticated: Shows landing page with navigation to child settings
  *
  * @since 1.0.0
@@ -64,11 +70,11 @@ class Code4MeConfigurable : SearchableConfigurable {
     private var mainPanel: JPanel? = null
 
     /**
-     * Listener that responds to authentication token changes by rebuilding the UI.
+     * Listener that responds to authentication token changes (and a login the server refused) by rebuilding the UI.
      */
     private val tokenChangeListener =
         PropertyChangeListener { event ->
-            if (event.propertyName == TOKEN_PROPERTY) {
+            if (event.propertyName == TOKEN_PROPERTY || event.propertyName == LOGIN_EXPIRED_PROPERTY) {
                 LOG.debug("Authentication token changed, refreshing main UI")
                 SwingUtilities.invokeLater { rebuildUI() }
             }
@@ -105,10 +111,14 @@ class Code4MeConfigurable : SearchableConfigurable {
         try {
             fieldStates.clear()
 
-            if (authService.getToken().isNullOrBlank()) {
-                // Not authenticated - show login/signup form
+            if (signInRequired()) {
+                // Not authenticated, or the login expired - show login/signup form
                 LOG.debug("User not authenticated, showing authentication section")
                 val builder = FormBuilder.createFormBuilder()
+                if (authService.isLoginExpired()) {
+                    builder.addComponent(JBLabel(LoginExpiredTexts.SETTINGS_NOTICE).apply { border = JBUI.Borders.empty(10, 10, 0, 10) })
+                    authenticationSection.prefillEmail(authService.getUserEmail())
+                }
                 authenticationSection.applyTo(builder, fieldStates)
 
                 val contentPanel =
@@ -133,6 +143,9 @@ class Code4MeConfigurable : SearchableConfigurable {
 
         return panel
     }
+
+    /** The sign-in form is shown: nobody is signed in, or the server refused the stored login. */
+    private fun signInRequired(): Boolean = authService.getToken().isNullOrBlank() || authService.isLoginExpired()
 
     /**
      * Rebuilds the UI by replacing the main panel's content.
@@ -169,7 +182,7 @@ class Code4MeConfigurable : SearchableConfigurable {
         // Check if any field has been modified (only for auth section when not logged in)
         return needsRefresh ||
             (
-                !authService.isAuthenticated() &&
+                signInRequired() &&
                     fieldStates.any { field ->
                         try {
                             field.getStateValue() != field.getFieldValue()
@@ -185,7 +198,7 @@ class Code4MeConfigurable : SearchableConfigurable {
      * Saves all field values to their respective state services.
      */
     override fun apply() {
-        if (!authService.isAuthenticated()) {
+        if (signInRequired()) {
             // Only save auth fields if not authenticated
             var savedCount = 0
             var failedCount = 0
@@ -206,8 +219,8 @@ class Code4MeConfigurable : SearchableConfigurable {
 
         atomicSettingsChanged.set(true)
 
-        // NEW: also push to server on Apply for authenticated users
-        if (authService.isAuthenticated()) {
+        // NEW: also push to server on Apply for authenticated users (not with a login the server refused)
+        if (!signInRequired()) {
             ApplicationManager.getApplication().executeOnPooledThread {
                 try {
                     updatePreferencesOnServer()
@@ -225,7 +238,7 @@ class Code4MeConfigurable : SearchableConfigurable {
      * Resets all field values to their last saved state.
      */
     override fun reset() {
-        if (!authService.isAuthenticated()) {
+        if (signInRequired()) {
             var resetCount = 0
             var failedCount = 0
 
@@ -252,7 +265,7 @@ class Code4MeConfigurable : SearchableConfigurable {
     override fun disposeUIResources() {
         if (atomicSettingsChanged.get()) {
             // Trigger server-side preference update
-            if (authService.isAuthenticated()) {
+            if (!signInRequired()) {
                 ApplicationManager.getApplication().executeOnPooledThread {
                     try {
                         updatePreferencesOnServer()

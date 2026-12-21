@@ -6,6 +6,8 @@ import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.startup.ProjectActivity
 import me.code4me.lifecycle.getAcpLoginReconciliationService
 import me.code4me.research.session.ResearchSessionService
+import me.code4me.research.spool.RestorableQuarantines
+import me.code4me.services.state.getAuthState
 import java.util.concurrent.atomic.AtomicInteger
 
 /** Starts the shared project reconciler; the second startup hook is intentionally idempotent. */
@@ -39,15 +41,38 @@ object ResearchLogoutHook {
     /**
      * Runs a privacy [erase] marked as in flight: a sign-out meanwhile must not
      * upload the records it erases (see [ResearchSessionService.onLogout]).
+     * The erase is marked in flight first, then every restore grant of a
+     * quarantined spool is revoked, and none is registered or used until the
+     * erase ends ([RestorableQuarantines.beginErase]); a sign-out that reads the
+     * new erase epoch therefore already sees the erase. When the token changed
+     * meanwhile (a login refused during the erase, whose cleanup may still be
+     * queued), nothing bound to the next sign-in is granted afterwards either
+     * ([RestorableQuarantines.endAll]). [tokenGeneration] and [beginRestoreErase]
+     * are seams for tests.
      */
-    fun <T> whileErasing(erase: () -> T): T {
+    fun <T> whileErasing(
+        tokenGeneration: () -> Long? = ::currentTokenGeneration,
+        beginRestoreErase: () -> Unit = RestorableQuarantines::beginErase,
+        erase: () -> T,
+    ): T {
         erasesInFlight.incrementAndGet()
+        val generationAtStart = tokenGeneration()
         try {
+            beginRestoreErase()
             return erase()
         } finally {
+            RestorableQuarantines.endErase()
+            val generationNow = tokenGeneration()
+            when {
+                generationAtStart == null || generationNow == null -> RestorableQuarantines.revokeAll()
+                generationNow != generationAtStart -> RestorableQuarantines.endAll(generationNow)
+            }
             erasesInFlight.decrementAndGet()
         }
     }
+
+    /** The auth token generation, or `null` when it cannot be read (no IDE). */
+    private fun currentTokenGeneration(): Long? = runCatching { getAuthState().tokenGeneration() }.getOrNull()
 
     fun isEraseInFlight(): Boolean = erasesInFlight.get() > 0
 

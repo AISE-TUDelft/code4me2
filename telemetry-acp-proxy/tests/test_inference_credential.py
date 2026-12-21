@@ -113,6 +113,9 @@ def test_credential_file_path_falls_back_to_the_entry_environment(tmp_path):
         json.dumps({"schema_version": "1", "credential_env_key": "OPENAI_API_KEY", "credential": "with\nnewline"}),
         json.dumps({"schema_version": "1", "credential_env_key": "OPENAI_API_KEY", "credential": "x" * (70 * 1024)}),
     ],
+    # Explicit ids: pytest puts the id in the PYTEST_CURRENT_TEST environment variable,
+    # and the 70 KiB value would exceed Windows' 32767-character limit.
+    ids=["not-json", "not-an-object", "schema-2", "bad-key", "empty", "newline", "oversized"],
 )
 def test_malformed_credential_files_are_usage_errors(tmp_path, content):
     path = tmp_path / "bad.json"

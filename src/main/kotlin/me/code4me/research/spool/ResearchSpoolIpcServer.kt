@@ -2,6 +2,7 @@ package me.code4me.research.spool
 
 import com.sun.net.httpserver.HttpExchange
 import com.sun.net.httpserver.HttpServer
+import me.code4me.research.ide.AgentWriteIntents
 import me.code4me.research.telemetry.CanonicalEvent
 import me.code4me.research.telemetry.EventSource
 import me.code4me.research.telemetry.canonicalJson
@@ -37,6 +38,14 @@ interface SpoolIpcServer {
      * bind a context.
      */
     fun rebind(context: SpoolEventContext) = Unit
+
+    /**
+     * Collection ended: answer every later delivery with a 4xx and append
+     * nothing. The proxy counts a 4xx as the spool's answer, so the batch is
+     * neither retried nor spilled. One-way, thread-safe and idempotent; a
+     * delivery already being appended completes.
+     */
+    fun refuseDeliveries()
 
     /** Stop accepting deliveries; safe to call more than once. */
     fun close()
@@ -91,6 +100,12 @@ data class SpoolEventContext(
  *   is never appended twice;
  * - malformed JSON is `400`, an oversized body is `413`, and a bad schema is
  *   `400`;
+ * - a request with an event the spool could not store is `500` (the proxy
+ *   retries it, and spills it once the IDE is gone), never a 2xx;
+ * - after [refuseDeliveries] every authorized delivery is `403` before its
+ *   body is read, and nothing is appended;
+ * - `POST /write-intent` (same capability) records a study agent's write intent in
+ *   memory only (decision 09, [AgentWriteIntents]) and never appends to the spool;
  * - it never writes protocol frames to stdout.
  *
  * @property spool the durable local spool that remains the delivery authority.
@@ -105,6 +120,11 @@ class ResearchSpoolIpcServer(
     private val bindAddress: InetAddress = InetAddress.getLoopbackAddress(),
     private val onEventAppended: (CanonicalEvent) -> Unit = {},
     eventContext: SpoolEventContext? = null,
+    /**
+     * The window's study-agent write intents (decision 09), fed by `POST /write-intent`.
+     * `null` answers that path with 404, which the proxy counts and forwards anyway.
+     */
+    private val writeIntents: AgentWriteIntents? = null,
 ) : SpoolIpcServer {
     init {
         require(maxBodyBytes > 0) { "maxBodyBytes must be positive" }
@@ -127,22 +147,39 @@ class ResearchSpoolIpcServer(
 
     private val server: HttpServer = HttpServer.create(InetSocketAddress(bindAddress, 0), 0)
 
-    // Daemon request threads: a leaked (never closed) server must never keep a
-    // host JVM alive, and teardown must be able to release the socket promptly.
+    // Bounded daemon pools: a leaked server never keeps the JVM alive and a burst
+    // of proxy POSTs cannot spawn unbounded OS threads. The server's own threads
+    // only take requests and answer write-intent notices (memory only); every
+    // `/spool` request is handed to its own pool, because its append waits for an
+    // fsync and the spool's monitor. A slow fsync therefore never delays a
+    // write-intent notice, which the proxy waits for at most 1 s before it marks
+    // the write unknown.
     private val executor: ExecutorService =
-        Executors.newCachedThreadPool { runnable ->
+        Executors.newFixedThreadPool(2) { runnable ->
             Thread(runnable, THREAD_NAME).apply { isDaemon = true }
         }
 
+    private val spoolExecutor: ExecutorService =
+        Executors.newFixedThreadPool(4) { runnable ->
+            Thread(runnable, SPOOL_THREAD_NAME).apply { isDaemon = true }
+        }
+
     @Volatile private var closed = false
+
+    @Volatile private var refusing = false
 
     override val endpointUrl: String
         get() = "http://${hostFor(server.address.address)}:${server.address.port}$SPOOL_PATH"
 
     init {
         server.executor = executor
-        server.createContext(SPOOL_PATH) { exchange -> handleSafely(exchange) }
+        server.createContext(SPOOL_PATH) { exchange -> handOffSpoolRequest(exchange) }
+        server.createContext(WRITE_INTENT_PATH) { exchange -> handleWriteIntentSafely(exchange) }
         server.start()
+    }
+
+    override fun refuseDeliveries() {
+        refusing = true
     }
 
     override fun close() {
@@ -150,6 +187,21 @@ class ResearchSpoolIpcServer(
         closed = true
         server.stop(0)
         executor.shutdownNow()
+        spoolExecutor.shutdownNow()
+    }
+
+    /**
+     * Runs a `/spool` request on [spoolExecutor]; the exchange is answered and closed there.
+     * When that pool no longer takes work (the server is closing), the request is answered
+     * `503` at once: no answer, so the proxy retries and spills it.
+     */
+    private fun handOffSpoolRequest(exchange: HttpExchange) {
+        try {
+            spoolExecutor.execute { handleSafely(exchange) }
+        } catch (_: java.util.concurrent.RejectedExecutionException) {
+            runCatching { respond(exchange, HTTP_SERVICE_UNAVAILABLE, mapOf("error" to "spool unavailable")) }
+            runCatching { exchange.close() }
+        }
     }
 
     private fun handleSafely(exchange: HttpExchange) {
@@ -169,6 +221,10 @@ class ResearchSpoolIpcServer(
         }
         if (!authorized(exchange)) {
             respond(exchange, HTTP_UNAUTHORIZED, mapOf("error" to "invalid capability"))
+            return
+        }
+        if (refusing) {
+            respond(exchange, HTTP_FORBIDDEN, mapOf("error" to "collection ended"))
             return
         }
         val declaredLength = exchange.requestHeaders.getFirst("Content-Length")?.toLongOrNull()
@@ -225,7 +281,20 @@ class ResearchSpoolIpcServer(
                 }
             }
         }
+        if (refusing) {
+            // Refused while the body was read: still nothing is appended.
+            respond(exchange, HTTP_FORBIDDEN, mapOf("error" to "collection ended"))
+            return
+        }
         val outcome = appendAll(events)
+        if (outcome.rejected.isNotEmpty()) {
+            // An event the spool could not store (its directory gone, the spool ended by a
+            // sign-out, a scanner locking the file) is not answered: a 2xx would make the
+            // proxy drop it. A 5xx is retried, and spilled once the IDE is gone; what was
+            // stored meanwhile comes back as a duplicate (the proxy's contract, spool_client.py).
+            respond(exchange, HTTP_INTERNAL_ERROR, mapOf("error" to "spool unavailable"))
+            return
+        }
         respond(
             exchange,
             HTTP_OK,
@@ -237,6 +306,104 @@ class ResearchSpoolIpcServer(
         )
     }
 
+    private fun handleWriteIntentSafely(exchange: HttpExchange) {
+        try {
+            handleWriteIntent(exchange)
+        } catch (_: Exception) {
+            runCatching { respond(exchange, HTTP_INTERNAL_ERROR, mapOf("error" to "write intent unavailable")) }
+        } finally {
+            runCatching { exchange.close() }
+        }
+    }
+
+    /**
+     * `POST /write-intent` (decision 09): the proxy announces a study agent's
+     * `fs/write_text_file` (`{op:"begin", intent_id, acp_session_id, path}`) before it
+     * forwards it, and the host's answer ends it (`{op:"end", intent_id}`; with
+     * `"immediate": true` for a write the host refused, which ends without the grace).
+     *
+     * Same capability as `/spool` (401 without it), 403 once deliveries are refused, 404
+     * without an intent registry, 413 above [MAX_WRITE_INTENT_BODY_BYTES], 400 for a
+     * malformed notice, 503 when the registry is full. The run is this endpoint's own
+     * context, never a request field. Nothing is appended to the spool, and the path is
+     * never logged or echoed: it lives only in [AgentWriteIntents], in memory.
+     */
+    private fun handleWriteIntent(exchange: HttpExchange) {
+        if (exchange.requestMethod != "POST") {
+            respond(exchange, HTTP_METHOD_NOT_ALLOWED, mapOf("error" to "method not allowed"))
+            return
+        }
+        if (!authorized(exchange)) {
+            respond(exchange, HTTP_UNAUTHORIZED, mapOf("error" to "invalid capability"))
+            return
+        }
+        if (refusing) {
+            respond(exchange, HTTP_FORBIDDEN, mapOf("error" to "collection ended"))
+            return
+        }
+        val intents = writeIntents
+        if (intents == null) {
+            respond(exchange, HTTP_NOT_FOUND, mapOf("error" to "write intents not enabled"))
+            return
+        }
+        val declaredLength = exchange.requestHeaders.getFirst("Content-Length")?.toLongOrNull()
+        if (declaredLength != null && declaredLength > MAX_WRITE_INTENT_BODY_BYTES) {
+            respond(exchange, HTTP_PAYLOAD_TOO_LARGE, mapOf("error" to "body too large"))
+            return
+        }
+        val body = readBoundedTo(exchange.requestBody, MAX_WRITE_INTENT_BODY_BYTES)
+        if (body == null) {
+            respond(exchange, HTTP_PAYLOAD_TOO_LARGE, mapOf("error" to "body too large"))
+            return
+        }
+        val notice = runCatching { parseCanonicalJson(body) }.getOrNull() as? Map<*, *>
+        val intentId = notice?.get("intent_id") as? String
+        if (notice == null || intentId == null) {
+            respond(exchange, HTTP_BAD_REQUEST, mapOf("error" to "malformed write intent"))
+            return
+        }
+        when (notice["op"]) {
+            "begin" -> {
+                val path = notice["path"] as? String
+                val chat = notice["acp_session_id"] as? String
+                if (path == null) {
+                    respond(exchange, HTTP_BAD_REQUEST, mapOf("error" to "malformed write intent"))
+                    return
+                }
+                when (intents.begin(intentId, path, chat, eventContext?.agentRunId)) {
+                    AgentWriteIntents.BeginResult.RECORDED -> respond(exchange, HTTP_OK, mapOf("status" to "recorded"))
+                    AgentWriteIntents.BeginResult.INVALID ->
+                        respond(exchange, HTTP_BAD_REQUEST, mapOf("error" to "malformed write intent"))
+                    AgentWriteIntents.BeginResult.FULL ->
+                        respond(exchange, HTTP_SERVICE_UNAVAILABLE, mapOf("error" to "too many write intents"))
+                }
+            }
+            "end" -> {
+                // `immediate`: the host refused the write, so it ends without the grace (issue 22).
+                intents.end(intentId, immediate = notice["immediate"] == true)
+                respond(exchange, HTTP_OK, mapOf("status" to "ended"))
+            }
+            else -> respond(exchange, HTTP_BAD_REQUEST, mapOf("error" to "malformed write intent"))
+        }
+    }
+
+    private fun readBoundedTo(
+        input: InputStream,
+        limit: Int,
+    ): String? {
+        val output = ByteArrayOutputStream()
+        val buffer = ByteArray(READ_BUFFER_BYTES)
+        var total = 0
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > limit) return null
+            output.write(buffer, 0, read)
+        }
+        return output.toString(StandardCharsets.UTF_8)
+    }
+
     private data class AppendOutcome(
         val accepted: List<String>,
         val duplicate: List<String>,
@@ -244,24 +411,41 @@ class ResearchSpoolIpcServer(
     )
 
     private fun appendAll(events: List<CanonicalEvent>): AppendOutcome {
-        val existing = spool.existingEventIds(events.map { it.eventId })
+        if (events.isEmpty()) return AppendOutcome(emptyList(), emptyList(), emptyList())
+        // Fast path: atomically deduplicate and write the entire batch with one
+        // disk write + one fsync instead of up to 500 separate opens and fsyncs.
+        try {
+            val (accepted, duplicate) = spool.appendUniqueBatch(events)
+            for (event in events) notifyAppended(event)
+            return AppendOutcome(accepted, duplicate, emptyList())
+        } catch (_: Exception) {
+            // If write succeeded but fsync failed, require an explicit fsync
+            // barrier before trusting the spool's known ids so unsynchronized page
+            // cache records are never falsely acknowledged as durable duplicates.
+            try {
+                spool.syncSpoolFile()
+            } catch (_: Exception) {
+                return AppendOutcome(
+                    accepted = emptyList(),
+                    duplicate = emptyList(),
+                    rejected = events.map { linkedMapOf("event_id" to it.eventId, "reason" to "append_failed") },
+                )
+            }
+        }
+        // One event at a time, each deduplicated and appended in one spool call: a lookup
+        // and an append in two calls let two IPC threads that deliver the same event id
+        // (a proxy resending after a timeout) both find it absent and both append it.
         val accepted = ArrayList<String>()
         val duplicate = ArrayList<String>()
         val rejected = ArrayList<Map<String, Any?>>()
-        val appended = HashSet<String>()
         for (event in events) {
             val id = event.eventId
-            if (id in existing || !appended.add(id)) {
-                duplicate.add(id)
-                notifyAppended(event)
-                continue
-            }
             try {
-                spool.append(event)
-                accepted.add(id)
+                val (stored, known) = spool.appendUniqueBatch(listOf(event))
+                accepted.addAll(stored)
+                duplicate.addAll(known)
                 notifyAppended(event)
             } catch (_: Exception) {
-                appended.remove(id)
                 rejected.add(linkedMapOf("event_id" to id, "reason" to "append_failed"))
             }
         }
@@ -333,14 +517,24 @@ class ResearchSpoolIpcServer(
         const val DEFAULT_MAX_BODY_BYTES: Int = 2_000_000
         const val DEFAULT_MAX_EVENTS_PER_REQUEST: Int = 500
 
+        /** The proxy's write-intent notices (decision 09), on the same loopback server. */
+        const val WRITE_INTENT_PATH: String = "/write-intent"
+
+        /** A write-intent notice is small: a path, two ids and an op. */
+        const val MAX_WRITE_INTENT_BODY_BYTES: Int = 16 * 1024
+
+        private const val HTTP_NOT_FOUND = 404
+        private const val HTTP_SERVICE_UNAVAILABLE = 503
         private const val HTTP_OK = 200
         private const val HTTP_BAD_REQUEST = 400
         private const val HTTP_UNAUTHORIZED = 401
+        private const val HTTP_FORBIDDEN = 403
         private const val HTTP_METHOD_NOT_ALLOWED = 405
         private const val HTTP_PAYLOAD_TOO_LARGE = 413
         private const val HTTP_INTERNAL_ERROR = 500
         private const val READ_BUFFER_BYTES = 8_192
         private const val IPV6_BYTES = 16
         private const val THREAD_NAME = "code4me-research-spool-ipc"
+        private const val SPOOL_THREAD_NAME = "code4me-research-spool-append"
     }
 }

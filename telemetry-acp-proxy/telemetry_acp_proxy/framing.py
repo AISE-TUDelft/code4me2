@@ -85,6 +85,7 @@ class FrameReader:
         max_header_bytes: int = DEFAULT_MAX_HEADER_BYTES,
     ) -> None:
         self._buffer = bytearray()
+        self._pos = 0
         self._pending_length: Optional[int] = None
         self._pending_header = b""
         self.max_body_bytes = max_body_bytes
@@ -93,20 +94,30 @@ class FrameReader:
     @property
     def buffered_bytes(self) -> int:
         """Number of undecoded bytes currently buffered."""
-        return len(self._buffer)
+        return len(self._buffer) - self._pos
 
     def reset(self) -> None:
         """Drop all buffered bytes and pending state."""
         self._buffer.clear()
+        self._pos = 0
         self._pending_length = None
         self._pending_header = b""
+
+    def _consume(self, count: int) -> None:
+        self._pos += count
+        if self._pos >= len(self._buffer):
+            self._buffer.clear()
+            self._pos = 0
+        elif self._pos >= 65_536:
+            del self._buffer[: self._pos]
+            self._pos = 0
 
     # -- internals ---------------------------------------------------------
 
     @staticmethod
-    def _find_header_end(buffer: bytearray) -> tuple[int, int]:
-        crlf = buffer.find(b"\r\n\r\n")
-        lf = buffer.find(b"\n\n")
+    def _find_header_end(buffer: bytearray, start: int) -> tuple[int, int]:
+        crlf = buffer.find(b"\r\n\r\n", start)
+        lf = buffer.find(b"\n\n", start)
         if crlf != -1 and (lf == -1 or crlf <= lf):
             return crlf, crlf + 4
         if lf != -1:
@@ -114,9 +125,13 @@ class FrameReader:
         return -1, -1
 
     def _looks_like_header(self) -> bool:
-        if not self._buffer:
+        if self._pos >= len(self._buffer):
             return False
-        head = bytes(self._buffer[:32]).lstrip().lower()
+        # Fast path: 99.9% of newline-delimited JSON-RPC frames start with '{'.
+        first = self._buffer[self._pos]
+        if first == 0x7B:  # ord('{')
+            return False
+        head = bytes(self._buffer[self._pos : self._pos + 32]).lstrip().lower()
         return head.startswith(b"content-length")
 
     def _error_frame(self, raw: bytes, message: str, framing: str) -> Frame:
@@ -160,24 +175,26 @@ class FrameReader:
         return self._finish_content_length_frame()
 
     def _start_next_frame(self) -> Optional[Frame]:
-        if not self._buffer:
+        available = len(self._buffer) - self._pos
+        if available <= 0:
             return None
 
         if self._looks_like_header():
-            content_end, block_end = self._find_header_end(self._buffer)
+            content_end, block_end = self._find_header_end(self._buffer, self._pos)
             if content_end == -1:
-                if len(self._buffer) > self.max_header_bytes:
-                    raw = bytes(self._buffer)
+                if available > self.max_header_bytes:
+                    raw = bytes(self._buffer[self._pos :])
                     self._buffer.clear()
+                    self._pos = 0
                     return self._error_frame(
                         raw, "header block exceeded maximum size", CONTENT_LENGTH
                     )
                 return None
-            header_block = bytes(self._buffer[:content_end])
+            header_block = bytes(self._buffer[self._pos : content_end])
             length = self._parse_headers(header_block)
             if length is None or length > self.max_body_bytes:
-                raw = bytes(self._buffer[:block_end])
-                del self._buffer[:block_end]
+                raw = bytes(self._buffer[self._pos : block_end])
+                self._consume(block_end - self._pos)
                 reason = (
                     "invalid Content-Length header"
                     if length is None
@@ -185,21 +202,22 @@ class FrameReader:
                 )
                 return self._error_frame(raw, reason, CONTENT_LENGTH)
             self._pending_length = length
-            self._pending_header = bytes(self._buffer[:block_end])
-            del self._buffer[:block_end]
+            self._pending_header = bytes(self._buffer[self._pos : block_end])
+            self._consume(block_end - self._pos)
             return self._finish_content_length_frame()
 
-        newline = self._buffer.find(b"\n")
+        newline = self._buffer.find(b"\n", self._pos)
         if newline == -1:
-            if len(self._buffer) > self.max_body_bytes:
-                raw = bytes(self._buffer)
+            if available > self.max_body_bytes:
+                raw = bytes(self._buffer[self._pos :])
                 self._buffer.clear()
+                self._pos = 0
                 return self._error_frame(
                     raw, "line exceeded maximum frame size", NEWLINE
                 )
             return None
-        raw = bytes(self._buffer[: newline + 1])
-        del self._buffer[: newline + 1]
+        raw = bytes(self._buffer[self._pos : newline + 1])
+        self._consume(newline + 1 - self._pos)
         body = raw.rstrip(b"\r\n")
         payload, error = _decode_body(body)
         return Frame(
@@ -214,17 +232,18 @@ class FrameReader:
     def _finish_content_length_frame(self) -> Optional[Frame]:
         length = self._pending_length
         assert length is not None
-        if len(self._buffer) < length:
+        if len(self._buffer) - self._pos < length:
             return None
-        body = bytes(self._buffer[:length])
-        del self._buffer[:length]
+        body = bytes(self._buffer[self._pos : self._pos + length])
+        self._consume(length)
         trailing = b""
-        if self._buffer.startswith(b"\r\n"):
+        rem = len(self._buffer) - self._pos
+        if rem >= 2 and self._buffer[self._pos] == 0x0D and self._buffer[self._pos + 1] == 0x0A:
             trailing = b"\r\n"
-            del self._buffer[:2]
-        elif self._buffer.startswith(b"\n"):
+            self._consume(2)
+        elif rem >= 1 and self._buffer[self._pos] == 0x0A:
             trailing = b"\n"
-            del self._buffer[:1]
+            self._consume(1)
         raw = self._pending_header + body + trailing
         self._pending_length = None
         self._pending_header = b""
@@ -240,9 +259,9 @@ class FrameReader:
 
     def close(self) -> list[Frame]:
         """Flush a trailing partial frame as an explicit parse error."""
-        if not self._buffer and self._pending_length is None:
+        if self._pos >= len(self._buffer) and self._pending_length is None:
             return []
-        raw = self._pending_header + bytes(self._buffer)
+        raw = self._pending_header + bytes(self._buffer[self._pos :])
         framing = CONTENT_LENGTH if self._pending_length is not None else NEWLINE
         self.reset()
         return [self._error_frame(raw, "incomplete frame at end of stream", framing)]

@@ -82,7 +82,8 @@ def test_plugin_tests_and_successful_build_gate_publishing_without_host_switches
     github_release = WORKFLOW.split("  publish-github-release:\n", 1)[1]
     assert "        if:" not in tests
     assert " :test :buildPlugin" in tests
-    assert "    needs: [prepare-proxy-matrix, build]" in publish
+    # The Linux tests run in build; a tag also waits for the Windows unit suites.
+    assert "    needs: [prepare-proxy-matrix, build, test-windows]" in publish
     assert "    needs: [prepare-proxy-matrix, publish]" in github_release
     assert "fullHostSmoke" not in WORKFLOW
     assert "CODE4ME_RELEASE_FULL_HOST_SMOKE" not in WORKFLOW

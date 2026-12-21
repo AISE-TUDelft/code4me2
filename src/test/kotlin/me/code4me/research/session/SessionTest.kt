@@ -41,6 +41,9 @@ import me.code4me.research.proxy.ObservedAgentIdentity
 import me.code4me.research.proxy.PackagedAgentInstall
 import me.code4me.research.proxy.PackagedAgentInstaller
 import me.code4me.research.proxy.PackagedProxyRuntimeResolver
+import me.code4me.research.proxy.ProcessProxyPreflight
+import me.code4me.research.proxy.ProxyPreflight
+import me.code4me.research.proxy.ProxyPreflightResult
 import me.code4me.research.proxy.ProxyRuntimeError
 import me.code4me.research.proxy.ProxyRuntimeErrorCode
 import me.code4me.research.proxy.ProxyRuntimeResolution
@@ -64,6 +67,7 @@ import me.code4me.research.telemetry.PolicyAction
 import me.code4me.research.telemetry.REDACTED_MARKER
 import me.code4me.research.telemetry.canonicalJson
 import me.code4me.research.telemetry.parseCanonicalJson
+import me.code4me.services.agent.ManagedRuntimeInstaller
 import me.code4me.services.config.models.ServerConfig
 import okhttp3.Call
 import okhttp3.Callback
@@ -370,8 +374,14 @@ class ResearchSessionManagerTest {
         clock: MutableClock = newClock(),
         store: ResearchSessionStore = InMemoryResearchSessionStore(),
         source: IdeActivitySource? = null,
-        spoolProvider: (String) -> DurableSpool = { enrollmentId -> DurableSpool(root.resolve(enrollmentId)) },
+        // The manager passes "<enrollment>::<context>"; ':' is illegal in a Windows
+        // file name, so name the directory the way production does (opaque hash).
+        spoolProvider: (String) -> DurableSpool = { enrollmentId ->
+            DurableSpool(root.resolve(ResearchSessionManager.opaqueSpoolKey(enrollmentId)))
+        },
         projectKey: String = "project-under-test",
+        agentWriteIntents: me.code4me.research.ide.AgentWriteIntents? = null,
+        runIdFactory: () -> String = { "run-${java.util.UUID.randomUUID()}" },
     ): ResearchSessionManager =
         ResearchSessionManager(
             projectKey = projectKey,
@@ -383,7 +393,8 @@ class ResearchSessionManagerTest {
             clock = clock::nowMs,
             instantClock = clock::nowInstant,
             sessionIdFactory = { "session-${java.util.UUID.randomUUID()}" },
-            runIdFactory = { "run-${java.util.UUID.randomUUID()}" },
+            runIdFactory = runIdFactory,
+            agentWriteIntents = agentWriteIntents,
         )
 
     private fun activity(signalProjectKey: String = "project-under-test"): IdeActivitySignal =
@@ -628,29 +639,6 @@ class ResearchSessionManagerTest {
     // Revocation
     // ------------------------------------------------------------------
 
-    @Test
-    fun `revocation stops collection and emits nothing further`() {
-        val source = FakeIdeSource()
-        val spool = DurableSpool(root.resolve("revoke-spool"))
-        val manager = manager(validTransport(), source = source, spoolProvider = { spool })
-        manager.activate("enrollment-1")
-        source.push(activity())
-        val emittedBeforeRevocation = spool.pending().size
-        assertTrue(emittedBeforeRevocation >= 1)
-
-        val result = manager.onRevoked()
-
-        assertEquals(SessionState.REVOKED, (result as ResearchSessionResult.Applied).sessionState)
-        assertFalse(manager.isCollecting)
-        assertFalse(manager.isActive)
-        assertEquals(StudyComponentState.BLOCKED, manager.state().consentState)
-        assertEquals(StudyBlockReason.REVOKED, manager.state().blockReason)
-
-        source.push(activity())
-        assertEquals(emittedBeforeRevocation, spool.pending().size)
-    }
-
-    
     // ------------------------------------------------------------------
     // Stop / idle / offline
     // ------------------------------------------------------------------
@@ -677,6 +665,30 @@ class ResearchSessionManagerTest {
 
         val reactivation = manager.activate("enrollment-1")
         assertTrue(reactivation is ResearchActivationResult.Blocked)
+    }
+
+    /**
+     * Decision 09: a window's study-agent write intents belong to its activation's run; none
+     * outlives it. Review L5: the registry is the window's, so stopping one activation forgets only
+     * its own run's intents; another activation's stay.
+     */
+    @Test
+    fun `stopping the session forgets every study agent write intent of its run, and only those`() {
+        val intents = me.code4me.research.ide.AgentWriteIntents(realPath = { null })
+        val manager = manager(validTransport(), agentWriteIntents = intents, runIdFactory = { "run-1" })
+        assertTrue(manager.activate("enrollment-1") is ResearchActivationResult.Activated)
+        intents.begin("i-1", "/work/a.kt", "chat-1", "run-1")
+        intents.begin("i-2", "/work/b.kt", "chat-2", "run-2")
+        assertEquals(2, intents.size)
+
+        manager.stop()
+
+        assertEquals(emptyList<me.code4me.research.ide.AgentWriteMatch>(), intents.matching("/work/a.kt"), "this activation's intent outlived it")
+        assertEquals(
+            listOf(me.code4me.research.ide.AgentWriteMatch("run-2", "chat-2")),
+            intents.matching("/work/b.kt"),
+            "another activation's intent was cleared",
+        )
     }
 
     @Test
@@ -852,10 +864,41 @@ class ResearchSessionManagerTest {
                         it == "action_category" ||
                         it == "count" ||
                         it == "phase" ||
-                        it == "exit_code"
+                        it == "exit_code" ||
+                        // Decision 09: the closed-set actor mark of every ide.* event.
+                        it == "actor_kind" ||
+                        it == "actor_reason" ||
+                        it == "actor_run_id" ||
+                        it == "actor_session_id"
                 },
             )
         }
+    }
+
+    /**
+     * Repair round 1.5: an IDE event the spool could not store (its directory gone, the spool
+     * ended by a sign-out) was swallowed without a trace. Every loss must be counted (R6): it is
+     * reported with the local telemetry loss.
+     */
+    @Test
+    fun `an IDE event the spool could not store is counted as lost`() {
+        val source = FakeIdeSource()
+        val directory = root.resolve("lost-ide-event-spool")
+        val spool = DurableSpool(directory)
+        val manager = manager(validTransport(), source = source, spoolProvider = { spool })
+        assertTrue(manager.activate("enrollment-1") is ResearchActivationResult.Activated)
+        source.push(activity())
+        assertEquals(1, spool.pending().count { it.event.unknownEventType == null })
+        assertNull(manager.state().droppedTelemetryCount, "nothing lost and no proxy status: unknown")
+
+        assertTrue(DurableSpool.deleteDirectory(directory))
+        source.push(activity())
+
+        // Review L4: without a status file the proxies' loss is unknown, and unknown plus the lost
+        // IDE event must stay unknown, never a definite 1. With a status file the loss is a
+        // definite count in ide.json (ResearchProxyStatusTest, ProxyDeliveryStatusTest).
+        assertNull(manager.state().droppedTelemetryCount, "unknown plus one lost IDE event is not a definite 1")
+        manager.stop()
     }
 
     private companion object {
@@ -900,6 +943,201 @@ class ResearchSessionRuntimeWiringTest {
         assertEquals(StudyBlockReason.RUNTIME_UNAVAILABLE, (result as ResearchActivationResult.Blocked).reason)
         assertFalse(manager.isActive)
         assertFalse(Files.exists(registry), "no ACP entry may be written when the runtime cannot be resolved")
+    }
+
+    @Test
+    fun `a research proxy blocked by Windows application control blocks activation with the clear message`() {
+        val registry = root.resolve("acp.json")
+        val capabilityFile = root.resolve("capability.txt")
+        val registration = AcpHostRegistration(registry)
+        val checked = mutableListOf<ResolvedProxyRuntime>()
+        val runtime = runtimeWithoutAgent()
+        val manager =
+            manager(
+                resolver = ProxyRuntimeResolver { ProxyRuntimeResolution.Resolved(runtime) },
+                registration = registration,
+                capabilityFile = capabilityFile,
+                preflight =
+                    ProxyPreflight {
+                        checked += it
+                        ProxyPreflightResult.ApplicationControlBlocked(ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED)
+                    },
+            )
+
+        val result = manager.activate("enrollment-1")
+
+        assertEquals(listOf(runtime), checked, "the resolved proxy is checked before registration")
+        assertTrue(result is ResearchActivationResult.Blocked)
+        val blocked = result as ResearchActivationResult.Blocked
+        assertEquals(StudyBlockReason.PREPARATION_FAILED, blocked.reason, "Application Control is not retried automatically")
+        assertEquals(ManagedRuntimeInstaller.APPLICATION_CONTROL_BLOCKED, blocked.detail)
+        assertFalse(manager.isActive)
+        assertFalse(Files.exists(registry), "a proxy that cannot start must not be registered")
+        assertFalse(Files.exists(capabilityFile))
+    }
+
+    @Test
+    fun `a research proxy that cannot start blocks activation and registers nothing`() {
+        val registry = root.resolve("acp.json")
+        val registration = AcpHostRegistration(registry)
+        val manager =
+            manager(
+                resolver = ProxyRuntimeResolver { ProxyRuntimeResolution.Resolved(runtimeWithoutAgent()) },
+                registration = registration,
+                preflight = ProxyPreflight { ProxyPreflightResult.Failed("${ProcessProxyPreflight.COULD_NOT_START} (exit code 1).") },
+            )
+
+        val result = manager.activate("enrollment-1") as ResearchActivationResult.Blocked
+
+        assertEquals(StudyBlockReason.PREPARATION_FAILED, result.reason)
+        assertTrue(result.detail!!.startsWith(ProcessProxyPreflight.COULD_NOT_START), result.detail)
+        assertFalse(Files.exists(registry))
+
+        manager.stop()
+        val slowManager =
+            manager(
+                resolver = ProxyRuntimeResolver { ProxyRuntimeResolution.Resolved(runtimeWithoutAgent()) },
+                registration = registration,
+                preflight = ProxyPreflight { ProxyPreflightResult.Failed("slow", timedOut = true) },
+            )
+        val slow = slowManager.activate("enrollment-1") as ResearchActivationResult.Blocked
+        assertEquals(StudyBlockReason.RUNTIME_UNAVAILABLE, slow.reason, "a slow first start stays retryable")
+        assertFalse(Files.exists(registry))
+        slowManager.stop()
+    }
+
+    @Test
+    fun `cancelling Prepare reaches a running proxy preflight and ends activation as cancelled`() {
+        val registry = root.resolve("acp.json")
+        lateinit var manager: ResearchSessionManager
+        var currentBeforeCancel: Boolean? = null
+        var currentAfterCancel: Boolean? = null
+        val preflight =
+            object : ProxyPreflight {
+                override fun check(runtime: ResolvedProxyRuntime): ProxyPreflightResult = error("the activation's cancellation check must be passed")
+
+                override fun check(
+                    runtime: ResolvedProxyRuntime,
+                    isCurrent: () -> Boolean,
+                ): ProxyPreflightResult {
+                    currentBeforeCancel = isCurrent()
+                    // The participant clicks Cancel on the progress while the proxy starts.
+                    manager.cancelPreparation()
+                    currentAfterCancel = isCurrent()
+                    return ProxyPreflightResult.Cancelled
+                }
+            }
+        manager =
+            manager(
+                resolver = ProxyRuntimeResolver { ProxyRuntimeResolution.Resolved(runtimeWithoutAgent()) },
+                registration = AcpHostRegistration(registry),
+                preflight = preflight,
+            )
+
+        val result = manager.activate("enrollment-1") as ResearchActivationResult.Blocked
+
+        assertEquals(true, currentBeforeCancel)
+        assertEquals(false, currentAfterCancel, "the preflight sees the cancellation while it runs")
+        assertEquals(StudyBlockReason.PREPARATION_CANCELLED, result.reason)
+        assertFalse(ResearchReconciliationResult.StudyOwned(result).shouldRetry)
+        assertFalse(Files.exists(registry))
+        assertFalse(manager.isActive)
+        manager.stop()
+    }
+
+    @Test
+    fun `a passing proxy preflight lets activation register the entry`() {
+        val registry = root.resolve("acp.json")
+        val registration = AcpHostRegistration(registry)
+        var checks = 0
+        val manager =
+            manager(
+                resolver = ProxyRuntimeResolver { ProxyRuntimeResolution.Resolved(runtimeWithoutAgent()) },
+                registration = registration,
+                capabilityFile = root.resolve("capability.txt"),
+                preflight = ProxyPreflight { checks++; ProxyPreflightResult.Passed },
+            )
+
+        val result = manager.activate("enrollment-1")
+
+        assertTrue(result is ResearchActivationResult.Activated, (result as? ResearchActivationResult.Blocked)?.detail)
+        assertEquals(1, checks)
+        assertTrue(registration.hasEntry())
+        manager.stop()
+    }
+
+    @Test
+    fun `a proxy resolution that fails before the lock is reported as is, never resolved or preflighted again under it`() {
+        val registry = root.resolve("acp.json")
+        for (firstAttempt in listOf<() -> ProxyRuntimeResolution>(
+            { throw IllegalStateException("the runtime cache is busy") },
+            { ProxyRuntimeResolution.Failed(ProxyRuntimeError(ProxyRuntimeErrorCode.EXTRACTION_FAILED, "the runtime cache is busy")) },
+        )) {
+            var resolutions = 0
+            var checks = 0
+            val manager =
+                manager(
+                    // A second resolution would succeed; it must not happen under the manager lock.
+                    resolver =
+                        ProxyRuntimeResolver {
+                            resolutions++
+                            if (resolutions == 1) firstAttempt() else ProxyRuntimeResolution.Resolved(runtimeWithoutAgent())
+                        },
+                    registration = AcpHostRegistration(registry),
+                    preflight = ProxyPreflight { checks++; ProxyPreflightResult.Passed },
+                )
+
+            val result = manager.activate("enrollment-1") as ResearchActivationResult.Blocked
+
+            assertEquals(1, resolutions, "the proxy is resolved once, before the lock")
+            assertEquals(0, checks, "no preflight may run once the lock is held")
+            assertEquals(StudyBlockReason.RUNTIME_UNAVAILABLE, result.reason)
+            assertTrue(result.detail!!.contains("the runtime cache is busy"), result.detail)
+            assertFalse(Files.exists(registry))
+            manager.stop()
+        }
+    }
+
+    @Test
+    fun `a Windows proxy path that is too long blocks preparation without an automatic retry`() {
+        val registry = root.resolve("acp.json")
+        val manager =
+            manager(
+                resolver =
+                    ProxyRuntimeResolver {
+                        ProxyRuntimeResolution.Failed(
+                            ProxyRuntimeError(ProxyRuntimeErrorCode.PATH_TOO_LONG, "Windows cannot start the Code4Me research proxy from this folder"),
+                        )
+                    },
+                registration = AcpHostRegistration(registry),
+            )
+
+        val result = manager.activate("enrollment-1") as ResearchActivationResult.Blocked
+
+        assertEquals(StudyBlockReason.PREPARATION_FAILED, result.reason)
+        assertEquals("Windows cannot start the Code4Me research proxy from this folder", result.detail)
+        assertFalse(Files.exists(registry))
+    }
+
+    @Test
+    fun `a proxy cache at its repair limit blocks preparation without an automatic retry`() {
+        val registry = root.resolve("acp.json")
+        val detail = "Code4Me could not keep a working copy of its research proxy. Code4Me does not retry this on its own."
+        val manager =
+            manager(
+                resolver =
+                    ProxyRuntimeResolver {
+                        ProxyRuntimeResolution.Failed(ProxyRuntimeError(ProxyRuntimeErrorCode.REPAIR_LIMIT_REACHED, detail))
+                    },
+                registration = AcpHostRegistration(registry),
+            )
+
+        val result = manager.activate("enrollment-1") as ResearchActivationResult.Blocked
+
+        assertEquals(StudyBlockReason.PREPARATION_FAILED, result.reason)
+        assertEquals(detail, result.detail)
+        assertFalse(ResearchReconciliationResult.StudyOwned(result).shouldRetry, "the reconciler must not extract again every few minutes")
+        assertFalse(Files.exists(registry))
     }
 
     @Test
@@ -1540,14 +1778,17 @@ class ResearchSessionRuntimeWiringTest {
         manifest: String = manifestJson(),
         byoaResolver: ByoaAgentResolver? = null,
         installer: PackagedAgentInstaller? = null,
+        preflight: ProxyPreflight? = null,
     ): ResearchSessionManager =
         ResearchSessionManager(
             projectKey = "project-under-test",
             transport = BootstrapTransport { _, _ -> BootstrapTransportResult.Success(manifest) },
             compatibility = compatibility(),
-            spoolProvider = { enrollmentId -> DurableSpool(root.resolve(enrollmentId)) },
+            // Opaque, Windows-legal directory name, as in production ("::" is not).
+            spoolProvider = { enrollmentId -> DurableSpool(root.resolve(ResearchSessionManager.opaqueSpoolKey(enrollmentId))) },
             proxyRuntimeResolver = resolver,
             acpHostRegistration = registration,
+            proxyPreflight = preflight,
             packagedAgentInstaller =
                 installer
                     ?: PackagedAgentInstaller {
@@ -1700,6 +1941,11 @@ class ResearchSessionSpoolWiringTest {
         override val endpointUrl: String = "http://127.0.0.1:1/spool"
         override val capability: String = "ipc-capability"
         var closed = false
+        var refusing = false
+
+        override fun refuseDeliveries() {
+            refusing = true
+        }
 
         override fun close() {
             closed = true
@@ -2684,6 +2930,7 @@ class ResearchSessionMaintenanceTest {
         discovery: (() -> EnrollmentDiscovery)? = null,
         source: IdeActivitySource? = null,
         clockMs: () -> Long = { VALID_NOW.toEpochMilli() },
+        onEnrollmentRevoked: (String) -> Unit = { },
     ): ResearchSessionManager =
         ResearchSessionManager(
             projectKey = "project-under-test",
@@ -2701,6 +2948,7 @@ class ResearchSessionMaintenanceTest {
             sessionIdFactory = { "session-1" },
             runIdFactory = { "run-1" },
             enrollmentDiscoveryProvider = discovery,
+            onEnrollmentRevoked = onEnrollmentRevoked,
         )
 
     // ------------------------------------------------------------------
@@ -3137,6 +3385,34 @@ class ResearchSessionMaintenanceTest {
         assertTrue(scheduler.cancelled.isNotEmpty())
     }
 
+    /**
+     * Issue 28 item 2: a confirmed revocation tells the research service, which forgets the project's
+     * enrollment hint; a refusal that is not a confirmed revocation (a stopped study) does not.
+     */
+    @Test
+    fun `a confirmed revocation is reported once with its enrollment, and a stopped study is not`() {
+        for ((code, reported) in listOf("REVOKED" to listOf("enrollment-1"), "STUDY_STOPPED" to emptyList())) {
+            var refused = false
+            val http =
+                MaintenanceHttp { request ->
+                    when {
+                        request.url.encodedPath.endsWith("/heartbeat") && refused -> jsonResponse(request, 403, terminalBody(code))
+                        request.url.encodedPath.endsWith("/heartbeat") -> jsonResponse(request, 200, heartbeatBody(30L))
+                        else -> jsonResponse(request, 201, createBody(30L))
+                    }
+                }
+            val revocations = mutableListOf<String>()
+            val transport = SequenceTransport(listOf(manifestWithCapability("capability-1", "2026-01-01T01:00:00Z", "session-1")))
+            val manager = manager(http, transport, FakeDelivery(), FakeScheduler(), onEnrollmentRevoked = { revocations += it })
+            manager.activate("enrollment-1")
+            refused = true
+
+            manager.performMaintenance()
+
+            assertEquals(reported, revocations, code)
+        }
+    }
+
     @Test
     fun `a stale revocation epoch forces a terminal revocation and never retries`() {
         val fetches = AtomicInteger()
@@ -3200,6 +3476,42 @@ class ResearchSessionMaintenanceTest {
     }
 
     @Test
+    fun `revocation stops collection and emits nothing further`() {
+        // The real path: the server answers the heartbeat REVOKED (bootstrap is the authority).
+        var revoked = false
+        val http =
+            MaintenanceHttp { request ->
+                when {
+                    revoked && request.url.encodedPath.endsWith("/heartbeat") -> jsonResponse(request, 403, terminalBody("REVOKED"))
+                    request.url.encodedPath.endsWith("/heartbeat") -> jsonResponse(request, 200, heartbeatBody(30L))
+                    else -> jsonResponse(request, 201, createBody(30L))
+                }
+            }
+        val source = FakeIdeSource()
+        val spool = DurableSpool(root.resolve("spool"))
+        val manager = manager(http, singleManifestTransport(), FakeDelivery(), FakeScheduler(), source = source)
+        assertTrue(manager.activate("enrollment-1") is ResearchActivationResult.Activated)
+        val opened = IdeActivitySignal(kind = "opened", projectKey = "project-under-test", metadata = mapOf("file_extension" to "kt"))
+        source.push(opened)
+        val emittedBeforeRevocation = spool.pending().size
+        assertTrue(emittedBeforeRevocation >= 1)
+        revoked = true
+
+        val result = manager.performMaintenance()
+
+        assertEquals(StudyBlockReason.REVOKED, (result as ResearchMaintenanceResult.Ended).reason)
+        assertEquals(SessionState.REVOKED, manager.currentSession?.state)
+        assertFalse(manager.isCollecting)
+        assertFalse(manager.isActive)
+        assertEquals(StudyComponentState.BLOCKED, manager.state().consentState)
+        assertEquals(StudyBlockReason.REVOKED, manager.state().blockReason)
+
+        source.push(opened)
+        assertEquals(emittedBeforeRevocation, spool.pending().size)
+    }
+
+    
+    @Test
     fun `a local stop or revocation is terminal and the maintenance loop never retries`() {
         // Explicit stop: the scheduled loop is cancelled and later ticks are inert.
         val http = sessionsHttp { 30L }
@@ -3215,12 +3527,21 @@ class ResearchSessionMaintenanceTest {
         }
         assertEquals(requestsAfterStop, http.requests.size, "a stopped session must never retry")
 
-        // Local revocation: same terminal contract, no further heartbeat.
-        val revokedHttp = sessionsHttp { 30L }
+        // Revocation (the server answers REVOKED): same terminal contract, no further heartbeat.
+        var revoked = false
+        val revokedHttp =
+            MaintenanceHttp { request ->
+                when {
+                    revoked && request.url.encodedPath.endsWith("/heartbeat") -> jsonResponse(request, 403, terminalBody("REVOKED"))
+                    request.url.encodedPath.endsWith("/heartbeat") -> jsonResponse(request, 200, heartbeatBody(30L))
+                    else -> jsonResponse(request, 201, createBody(30L))
+                }
+            }
         val revokedScheduler = FakeScheduler()
         val revokedManager = manager(revokedHttp, singleManifestTransport(), FakeDelivery(), revokedScheduler)
         assertTrue(revokedManager.activate("enrollment-1") is ResearchActivationResult.Activated)
-        revokedManager.onRevoked()
+        revoked = true
+        assertTrue(revokedManager.performMaintenance() is ResearchMaintenanceResult.Ended)
 
         assertTrue(revokedScheduler.cancelled.isNotEmpty(), "revocation must cancel the maintenance loop")
         val requestsAfterRevoke = revokedHttp.requests.size
@@ -3925,6 +4246,56 @@ class ResearchSessionMaintenanceTest {
         assertFalse(Files.exists(credentialFile), "deactivation must delete the credential file")
         assertNull(credentialFileIn(fixture.researchRoot))
         assertFalse(Files.readString(fixture.registry).contains(AcpHostRegistration.DEFAULT_ENTRY_NAME), "the entry is removed on stop")
+    }
+
+    /**
+     * Issue 06: Goose keeps its secrets in the OS keyring by default, and that keychain item
+     * trusts only the Goose binary that created it (macOS asks for the login password). A study
+     * Goose gets every setting from the plugin, so it is told not to use the keyring at all.
+     */
+    @Test
+    fun `a study Goose is launched without the OS keyring, and a non-Goose arm is left alone`() {
+        val fixture = gatewayFixture()
+        val goose = gatewayManager(fixture, sessionsHttp { 30L }, SequenceTransport(listOf(gooseManifest("capability-1", "session-1"))))
+
+        val launched = goose.activate("enrollment-1")
+
+        assertTrue(launched is ResearchActivationResult.Activated, (launched as? ResearchActivationResult.Blocked)?.detail)
+        val args = entryArgs(fixture.registry)
+        val overrides = agentEnvOverrides(args)
+        assertTrue(overrides.contains("GOOSE_DISABLE_KEYRING=1"), overrides.toString())
+        assertTrue(
+            args.indexOf("GOOSE_DISABLE_KEYRING=1") < args.indexOf(AcpHostRegistration.AGENT_CMD_FLAG),
+            "agent env flags must precede the --agent-cmd REMAINDER",
+        )
+        // Provider settings come from the plugin: the gateway host, the provider and the plugin's state directory.
+        assertTrue(overrides.any { it.startsWith("OPENAI_HOST=") } && overrides.contains("GOOSE_PROVIDER=openai"), overrides.toString())
+        assertTrue(overrides.any { it.startsWith("GOOSE_PATH_ROOT=") }, overrides.toString())
+        goose.stop()
+
+        val neutral = gatewayFixture()
+        val other =
+            gatewayManager(
+                neutral,
+                sessionsHttp { 30L },
+                SequenceTransport(
+                    listOf(
+                        gooseManifest(
+                            "capability-1",
+                            "session-1",
+                            inferenceCapabilityId = null,
+                            bindings = gatewayBindings(includeRuntime = false),
+                            agentId = "acp-agent",
+                            agentPackage = "acp-agent",
+                            agentCommand = "acp-agent",
+                        ),
+                    ),
+                ),
+            )
+        val result = other.activate("enrollment-1")
+        assertTrue(result is ResearchActivationResult.Activated, (result as? ResearchActivationResult.Blocked)?.detail)
+        assertFalse(agentEnvOverrides(entryArgs(neutral.registry)).any { it.startsWith("GOOSE_DISABLE_KEYRING=") })
+        other.stop()
     }
 
     @Test

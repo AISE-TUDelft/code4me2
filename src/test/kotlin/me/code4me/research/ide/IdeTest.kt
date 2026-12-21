@@ -132,7 +132,12 @@ class IdeActivityCollectorTest {
         assertEquals(CanonicalEventTypes.IDE_DOCUMENT_CHANGED, sink.events[0].eventType)
         assertEquals(CanonicalEventTypes.IDE_FILE_SAVED, sink.events[1].eventType)
         assertEquals(CanonicalEventTypes.IDE_FILE_OPENED, sink.events[2].eventType)
-        assertEquals(setOf("file_extension", "language", "action_category", "count"), sink.events[0].payload.keys)
+        // Decision 09: every ide.* event carries the actor mark; an unmarked signal is unknown.
+        assertEquals(
+            setOf("file_extension", "language", "action_category", "count", "actor_kind", "actor_reason"),
+            sink.events[0].payload.keys,
+        )
+        assertEquals("unknown", sink.events[0].payload["actor_kind"])
         assertEquals("kt", sink.events[0].payload["file_extension"])
         assertEquals("session-1", sink.events[0].researchSessionId)
         assertEquals("study-1", sink.events[0].studyId)
@@ -525,7 +530,18 @@ class IntellijIdeActivityIntegrationTest : BasePlatformTestCase() {
     }
 
     private companion object {
-        val ALLOWED_PAYLOAD_KEYS = setOf("file_extension", "language", "action_category", "count")
+        // Decision 09 added the closed-set actor mark to every ide.* event.
+        val ALLOWED_PAYLOAD_KEYS =
+            setOf(
+                "file_extension",
+                "language",
+                "action_category",
+                "count",
+                "actor_kind",
+                "actor_reason",
+                "actor_run_id",
+                "actor_session_id",
+            )
     }
 }
 
@@ -614,18 +630,19 @@ class IntellijIdeActivityMapperTest {
 
         assertEquals(5, events.size)
         assertEquals(CanonicalEventTypes.IDE_FILE_OPENED, events[0].eventType)
+        // Decision 09: the collector marks every ide.* event (unknown when the signal had no mark).
         assertEquals(
-            setOf("file_extension", "language"),
+            setOf("file_extension", "language", "actor_kind", "actor_reason"),
             events[0].payload.keys,
         )
         assertEquals(CanonicalEventTypes.IDE_DOCUMENT_CHANGED, events[1].eventType)
         assertEquals(
-            setOf("file_extension", "language", "count"),
+            setOf("file_extension", "language", "count", "actor_kind", "actor_reason"),
             events[1].payload.keys,
         )
         assertEquals(IdeActivityType.FILE_CLOSED.canonicalType, events[2].eventType)
         assertEquals(IdeActivityType.RUN_EXECUTED.canonicalType, events[3].eventType)
-        assertEquals(setOf("action_category", "phase"), events[3].payload.keys)
+        assertEquals(setOf("action_category", "phase", "actor_kind", "actor_reason"), events[3].payload.keys)
         assertEquals("DEBUG", events[3].payload["action_category"])
         assertEquals("started", events[3].payload["phase"])
         // An unrecognized lifecycle kind is preserved for review, not silently mapped.
@@ -658,8 +675,9 @@ class IntellijIdeActivityMapperTest {
         assertEquals("finished", events[1].payload["phase"])
         assertFalse(events[0].payload.containsKey("exit_code"))
         assertEquals(3, events[1].payload["exit_code"])
-        assertEquals(setOf("action_category", "phase"), events[0].payload.keys)
-        assertEquals(setOf("action_category", "phase", "exit_code"), events[1].payload.keys)
+        // Decision 09: plus the actor mark on both run events.
+        assertEquals(setOf("action_category", "phase", "actor_kind", "actor_reason"), events[0].payload.keys)
+        assertEquals(setOf("action_category", "phase", "exit_code", "actor_kind", "actor_reason"), events[1].payload.keys)
     }
 }
 

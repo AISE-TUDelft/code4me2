@@ -4,6 +4,7 @@ import me.code4me.research.session.ParticipantStudyStateV1
 import me.code4me.research.session.SpoolDeliveryState
 import me.code4me.research.session.StudyBlockReason
 import me.code4me.research.session.StudyComponentState
+import me.code4me.services.state.LoginExpiredTexts
 
 /**
  * Participant status surface presentation (Issue 10), pure JVM.
@@ -55,6 +56,9 @@ object ParticipantStatusPresentation {
     const val PAUSED_BY_TEAM_HEADLINE = "Research: paused by the study team"
     const val BUDGET_EXHAUSTED_HEADLINE = "Research: AI budget used up"
 
+    /** The server refused the stored login (issue 25); the e2e login-expiry step waits for "sign in again". */
+    const val SIGN_IN_AGAIN_HEADLINE = "Research: sign in again"
+
     /** The AI Assistant build the study requires, as shown to participants. */
     const val AI_ASSISTANT_REQUIREMENT = "JetBrains AI Assistant 262.8665.344 or newer"
 
@@ -83,10 +87,44 @@ object ParticipantStatusPresentation {
     fun shouldNotify(view: ParticipantStatusView): Boolean =
         view.severity == ParticipantStatusSeverity.WARNING || view.severity == ParticipantStatusSeverity.ERROR
 
+    /**
+     * One short sentence for research events lost on this computer
+     * ([ParticipantStudyStateV1.droppedTelemetryCount]), or `null` when there is nothing to say:
+     * nothing is shown for zero, and an unknown count is never shown as a number (nor as 0).
+     * Information only: it changes neither the headline nor the severity.
+     */
+    fun lossNotice(state: ParticipantStudyStateV1): String? {
+        val lost = state.droppedTelemetryCount ?: return null
+        if (lost <= 0) return null
+        val events = if (lost == 1) "1 research event" else "$lost research events"
+        return "$events could not be saved on this computer; please tell the research team."
+    }
+
     /** Build the participant status view for [state]. */
-    fun of(state: ParticipantStudyStateV1): ParticipantStatusView {
-        val resolved = resolve(state)
-        val tooltip = tooltipOf(resolved)
+    fun of(state: ParticipantStudyStateV1): ParticipantStatusView = of(state, loginExpired = false)
+
+    /**
+     * Build the participant status view for [state] while the server refused the stored login
+     * ([loginExpired], issue 25): the status bar itself then says to sign in again, whatever the
+     * study shows that a new sign-in lifts ([liftedBySignIn]). A block a sign-in cannot lift is
+     * shown as it is. [enrolledOnThisComputer]: this project joined a study (its enrollment hint),
+     * which decides the editor banner while the study context does not exist yet.
+     */
+    fun of(
+        state: ParticipantStudyStateV1,
+        loginExpired: Boolean,
+        enrolledOnThisComputer: Boolean = false,
+    ): ParticipantStatusView {
+        val resolved =
+            when {
+                !loginExpired || !liftedBySignIn(state) -> resolve(state)
+                // The editor banner is for participants (issue 26): a non-participant keeps the status-bar text only.
+                // A participant is known by the study context or, before it exists (an IDE that started with the
+                // login already expired does not activate research), by this computer's enrollment (issue 27).
+                state.holdsStudyContext || enrolledOnThisComputer -> LOGIN_EXPIRED
+                else -> LOGIN_EXPIRED.copy(severity = ParticipantStatusSeverity.INFO)
+            }
+        val tooltip = tooltipOf(resolved) + lossNotice(state)?.let { " $it" }.orEmpty()
         return ParticipantStatusView(
             headline = resolved.headline,
             tooltip = tooltip,
@@ -104,6 +142,29 @@ object ParticipantStatusPresentation {
         /** Tooltip wording when the headline is not a plain state label. */
         val tooltipLabel: String? = null,
     )
+
+    /**
+     * What a new sign-in can lift: no block, a session renewal, a sign-in block. Never a delivery the server
+     * ended, a paused consent or an environment that does not permit collection.
+     */
+    private fun liftedBySignIn(state: ParticipantStudyStateV1): Boolean =
+        state.deliveryState != SpoolDeliveryState.REVOKED &&
+            state.consentState != StudyComponentState.PAUSED &&
+            state.compatibilityState != StudyComponentState.BLOCKED &&
+            (
+                state.blockReason == null ||
+                    state.blockReason == StudyBlockReason.SESSION_ROTATING ||
+                    state.blockReason == StudyBlockReason.AUTHENTICATION_REQUIRED
+            )
+
+    private val LOGIN_EXPIRED =
+        Resolved(
+            SIGN_IN_AGAIN_HEADLINE,
+            ParticipantStatusSeverity.WARNING,
+            StudyBlockReason.AUTHENTICATION_REQUIRED.value,
+            LoginExpiredTexts.STATUS_HINT,
+            tooltipLabel = "waiting for you to sign in again",
+        )
 
     private fun resolve(state: ParticipantStudyStateV1): Resolved =
         when (state.blockReason) {
@@ -166,7 +227,7 @@ object ParticipantStatusPresentation {
                     BLOCKED_HEADLINE,
                     ParticipantStatusSeverity.WARNING,
                     StudyBlockReason.AGENT_NOT_FOUND.value,
-                    "Install the agent this study requires (or set its path in the Code4Me research settings), then retry.",
+                    "Install the agent this study requires, then choose Prepare agent in Settings > Tools > Code4Me V2.",
                 )
             StudyBlockReason.TRANSPORT_FAILED ->
                 if (state.manifestDigest != null) {
@@ -189,7 +250,8 @@ object ParticipantStatusPresentation {
                     INACTIVE_HEADLINE,
                     ParticipantStatusSeverity.INFO,
                     StudyBlockReason.SESSION_ENDED.value,
-                    "Rejoin the study from the Code4Me research settings if you are still enrolled.",
+                    "If you are still in the study, choose Prepare agent in Settings > Tools > Code4Me V2; " +
+                        "to join again, use the Code4Me website.",
                 )
             StudyBlockReason.UNKNOWN ->
                 Resolved(
@@ -251,7 +313,8 @@ object ParticipantStatusPresentation {
                             PAUSED_HEADLINE,
                             ParticipantStatusSeverity.INFO,
                             StudyComponentState.PAUSED.value,
-                            "Resume consent in the Code4Me research settings to continue.",
+                            "Resume the study consent on the Code4Me website, then choose Prepare agent " +
+                                "in Settings > Tools > Code4Me V2.",
                         )
                     state.compatibilityState == StudyComponentState.BLOCKED ->
                         Resolved(
@@ -341,7 +404,8 @@ object ParticipantStatusPresentation {
                             INACTIVE_HEADLINE,
                             ParticipantStatusSeverity.INFO,
                             null,
-                            "Join a study from the Code4Me research settings.",
+                            "Join the study on the Code4Me website with the link or code from your study " +
+                                "coordinator, then sign in (or choose Prepare agent) in Settings > Tools > Code4Me V2.",
                         )
                 }
         }

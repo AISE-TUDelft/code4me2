@@ -1169,8 +1169,10 @@ private val ABSOLUTE_PATH_PATTERNS =
         Regex("^\\\\\\\\[^\\\\]+\\\\.*"),
     )
 
+private val MANIFEST_NON_ALNUM_REGEX = Regex("[^a-z0-9]+")
+
 internal fun isSecretManifestKey(key: String): Boolean {
-    val normalized = key.lowercase().replace(Regex("[^a-z0-9]+"), "_").trim('_')
+    val normalized = key.lowercase().replace(MANIFEST_NON_ALNUM_REGEX, "_").trim('_')
     if (normalized.isEmpty()) return false
     if (normalized == "token" || normalized == "auth") return true
     return SECRET_KEY_SUBSTRINGS.any { it in normalized }

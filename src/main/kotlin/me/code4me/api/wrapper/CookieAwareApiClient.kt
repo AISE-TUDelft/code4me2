@@ -34,15 +34,16 @@ class CookieAwareApiClient(
          * agent REST endpoints) that need direct streaming access to response bodies. Reuses the
          * same cookie interceptor so session/auth cookies ride along automatically.
          */
+        private val baseOkHttpClient: OkHttpClient by lazy { OkHttpClient() }
+
         val sharedOkHttpClient: OkHttpClient by lazy { createClientWithCookieHandler() }
 
         /**
-         * Creates an OkHttpClient with a cookie handler interceptor.
-         *
-         * The interceptor captures cookies from responses and adds them to subsequent requests.
+         * Creates an OkHttpClient with a cookie handler interceptor sharing the
+         * base connection pool and dispatcher.
          */
         fun createClientWithCookieHandler(): OkHttpClient {
-            return OkHttpClient.Builder()
+            return baseOkHttpClient.newBuilder()
                 .addInterceptor { chain ->
                     val originalRequest = chain.request()
 
@@ -55,10 +56,13 @@ class CookieAwareApiClient(
                     val cookies = originalResponse.headers("Set-Cookie")
 
                     // Store cookies if needed
-                    cookies.forEach { cookie ->
-                        val httpCookies = HttpCookie.parse(cookie)
-                        httpCookies.forEach { httpCookie ->
-                            cookieManager.cookieStore.add(URI(originalRequest.url.toString()), httpCookie)
+                    if (cookies.isNotEmpty()) {
+                        val uri = originalRequest.url.toUri()
+                        cookies.forEach { cookie ->
+                            val httpCookies = HttpCookie.parse(cookie)
+                            httpCookies.forEach { httpCookie ->
+                                cookieManager.cookieStore.add(uri, httpCookie)
+                            }
                         }
                     }
 
@@ -74,7 +78,7 @@ class CookieAwareApiClient(
          * @return A new request with cookies added, or the original request if no cookies are available
          */
         private fun addCookiesToRequest(request: Request): Request {
-            val url = request.url.toString()
+            val uri = request.url.toUri()
             val cookieParts = mutableListOf<String>()
 
             // Attach the auth token straight from AuthSettings rather than routing it through the
@@ -87,18 +91,16 @@ class CookieAwareApiClient(
             }
 
             // Any other cookies the server actually set for this URI still apply.
-            cookieManager.cookieStore.get(URI(url)).forEach { cookie ->
+            cookieManager.cookieStore.get(uri).forEach { cookie ->
                 if (cookie.name != "auth_token" || authToken.isNullOrBlank()) {
                     cookieParts.add("${cookie.name}=${cookie.value}")
                 }
             }
 
-            // add the project token cookie if it exists
-            if (getAppService().currentGenerationProject.get() != null) {
-                val projectToken =
-                    getProjectTokenService(
-                        getAppService().currentGenerationProject.get()!!,
-                    ).getProjectToken()
+            // Capture project reference atomically to avoid TOCTOU NPE.
+            val project = getAppService().currentGenerationProject.get()
+            if (project != null) {
+                val projectToken = getProjectTokenService(project).getProjectToken()
                 if (projectToken != null) {
                     cookieParts.add("project_token=$projectToken")
                 }

@@ -7,9 +7,6 @@ import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.openapi.project.Project
-import me.code4me.services.app.AcpPreparationException
-import me.code4me.services.app.AcpPreparationService
-import me.code4me.services.app.ProjectAcpPreparation
 import me.code4me.services.agent.ParticipantSetupStatus
 import me.code4me.services.agent.ParticipantSetupStep
 import me.code4me.services.agent.getParticipantAgentSetupService
@@ -28,9 +25,8 @@ import me.code4me.utils.notification.showErrorNotification
  * chat without reopening the project.
  */
 class PrepareAcpAgentSessionAction(
-    private val preparation: ProjectAcpPreparation = AcpPreparationService(),
-    private val setup: (Project, ProjectAcpPreparation) -> ParticipantSetupStatus =
-        { project, fallback -> getParticipantAgentSetupService().prepareWithLegacyFallback(project, fallback, reactivate = true) },
+    private val setup: (Project) -> ParticipantSetupStatus =
+        { project -> getParticipantAgentSetupService().prepare(project, reactivate = true) },
     private val backgroundRunner: ((() -> Unit) -> Unit) = { task ->
         ApplicationManager.getApplication().executeOnPooledThread(task)
     },
@@ -49,20 +45,19 @@ class PrepareAcpAgentSessionAction(
         try {
             backgroundRunner {
                 try {
-                    val status = setup(project, preparation)
+                    val status = setup(project)
                     if (status.step != ParticipantSetupStep.READY && status.step != ParticipantSetupStep.STUDY_ACTIVE) {
-                        throw AcpPreparationException(status.message)
+                        finishProgress(lease, ready = false) {
+                            notifySafely {
+                                project.showErrorNotification(
+                                    title = "ACP Agent Session Preparation Failed",
+                                    message = status.message,
+                                )
+                            }
+                        }
+                        return@backgroundRunner
                     }
                     finishProgress(lease, ready = true) { notifySafely { notify(project, status) } }
-                } catch (error: AcpPreparationException) {
-                    finishProgress(lease, ready = false) {
-                        notifySafely {
-                            project.showErrorNotification(
-                                title = "ACP Agent Session Preparation Failed",
-                                message = error.message,
-                            )
-                        }
-                    }
                 } catch (error: Exception) {
                     log.warn("Unexpected ACP preparation failure for project: ${project.name}", error)
                     finishProgress(lease, ready = false) {

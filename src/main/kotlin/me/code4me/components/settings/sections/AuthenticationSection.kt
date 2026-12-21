@@ -376,30 +376,6 @@ class AuthenticationSection : SettingsSection {
     }
 
     /**
-     * Updates ChatPanel overlay visibility across all open projects
-     */
-    private fun updateChatPanelOverlays() {
-        ApplicationManager.getApplication().invokeLater {
-            ProjectManager.getInstance().openProjects.forEach { project ->
-                val toolWindow =
-                    com.intellij.openapi.wm.ToolWindowManager.getInstance(project)
-                        .getToolWindow("Code4Me")
-
-                toolWindow?.contentManager?.contents?.forEach { content ->
-                    val component = content.component
-                    if (component is me.code4me.chatWindow.components.ChatPanel) {
-                        if (authState.isAuthenticated()) {
-                            component.onUserAuthenticated()
-                        } else {
-                            component.onUserLoggedOut()
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    /**
      * Updates the toggle button text based on current mode.
      */
     private fun updateToggleText() {
@@ -490,6 +466,16 @@ class AuthenticationSection : SettingsSection {
         authModeToggle.isSelected = false // Reset to login mode
         updateFormVisibility()
         LOG.debug("Switched back to login mode")
+    }
+
+    /**
+     * Fills in [email] (the account whose login expired, issue 25) unless the participant typed one,
+     * and shows the login (not the sign-up) form.
+     */
+    fun prefillEmail(email: String?) {
+        if (email.isNullOrBlank() || emailField.text.isNotBlank()) return
+        emailField.text = email
+        if (authModeToggle.isSelected || currentAuthMode != AuthMode.LOGIN) switchToLoginMode()
     }
 
     override fun applyTo(
@@ -843,10 +829,10 @@ class AuthenticationSection : SettingsSection {
             val token = if (isSignupMode) performSignup(fullName, email, password) else performLogin(email, password)
 
             if (token != null) {
-                // Store authentication data
-                authState.setToken(token)
-                authState.setUserEmail(email)
-
+                // AppService.authenticateUser already stored this login (token, name, e-mail).
+                // Storing the token a second time here moved the token generation past the restore
+                // grant of the expired login it replaced, so what that login held back was never
+                // restored (issue 26).
                 if (isSignupMode) {
                     authState.setUserName(fullName)
                 }
@@ -857,8 +843,6 @@ class AuthenticationSection : SettingsSection {
                     authButton.isEnabled = true
                     showSuccess("Authentication successful!")
                     clearAllFields()
-                    // Update chat panel overlays immediately after successful auth
-                    updateChatPanelOverlays()
                 }
             } else {
                 val errorMessage =

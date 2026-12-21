@@ -43,7 +43,8 @@ enum class IdeRunPhase(val wire: String) {
  * The only payload keys an IDE collector may emit (Issue 10).
  *
  * Keys are metadata-only: file extension, language, action category, a bounded
- * count, a run phase, and a bounded exit status. The list is intentionally
+ * count, a run phase, a bounded exit status, and the closed-set actor mark
+ * (decision 09, [IdeActor]). The list is intentionally
  * closed; anything else, including editor text, source content, prompts, diffs,
  * or command output, is rejected.
  */
@@ -58,6 +59,21 @@ enum class IdePayloadKey(val key: String, val fieldClass: FieldClass) {
 
     /** Bounded process exit status, present only on `finished` (TA-03). */
     EXIT_CODE("exit_code", FieldClass.SYSTEM),
+
+    /**
+     * Who made the event (decision 09, [IdeActor]): a closed set, `unknown` for anything
+     * invalid. Never named `actor`: both privacy filters would drop or reject that key.
+     */
+    ACTOR_KIND("actor_kind", FieldClass.BEHAVIORAL),
+
+    /** Why the event got its [ACTOR_KIND] ([IdeActorReason]); `none` for anything invalid. */
+    ACTOR_REASON("actor_reason", FieldClass.BEHAVIORAL),
+
+    /** The study agent's run (from the IDE's own IPC context); only with `study_agent`. */
+    ACTOR_RUN_ID("actor_run_id", FieldClass.BEHAVIORAL),
+
+    /** The study agent's chat (ACP session), only when exactly one chat matched; only with `study_agent`. */
+    ACTOR_SESSION_ID("actor_session_id", FieldClass.BEHAVIORAL),
     ;
 
     companion object {
@@ -127,9 +143,9 @@ class IdeActivityEventBuilder(
         val payload = LinkedHashMap<String, Any?>()
         for ((key, value) in metadata) {
             if (value == null) continue
-            payload[key.key] = sanitize(key, value)
+            sanitize(key, value)?.let { payload[key.key] = it }
         }
-        return assemble(activityType, payload)
+        return assemble(activityType, settleActorMark(payload))
     }
 
     /**
@@ -147,9 +163,9 @@ class IdeActivityEventBuilder(
                 IdePayloadKey.fromKey(key)
                     ?: throw IdePayloadNotAllowedException(key, "not an allowlisted IDE metadata key")
             if (value == null) continue
-            payload[key] = sanitize(allowed, value)
+            sanitize(allowed, value)?.let { payload[key] = it }
         }
-        return assemble(activityType, payload)
+        return assemble(activityType, settleActorMark(payload))
     }
 
     /** Convert an observation into its canonical envelope without re-allocating ids. */
@@ -202,10 +218,11 @@ class IdeActivityEventBuilder(
         )
     }
 
+    /** The bounded value of [key], or `null` when an actor id is invalid (omitted, never thrown). */
     private fun sanitize(
         key: IdePayloadKey,
         value: Any,
-    ): Any =
+    ): Any? =
         when (key) {
             IdePayloadKey.FILE_EXTENSION -> sanitizeExtension(key, value)
             IdePayloadKey.LANGUAGE -> sanitizeLanguage(key, value)
@@ -213,7 +230,30 @@ class IdeActivityEventBuilder(
             IdePayloadKey.COUNT -> sanitizeCount(key, value)
             IdePayloadKey.PHASE -> sanitizePhase(key, value)
             IdePayloadKey.EXIT_CODE -> sanitizeExitCode(key, value)
+            // An invalid mark fails towards `unknown`/`none` and an invalid id is left out:
+            // a mark problem never drops the event (decision 09).
+            IdePayloadKey.ACTOR_KIND -> (IdeActorKind.fromWire(value) ?: IdeActorKind.UNKNOWN).wire
+            IdePayloadKey.ACTOR_REASON -> (IdeActorReason.fromWire(value) ?: IdeActorReason.NONE).wire
+            IdePayloadKey.ACTOR_RUN_ID, IdePayloadKey.ACTOR_SESSION_ID -> IdeActor.sanitizeId(value)
         }
+
+    /**
+     * A mark is whole or absent: a kind without a reason gets `none`, a reason without a
+     * kind gets `unknown`, and run/chat ids survive only beside `study_agent`.
+     */
+    private fun settleActorMark(payload: LinkedHashMap<String, Any?>): LinkedHashMap<String, Any?> {
+        val kindKey = IdePayloadKey.ACTOR_KIND.key
+        val reasonKey = IdePayloadKey.ACTOR_REASON.key
+        if (kindKey in payload || reasonKey in payload) {
+            payload.putIfAbsent(kindKey, IdeActorKind.UNKNOWN.wire)
+            payload.putIfAbsent(reasonKey, IdeActorReason.NONE.wire)
+        }
+        if (payload[kindKey] != IdeActorKind.STUDY_AGENT.wire) {
+            payload.remove(IdePayloadKey.ACTOR_RUN_ID.key)
+            payload.remove(IdePayloadKey.ACTOR_SESSION_ID.key)
+        }
+        return payload
+    }
 
     private fun sanitizeExtension(
         key: IdePayloadKey,

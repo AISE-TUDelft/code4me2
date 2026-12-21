@@ -149,29 +149,7 @@ class RegisteredSurfaceInventoryTest {
 
     @Test
     fun `implementation registration count matches the tag-agnostic enumeration`() {
-        assertEquals(17, countRegistrations(pluginXml()))
-    }
-
-    @Test
-    fun `chat tool window factory is registered`() {
-        val xml = pluginXml()
-        assertTrue(
-            Regex(
-                "<toolWindow[^>]*factoryClass=\"me\\.code4me\\.chatWindow\\.ChatWindowFactory\"",
-            ).containsMatchIn(xml),
-            "ChatWindowFactory must be registered as a toolWindow factoryClass",
-        )
-    }
-
-    @Test
-    fun `chat window state service is registered as a project service`() {
-        val xml = pluginXml()
-        assertTrue(
-            Regex(
-                "<projectService[^>]*serviceImplementation=\"me\\.code4me\\.chatWindow\\.components\\.persistence\\.ChatWindowStateService\"",
-            ).containsMatchIn(xml),
-            "ChatWindowStateService must be registered as a projectService",
-        )
+        assertEquals(11, countRegistrations(pluginXml()))
     }
 
     @Test
@@ -182,39 +160,6 @@ class RegisteredSurfaceInventoryTest {
                 "<postStartupActivity[^>]*implementation=\"me\\.code4me\\.lifecycle\\.PluginStartupActivity\"",
             ).containsMatchIn(xml),
             "PluginStartupActivity must be registered as a postStartupActivity",
-        )
-    }
-
-    @Test
-    fun `inline completion provider is registered`() {
-        val xml = pluginXml()
-        assertTrue(
-            Regex(
-                "<inline\\.completion\\.provider[^>]*implementation=\"me\\.code4me\\.completion\\.PluginInlineCompletionProvider\"",
-            ).containsMatchIn(xml),
-            "PluginInlineCompletionProvider must be registered as an inline.completion.provider",
-        )
-    }
-
-    @Test
-    fun `completion contributor is registered`() {
-        val xml = pluginXml()
-        assertTrue(
-            Regex(
-                "<completion\\.contributor[^>]*implementationClass=\"me\\.code4me\\.completion\\.PluginCompletionContributor\"",
-            ).containsMatchIn(xml),
-            "PluginCompletionContributor must be registered as a completion.contributor",
-        )
-    }
-
-    @Test
-    fun `trigger inline completion action is registered`() {
-        val xml = pluginXml()
-        assertTrue(
-            Regex(
-                "<action[^>]*id=\"me\\.code4me\\.actions\\.TriggerInlineCompletionAction\"",
-            ).containsMatchIn(xml),
-            "TriggerInlineCompletionAction must be registered as an action",
         )
     }
 
@@ -237,12 +182,6 @@ class RegisteredSurfaceInventoryTest {
                 "<applicationConfigurable[^>]*instance=\"me\\.code4me\\.settings\\.Code4MeConfigurable\"",
             ).containsMatchIn(xml),
             "Code4MeConfigurable must be registered as an applicationConfigurable",
-        )
-        assertTrue(
-            Regex(
-                "<applicationConfigurable[^>]*instance=\"me\\.code4me\\.settings\\.ConfigurationConfigurable\"",
-            ).containsMatchIn(xml),
-            "ConfigurationConfigurable must be registered as an applicationConfigurable",
         )
         assertTrue(
             Regex(

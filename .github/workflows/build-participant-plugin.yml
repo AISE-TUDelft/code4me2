@@ -5,19 +5,28 @@ permissions:
   actions: read
 
 on:
-  # The workflow is not on main yet. A push can run the branch's own workflow
-  # file; manual dispatch remains available once GitHub registers the workflow.
+  # feat/plugin pushes build a branch ZIP. Pushes to the CI branch and pull
+  # requests into main run the release's proxy builds, proxy and plugin tests,
+  # ZIP build and ZIP verification, but not the IntelliJ Plugin Verifier
+  # (manual builds and v* tags run it). Their server sources are the server
+  # repository's branch of the same name when one exists, else the
+  # CODE4ME_RELEASE_SERVER_TAG tag (scripts/resolve-participant-workflow-
+  # inputs.py). They never publish: only v* tags reach the publish jobs.
   push:
     branches:
       - feat/plugin
+      - feat/windows-signed-python
     tags:
       - 'v[0-9]*.[0-9]*.[0-9]*'
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
     inputs:
       serverUrl:
         description: HTTPS backend for Marketplace candidate; localhost for test ZIP
         required: true
-        default: http://localhost:8008
+        default: https://api.code4me.me
       version:
         description: Plugin version
         required: true
@@ -51,9 +60,39 @@ jobs:
       local_test: ${{ steps.config.outputs.local_test }}
     steps:
       - uses: actions/checkout@v4
+      - name: Find a same-named server branch for CI builds
+        id: sibling
+        # Only CI builds use the result (feat/plugin branch ZIPs take CODE4ME_BRANCH_SERVER_REF).
+        if: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/feat/windows-signed-python') }}
+        env:
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          SERVER_REPOSITORY: ${{ vars.CODE4ME_RELEASE_SERVER_REPOSITORY || 'AISE-TUDelft/code4me2-server' }}
+          TOKEN: ${{ secrets.CODE4ME_RELEASE_TOKEN || github.token }}
+        run: |
+          set -euo pipefail
+          # --exit-code: 0 the branch exists, 2 it does not; anything else (auth,
+          # network, rate limit) is an error, not a reason to test other sources.
+          status=0
+          git ls-remote --exit-code --heads "https://x-access-token:${TOKEN}@github.com/${SERVER_REPOSITORY}.git" \
+              "refs/heads/${BRANCH}" >/dev/null 2>"$RUNNER_TEMP/ls-remote.err" || status=$?
+          case "$status" in
+            0)
+              echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+              echo "Server sources: branch $BRANCH of $SERVER_REPOSITORY"
+              ;;
+            2)
+              echo "No server branch named $BRANCH; CI builds use CODE4ME_RELEASE_SERVER_TAG"
+              ;;
+            *)
+              sed -E 's#x-access-token:[^@]*@#x-access-token:***@#g' "$RUNNER_TEMP/ls-remote.err" >&2 || true
+              echo "::error::Could not check $SERVER_REPOSITORY for a branch named $BRANCH (git ls-remote exit code $status). Re-run the job; CI does not fall back to CODE4ME_RELEASE_SERVER_TAG when the lookup fails."
+              exit 1
+              ;;
+          esac
       - name: Resolve and validate release inputs
         id: config
         env:
+          CI_SERVER_BRANCH: ${{ steps.sibling.outputs.branch }}
           DISPATCH_SERVER_URL: ${{ inputs.serverUrl }}
           DISPATCH_VERSION: ${{ inputs.version }}
           DISPATCH_SERVER_REPOSITORY: ${{ inputs.serverRepository }}
@@ -74,6 +113,8 @@ jobs:
           token: ${{ secrets.CODE4ME_RELEASE_TOKEN || github.token }}
       - name: Validate and pin the server sources for every proxy build
         id: server
+        env:
+          SERVER_REF: ${{ steps.config.outputs.server_ref }}
         run: |
           set -euo pipefail
           commit=$(git -C server-ref rev-parse HEAD)
@@ -83,6 +124,12 @@ jobs:
               exit 1
             fi
           done
+          # build_embedded_windows.py assembles the Windows proxy on the signed
+          # embeddable Python; every build (all four platforms) needs it.
+          if [ ! -f server-ref/packaging/build_embedded_windows.py ]; then
+            echo "::error::Server sources $SERVER_REF (commit $commit) are missing packaging/build_embedded_windows.py. CODE4ME_RELEASE_SERVER_TAG must name a server tag containing packaging/build_embedded_windows.py (runtime-v0.0.8-rc.1 or later) before any v* tag or any pull request without a same-named server branch; a manual build needs such a serverTag."
+            exit 1
+          fi
           echo "commit=$commit" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
         with:
@@ -97,8 +144,12 @@ jobs:
           python -m pytest -q tests/scripts/test_resolve_participant_workflow_inputs.py \
             tests/scripts/test_participant_publishing.py \
             tests/scripts/test_research_proxy_platforms.py \
-            tests/scripts/test_verify_participant_artifact.py
+            tests/scripts/test_verify_participant_artifact.py \
+            tests/scripts/test_check_windows_bundle_signatures.py
       - name: Verify proxy compatibility with the selected server sources
+        env:
+          # A test that would skip for lack of something on the runner fails instead.
+          TELEMETRY_PROXY_STRICT_TESTS: "1"
         run: |
           set -euo pipefail
           export TELEMETRY_PROXY_SERVER_SRC="$PWD/server-ref/src"
@@ -143,7 +194,10 @@ jobs:
           cache-read-only: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          # The Windows bundle is embeddable CPython 3.13 (build_embedded_windows.py
+          # pins it), so its wheels and bytecode must come from the same minor
+          # (research-proxy-platforms.py sets matrix.python).
+          python-version: ${{ matrix.python }}
       - name: Install locked proxy build toolchain
         shell: bash
         run: |
@@ -160,6 +214,24 @@ jobs:
         run: |
           ./gradlew --no-daemon --no-configuration-cache :buildResearchProxyBundle \
             "-PresearchProxyPlatforms=${{ matrix.platform }}"
+      # Smart App Control runs the PSF-signed launcher and wheels Microsoft's
+      # reputation knows; anything else unsigned would be blocked on a
+      # participant's machine. Only pydantic-core's .pyd may be unsigned, and it
+      # must be byte-identical to the pinned PyPI wheel.
+      - name: Check the Windows bundle's signatures and unsigned files
+        if: matrix.platform == 'windows-x64'
+        working-directory: code4me2
+        shell: bash
+        run: |
+          set -euo pipefail
+          wheels="$RUNNER_TEMP/windows-bundle-wheels"
+          python -m pip download --disable-pip-version-check --no-deps --only-binary=:all: \
+            --dest "$wheels" -r telemetry-acp-proxy/requirements-windows-bundle.txt
+          python scripts/check-windows-bundle-signatures.py "telemetry-acp-proxy/dist/${{ matrix.platform }}" \
+            --launcher "${{ matrix.executable }}" \
+            --signer "Python Software Foundation" \
+            --allow-unsigned 'lib/pydantic_core/_pydantic_core.*.pyd' \
+            --wheels "$wheels"
       - name: Verify bundle layout
         working-directory: code4me2
         shell: bash
@@ -176,18 +248,92 @@ jobs:
           # supplied by the proxy's development bootstrap.
           cp -R "$bundle" "$RUNNER_TEMP/frozen-proxy"
           export TELEMETRY_PROXY_EXECUTABLE="$RUNNER_TEMP/frozen-proxy/${{ matrix.executable }}"
-          "$TELEMETRY_PROXY_EXECUTABLE" --help > "$RUNNER_TEMP/proxy-help.txt"
+          proxy=("$TELEMETRY_PROXY_EXECUTABLE")
+          # An embedded-Python bundle (Windows) names the arguments that start the module.
+          if [ -f "$RUNNER_TEMP/frozen-proxy/code4me-launch.json" ]; then
+            mapfile -d '' -t launch_args < <(python -c 'import json, sys; sys.stdout.buffer.write("\0".join(json.load(open(sys.argv[1]))["args"]).encode())' "$RUNNER_TEMP/frozen-proxy/code4me-launch.json")
+            proxy+=("${launch_args[@]}")
+          fi
+          "${proxy[@]}" --help > "$RUNNER_TEMP/proxy-help.txt"
           grep -Fq -- '--compat-idempotent-initialize' "$RUNNER_TEMP/proxy-help.txt" || {
             echo "frozen proxy for ${{ matrix.platform }} does not support --compat-idempotent-initialize" >&2
             exit 1
           }
-          python -m pytest -q telemetry-acp-proxy/tests/test_byte_equivalence.py
+          python -m pytest -q -rs telemetry-acp-proxy/tests/test_byte_equivalence.py
       - name: Upload proxy bundle
         uses: actions/upload-artifact@v4
         with:
           name: research-proxy-${{ matrix.platform }}
           path: code4me2/telemetry-acp-proxy/dist/${{ matrix.platform }}
           if-no-files-found: error
+
+  # The unit suites on Windows: the full proxy suite on Python 3.13 (the
+  # embedded bundle's minor; its Windows-only tests cover the agent's Job
+  # Object, Ctrl+Break and shared-file locking) and the Kotlin tests. Linux runs
+  # both in prepare-proxy-matrix and build. A release tag publishes only once
+  # these pass too.
+  test-windows:
+    needs: prepare-proxy-matrix
+    runs-on: windows-2022
+    # The Windows-only tests stop and kill real process trees; a hang must not
+    # hold the runner for the 6-hour default.
+    timeout-minutes: 60
+    steps:
+      - name: Check out plugin
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: code4me2
+      - name: Check out pinned server contracts
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ needs.prepare-proxy-matrix.outputs.server_repository }}
+          ref: ${{ needs.prepare-proxy-matrix.outputs.server_commit }}
+          path: code4me2-server
+          token: ${{ secrets.CODE4ME_RELEASE_TOKEN || github.token }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Install locked proxy test dependencies
+        shell: bash
+        run: |
+          python -m pip install --disable-pip-version-check \
+            -r code4me2-server/packaging/requirements-runtime.lock \
+            -r code4me2-server/packaging/requirements-test.lock
+      - name: Run the proxy tests on Windows
+        working-directory: code4me2
+        shell: pwsh
+        env:
+          TELEMETRY_PROXY_SERVER_SRC: ${{ github.workspace }}\code4me2-server\src
+          # The Ctrl+Break tests must run (the test process gets a console if it
+          # has none), never skip: this job is the only Windows proof.
+          TELEMETRY_PROXY_STRICT_TESTS: "1"
+        run: |
+          python -m pytest -q -rs telemetry-acp-proxy/tests
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - uses: actions/setup-java@v4
+        if: ${{ !cancelled() }}
+        with:
+          distribution: temurin
+          java-version: "25"
+      - uses: gradle/actions/setup-gradle@v4
+        if: ${{ !cancelled() }}
+        with:
+          cache-read-only: false
+      - name: Run the Kotlin tests on Windows
+        if: ${{ !cancelled() }}
+        working-directory: code4me2
+        shell: cmd
+        run: gradlew.bat --no-daemon --no-configuration-cache :test
+      - name: Upload Windows test reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-test-reports
+          path: |
+            code4me2/build/reports/tests/
+            code4me2/build/test-results/
+          if-no-files-found: warn
 
   build:
     needs:
@@ -257,6 +403,10 @@ jobs:
             -PrequireResearchProxyBundles=true)
           # Local backend builds explicitly enable plain-HTTP loopback access.
           if [ "$LOCAL_TEST" = true ]; then args+=(-PparticipantLocalRelease=true); fi
+          # The IntelliJ Plugin Verifier runs for manual builds and v* tags only.
+          # CI builds (CI-branch pushes, pull requests) skip it: it downloads the
+          # verifier and plugin dependencies, so a verifier problem surfaces at
+          # the rc dispatch or the release tag, before anything is published.
           if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch || ( "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/v* ) ]]; then
             args+=(:verifyPluginStructure :verifyPlugin)
           fi
@@ -313,7 +463,7 @@ jobs:
   # Assets of a published plugin release are never replaced.
   publish:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [prepare-proxy-matrix, build]
+    needs: [prepare-proxy-matrix, build, test-windows]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

@@ -156,6 +156,14 @@ class Observer:
         reader = self._readers[resolved]
         return self._record_frames(resolved, reader.feed(chunk))
 
+    def observe_frames(
+        self, direction: AcpDirection | str, frames: list[Frame]
+    ) -> list[ObservedAcpMessageV1]:
+        """Record already-framed messages without re-framing or re-parsing JSON."""
+        if not frames:
+            return []
+        return self._record_frames(AcpDirection(direction), frames)
+
     def close(self) -> list[ObservedAcpMessageV1]:
         """Flush partial trailing frames for every direction."""
         observations: list[ObservedAcpMessageV1] = []
@@ -206,7 +214,7 @@ class Observer:
         if parse_status != "ok":
             self.malformed_count += 1
 
-        return ObservedAcpMessageV1(
+        return ObservedAcpMessageV1.model_construct(
             direction=direction,
             jsonrpc_id=jsonrpc_id,
             method=method,

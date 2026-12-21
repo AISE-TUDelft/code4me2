@@ -127,11 +127,21 @@ class IdeActivityCollector(
                 projects.getOrPut(signal.projectKey) { newProjectContext(signal.projectKey) }
             }
 
+        // Every `ide.*` event carries an actor mark (decision 09): a signal without one
+        // is `unknown`, never the participant's. It is settled here, before the event
+        // (and its id) is built, and never rewritten afterwards.
+        val raw =
+            if (kind != null && signal.metadata[IdePayloadKey.ACTOR_KIND.key] == null) {
+                signal.metadata + IdeActor.UNKNOWN.toMetadata()
+            } else {
+                signal.metadata
+            }
+
         // Untrusted keys are rejected here; content/text keys never reach a payload.
         val observation =
             context.eventBuilder.buildFromRawKeys(
                 activityType = kind?.activityType ?: IdeActivityType.UNKNOWN,
-                raw = signal.metadata,
+                raw = raw,
             )
 
         val canonical =

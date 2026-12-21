@@ -4,9 +4,6 @@ import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.Presentation
 import com.intellij.openapi.project.Project
-import me.code4me.services.app.AcpPreparationException
-import me.code4me.services.app.PreparedAcpRuntimeHandoff
-import me.code4me.services.app.ProjectAcpPreparation
 import me.code4me.services.agent.ParticipantAgentSetupService
 import me.code4me.services.agent.ParticipantSetupStatus
 import me.code4me.services.agent.ParticipantSetupStep
@@ -18,10 +15,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.Test
 import org.mockito.kotlin.mock
-import org.mockito.kotlin.verify
-import org.mockito.kotlin.verifyNoInteractions
 import org.mockito.kotlin.whenever
-import java.nio.file.Path
 
 class PrepareAcpAgentSessionActionTest {
     private lateinit var event: AnActionEvent
@@ -43,8 +37,7 @@ class PrepareAcpAgentSessionActionTest {
         val progress = recordingProgress(events)
 
         PrepareAcpAgentSessionAction(
-            mock(),
-            setup = { _, _ ->
+            setup = {
                 events += "setup"
                 ParticipantSetupStatus(ParticipantSetupStep.READY, "ready")
             },
@@ -66,8 +59,7 @@ class PrepareAcpAgentSessionActionTest {
         val progress = recordingProgress(events)
 
         PrepareAcpAgentSessionAction(
-            mock(),
-            setup = { _, _ -> throw AcpPreparationException("unavailable") },
+            setup = { ParticipantSetupStatus(ParticipantSetupStep.PREPARE_AGENT, "unavailable") },
             backgroundRunner = { it() },
             progressFor = { progress },
         ).actionPerformed(event)
@@ -79,7 +71,7 @@ class PrepareAcpAgentSessionActionTest {
     fun `update enables the action when a project is open`() {
         whenever(event.getData(CommonDataKeys.PROJECT)).thenReturn(mock<Project>())
 
-        PrepareAcpAgentSessionAction(mock(), backgroundRunner = { it() }).update(event)
+        PrepareAcpAgentSessionAction(backgroundRunner = { it() }).update(event)
 
         assertTrue(presentation.isEnabledAndVisible)
     }
@@ -88,48 +80,20 @@ class PrepareAcpAgentSessionActionTest {
     fun `update disables the action when no project is open`() {
         whenever(event.getData(CommonDataKeys.PROJECT)).thenReturn(null)
 
-        PrepareAcpAgentSessionAction(mock(), backgroundRunner = { it() }).update(event)
+        PrepareAcpAgentSessionAction(backgroundRunner = { it() }).update(event)
 
         assertFalse(presentation.isEnabledAndVisible)
     }
 
     @Test
-    fun `actionPerformed delegates to the preparation service for the current project`() {
+    fun `an active study shows the research redirect instead of the direct prepare`() {
         val project = mock<Project>()
         whenever(event.getData(CommonDataKeys.PROJECT)).thenReturn(project)
 
-        val preparation = mock<ProjectAcpPreparation>()
-        whenever(preparation.prepare(project)).thenReturn(
-            PreparedAcpRuntimeHandoff(
-                workspace = "/tmp/project",
-                handoffPath = Path.of("/tmp/project/.idea/code4me/acp-runtime.env"),
-                expiresInSeconds = 300,
-            ),
-        )
-
-        PrepareAcpAgentSessionAction(
-            preparation,
-            setup = { currentProject, fallback ->
-                fallback.prepare(currentProject)
-                ParticipantSetupStatus(ParticipantSetupStep.READY, "ready")
-            },
-            backgroundRunner = { it() },
-        ).actionPerformed(event)
-
-        verify(preparation).prepare(project)
-    }
-
-    @Test
-    fun `an active study shows the research redirect instead of the legacy prepare`() {
-        val project = mock<Project>()
-        whenever(event.getData(CommonDataKeys.PROJECT)).thenReturn(project)
-
-        val preparation = mock<ProjectAcpPreparation>()
         val notified = mutableListOf<ParticipantSetupStatus>()
 
         PrepareAcpAgentSessionAction(
-            preparation,
-            setup = { _, _ ->
+            setup = {
                 ParticipantSetupStatus(
                     ParticipantSetupStep.STUDY_ACTIVE,
                     ParticipantAgentSetupService.STUDY_ACTIVE_MESSAGE,
@@ -139,8 +103,6 @@ class PrepareAcpAgentSessionActionTest {
             notify = { _, status -> notified += status },
         ).actionPerformed(event)
 
-        // The legacy fallback must never run while a study owns the project.
-        verifyNoInteractions(preparation)
         val status = notified.single()
         assertEquals(ParticipantSetupStep.STUDY_ACTIVE, status.step)
         assertTrue(status.message.contains("Code4Me Research Proxy"), status.message)
@@ -152,12 +114,10 @@ class PrepareAcpAgentSessionActionTest {
         val project = mock<Project>()
         whenever(event.getData(CommonDataKeys.PROJECT)).thenReturn(project)
 
-        val preparation = mock<ProjectAcpPreparation>()
         val notified = mutableListOf<ParticipantSetupStatus>()
 
         PrepareAcpAgentSessionAction(
-            preparation,
-            setup = { _, _ -> ParticipantSetupStatus(ParticipantSetupStep.READY, "Code4Me Agent is ready.") },
+            setup = { ParticipantSetupStatus(ParticipantSetupStep.READY, "Code4Me Agent is ready.") },
             backgroundRunner = { it() },
             notify = { _, status -> notified += status },
         ).actionPerformed(event)
@@ -167,12 +127,18 @@ class PrepareAcpAgentSessionActionTest {
 
     @Test
     fun `actionPerformed ignores events without a project`() {
-        val preparation = mock<ProjectAcpPreparation>()
+        var setupCalled = false
         whenever(event.getData(CommonDataKeys.PROJECT)).thenReturn(null)
 
-        PrepareAcpAgentSessionAction(preparation, backgroundRunner = { it() }).actionPerformed(event)
+        PrepareAcpAgentSessionAction(
+            setup = {
+                setupCalled = true
+                ParticipantSetupStatus(ParticipantSetupStep.READY, "ready")
+            },
+            backgroundRunner = { it() },
+        ).actionPerformed(event)
 
-        verifyNoInteractions(preparation)
+        assertFalse(setupCalled)
     }
 
     private fun recordingProgress(events: MutableList<String>): AcpPreparationIndicator =

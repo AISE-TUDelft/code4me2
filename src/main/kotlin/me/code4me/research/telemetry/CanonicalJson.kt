@@ -144,28 +144,37 @@ private object CanonicalJsonWriter {
         value: String,
     ) {
         builder.append('"')
-        for (char in value) {
-            when (char) {
-                '"' -> builder.append("\\\"")
-                '\\' -> builder.append("\\\\")
-                '\n' -> builder.append("\\n")
-                '\r' -> builder.append("\\r")
-                '\t' -> builder.append("\\t")
-                '\b' -> builder.append("\\b")
-                '\u000C' -> builder.append("\\f")
-                else ->
-                    if (char < ' ') {
-                        builder.append("\\u")
-                        val code = char.code
-                        builder.append(HEX[(code ushr 12) and 0x0F])
-                        builder.append(HEX[(code ushr 8) and 0x0F])
-                        builder.append(HEX[(code ushr 4) and 0x0F])
-                        builder.append(HEX[code and 0x0F])
-                    } else {
-                        builder.append(char)
-                    }
+        var spanStart = 0
+        val length = value.length
+        for (i in 0 until length) {
+            val char = value[i]
+            val escape =
+                when (char) {
+                    '"' -> "\\\""
+                    '\\' -> "\\\\"
+                    '\n' -> "\\n"
+                    '\r' -> "\\r"
+                    '\t' -> "\\t"
+                    '\b' -> "\\b"
+                    '\u000C' -> "\\f"
+                    else -> if (char < ' ') "" else null
+                }
+            if (escape != null) {
+                if (i > spanStart) builder.append(value, spanStart, i)
+                if (escape.isNotEmpty()) {
+                    builder.append(escape)
+                } else {
+                    builder.append("\\u")
+                    val code = char.code
+                    builder.append(HEX[(code ushr 12) and 0x0F])
+                    builder.append(HEX[(code ushr 8) and 0x0F])
+                    builder.append(HEX[(code ushr 4) and 0x0F])
+                    builder.append(HEX[code and 0x0F])
+                }
+                spanStart = i + 1
             }
         }
+        if (spanStart < length) builder.append(value, spanStart, length)
         builder.append('"')
     }
 }
@@ -285,8 +294,24 @@ object CanonicalJsonParser {
         private fun readString(): String {
             require(text[index] == '"') { "Expected string at position $index" }
             index++
-            val builder = StringBuilder()
-            while (index < text.length) {
+            val start = index
+            val length = text.length
+            // Fast path: 99%+ of JSON keys and strings contain no escapes; return a
+            // substring directly without allocating a StringBuilder.
+            while (index < length) {
+                val char = text[index]
+                if (char == '"') {
+                    val result = text.substring(start, index)
+                    index++
+                    return result
+                }
+                if (char == '\\') break
+                index++
+            }
+            if (index >= length) throw IllegalArgumentException("Unterminated string")
+            val builder = StringBuilder(index - start + 16)
+            if (index > start) builder.append(text, start, index)
+            while (index < length) {
                 val char = text[index]
                 when {
                     char == '"' -> {
@@ -295,7 +320,7 @@ object CanonicalJsonParser {
                     }
                     char == '\\' -> {
                         index++
-                        require(index < text.length) { "Unterminated escape sequence" }
+                        require(index < length) { "Unterminated escape sequence" }
                         when (val escaped = text[index]) {
                             '"' -> builder.append('"')
                             '\\' -> builder.append('\\')
@@ -306,7 +331,7 @@ object CanonicalJsonParser {
                             'r' -> builder.append('\r')
                             't' -> builder.append('\t')
                             'u' -> {
-                                require(index + 4 < text.length) { "Truncated unicode escape" }
+                                require(index + 4 < length) { "Truncated unicode escape" }
                                 val hex = text.substring(index + 1, index + 5)
                                 builder.append(hex.toInt(16).toChar())
                                 index += 4

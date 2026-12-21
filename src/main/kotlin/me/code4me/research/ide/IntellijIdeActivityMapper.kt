@@ -22,24 +22,30 @@ internal object IntellijIdeActivityMapper {
     const val MIN_EXIT_CODE: Int = -1
     const val MAX_EXIT_CODE: Int = 255
 
-    /** File opened/closed/saved signals carrying only extension and language. */
+    /**
+     * File opened/closed/saved signals carrying only extension and language, plus the
+     * [actor] mark when the source computed one (the collector defaults it to `unknown`).
+     */
     fun fileSignal(
         kind: String,
         projectKey: String,
         extension: String?,
         language: String?,
-    ): IdeActivitySignal = IdeActivitySignal(kind = kind, projectKey = projectKey, metadata = fileMetadata(extension, language))
+        actor: IdeActor? = null,
+    ): IdeActivitySignal =
+        IdeActivitySignal(kind = kind, projectKey = projectKey, metadata = fileMetadata(extension, language).withActor(actor))
 
-    /** Document-changed signal carrying metadata plus a bounded changed-length count. */
+    /** Document-changed signal carrying metadata plus a bounded changed-length count and the [actor] mark. */
     fun documentSignal(
         projectKey: String,
         extension: String?,
         language: String?,
         changedCharacters: Int,
+        actor: IdeActor? = null,
     ): IdeActivitySignal {
         val metadata = fileMetadata(extension, language)
         metadata[IdePayloadKey.COUNT.key] = changedCharacters.coerceIn(0, MAX_COUNT.toInt()).toLong()
-        return IdeActivitySignal(kind = IdeActivityKind.CHANGED.wire, projectKey = projectKey, metadata = metadata)
+        return IdeActivitySignal(kind = IdeActivityKind.CHANGED.wire, projectKey = projectKey, metadata = metadata.withActor(actor))
     }
 
     /**
@@ -53,6 +59,7 @@ internal object IntellijIdeActivityMapper {
         executorId: String?,
         phase: IdeRunPhase,
         exitCode: Int? = null,
+        actor: IdeActor? = null,
     ): IdeActivitySignal {
         val category = if (executorId?.contains("debug", ignoreCase = true) == true) "DEBUG" else "RUN"
         val metadata =
@@ -66,8 +73,13 @@ internal object IntellijIdeActivityMapper {
         return IdeActivitySignal(
             kind = IdeActivityKind.RUN_EXECUTED.wire,
             projectKey = projectKey,
-            metadata = metadata,
+            metadata = metadata.withActor(actor),
         )
+    }
+
+    private fun LinkedHashMap<String, Any?>.withActor(actor: IdeActor?): LinkedHashMap<String, Any?> {
+        if (actor != null) putAll(actor.toMetadata())
+        return this
     }
 
     /** Project lifecycle signal; the collector preserves the unrecognized kind for review. */

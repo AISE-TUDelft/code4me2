@@ -175,8 +175,9 @@ val BootstrapRejection.participantMessage: String
     get() =
         when (this) {
             BootstrapRejection.ENROLLMENT_NOT_FOUND ->
-                "No research enrollment was found for this account. Use the join code from your " +
-                    "invitation, or accept the study consent on the Code4Me website first. " +
+                "No research enrollment was found for this account. Join the study on the Code4Me " +
+                    "website with the link or code from your study coordinator and accept its consent, " +
+                    "then choose Prepare agent in Settings > Tools > Code4Me V2. " +
                     "(reason: ENROLLMENT_NOT_FOUND)"
             BootstrapRejection.NOT_AUTHENTICATED ->
                 "You are not signed in to the research server. Sign in to Code4Me and try again. " +

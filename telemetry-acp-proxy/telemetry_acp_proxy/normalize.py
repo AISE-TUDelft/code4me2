@@ -169,6 +169,8 @@ class ProxyNormalizer:
             self._acp_session_id = discovered
         if observed.is_request:
             self._request_sessions[(direction, str(observed.jsonrpc_id))] = discovered
+            if len(self._request_sessions) > 4096:
+                self._request_sessions.pop(next(iter(self._request_sessions)), None)
             return discovered
         if discovered is not None:
             return discovered

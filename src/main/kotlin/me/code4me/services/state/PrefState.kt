@@ -12,8 +12,6 @@ import com.intellij.util.xmlb.annotations.MapAnnotation
 import com.intellij.util.xmlb.annotations.Tag
 import me.code4me.api.generated.model.UpdateUser
 import me.code4me.services.app.getAppService
-import me.code4me.services.modules.PluginModule
-import me.code4me.services.modules.manager.getModuleManager
 import me.code4me.settings.Code4MeConfigurable
 import me.code4me.utils.api.toSerializableMap
 import me.code4me.utils.configuration.Preference
@@ -142,85 +140,6 @@ class PrefState : SimplePersistentStateComponent<PrefSettings>(PrefSettings()) {
         }
 
         /**
-         * Registers a module and its preferences with the preference system.
-         *
-         * This method performs a complete registration process:
-         * 1. Registers all module preferences with their metadata
-         * 2. Initializes preference values with defaults if not already set
-         * 3. Removes obsolete preferences that are no longer defined
-         *
-         * Note: Module availability information is now retrieved dynamically
-         * from the ModuleManager instead of being stored in state.
-         *
-         * @param module The [PluginModule] to register
-         * @return True if this is a new module registration, false if updating existing
-         */
-        fun registerModule(module: PluginModule): Boolean {
-            return try {
-                val state = getPrefState()
-                val moduleId = module.getPreferenceId()
-                val preferences = module.getPreferenceList()
-
-                // Check if this is a new module by looking at existing preferences
-                val moduleKeyPrefix = "$moduleId."
-                val isNewModule = state.modulePreferences.keys.none { it.startsWith(moduleKeyPrefix) }
-
-                if (isNewModule) {
-                    LOG.debug("New module registered: $moduleId")
-                } else {
-                    LOG.debug("Module updated: $moduleId")
-                }
-
-                // Register or update preferences
-                preferences.forEach { preference ->
-                    val fullKey = moduleKeyPrefix + preference.key
-
-                    // Register preference definition
-                    state.modulePreferences[fullKey] = preference
-
-                    // Initialize with default value if not already set
-                    if (!state.moduleValues.containsKey(fullKey)) {
-                        state.moduleValues[fullKey] = preference.defaultValue
-                        LOG.debug("Initialized preference: $fullKey = ${preference.defaultValue}")
-                    }
-                }
-
-                // Clean up obsolete preferences
-                cleanupObsoletePreferences(moduleId, preferences, state)
-
-                LOG.debug("Module registration completed for: $moduleId (${preferences.size} preferences)")
-                isNewModule
-            } catch (e: Exception) {
-                LOG.error("Failed to register module: ${module.getPreferenceId()}", e)
-                false
-            }
-        }
-
-        /**
-         * Removes preferences that are no longer defined by the module.
-         */
-        private fun cleanupObsoletePreferences(
-            moduleId: String,
-            currentPreferences: List<Preference>,
-            state: PrefSettings,
-        ) {
-            val moduleKeyPrefix = "$moduleId."
-            val currentPrefKeys = currentPreferences.map { "$moduleKeyPrefix${it.key}" }.toSet()
-
-            val keysToRemove =
-                state.modulePreferences.keys
-                    .filter { it.startsWith(moduleKeyPrefix) && it !in currentPrefKeys }
-
-            if (keysToRemove.isNotEmpty()) {
-                keysToRemove.forEach { key ->
-                    state.modulePreferences.remove(key)
-                    state.moduleValues.remove(key)
-                }
-                LOG.debug("Removed ${keysToRemove.size} obsolete preferences for module: $moduleId")
-            }
-        }
-
-        /**
          * Retrieves the current value of a specific module preference.
          *
          * @param moduleId The ID of the module
@@ -295,82 +214,6 @@ class PrefState : SimplePersistentStateComponent<PrefSettings>(PrefSettings()) {
                 LOG.error("Failed to get module preferences for: $moduleId", e)
                 emptyList()
             }
-        }
-
-        /**
-         * Sets all module preferences to their limited default values.
-         * This applies the limitedDefaultValue for each preference across all modules.
-         */
-        fun setAllPreferencesToLimitedDefaults() {
-            try {
-                val moduleManager = getModuleManager()
-                val state = getPrefState()
-                val allModules = moduleManager.getAvailableModules()
-                var preferencesUpdated = 0
-
-                allModules.forEach { module ->
-                    preferencesUpdated = setModulePreferencesToLimitedDefaultsRecursively(module, state, preferencesUpdated)
-                }
-
-                Code4MeConfigurable.atomicSettingsChanged.set(true)
-                // Save the updated state
-                getAppService().updateUser(
-                    UpdateUser(
-                        preference = state.toSerializableMap(),
-                    ),
-                )
-                LOG.info("Updated $preferencesUpdated preferences to limited default values")
-            } catch (e: Exception) {
-                LOG.error("Failed to set preferences to limited default values", e)
-            }
-        }
-
-        /**
-         * Recursively sets module preferences to their limited default values.
-         * This applies the limitedDefaultValue for each preference of the module and all its submodules.
-         *
-         * @param module The module to process
-         * @param state The preference state
-         * @param preferencesUpdated Counter for updated preferences
-         * @return Updated counter for preferences
-         */
-        private fun setModulePreferencesToLimitedDefaultsRecursively(
-            module: PluginModule,
-            state: PrefSettings,
-            preferencesUpdated: Int,
-        ): Int {
-            var updatedCount = preferencesUpdated
-            val moduleId = module.getPreferenceId()
-            val preferences = module.getPreferenceList()
-
-            // Process the module's preferences
-            preferences.forEach { preference ->
-                if (preference.limitedDefaultValue.isNotBlank()) {
-                    val fullKey = "$moduleId.${preference.key}"
-                    val oldValue = state.moduleValues[fullKey]
-
-                    // Update to limited default value
-                    state.moduleValues[fullKey] = preference.limitedDefaultValue
-
-                    // Fire property change event
-                    state.propertyChangeSupport.firePropertyChange(fullKey, oldValue, preference.limitedDefaultValue)
-                    updatedCount++
-
-                    LOG.debug("Set preference to limited default: $fullKey = ${preference.limitedDefaultValue}")
-                }
-            }
-
-            // Process submodules recursively
-            try {
-                val submodules = module.getSubmodules()
-                submodules.forEach { submodule ->
-                    updatedCount = setModulePreferencesToLimitedDefaultsRecursively(submodule, state, updatedCount)
-                }
-            } catch (e: Exception) {
-                LOG.warn("Failed to process submodules for ${module.moduleName}: ${e.message}")
-            }
-
-            return updatedCount
         }
     }
 }

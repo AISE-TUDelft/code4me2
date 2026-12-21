@@ -1,55 +1,30 @@
 package me.code4me.lifecycle
 
 import com.intellij.notification.NotificationType
-import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.diagnostic.thisLogger
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.project.ProjectManager
 import com.intellij.openapi.startup.ProjectActivity
-import com.intellij.openapi.vfs.LocalFileSystem
 import com.intellij.util.messages.MessageBusConnection
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
-import kotlinx.coroutines.launch
 import me.code4me.api.generated.infrastructure.ClientException
-import me.code4me.api.generated.model.UpdateMultiFileContext
 import me.code4me.services.app.getAppService
-import me.code4me.services.config.ConfigService
-import me.code4me.services.modules.context.MultiFileContextRetrievalModule
-import me.code4me.services.modules.manager.getModuleManager
-import me.code4me.services.project.getProjectMultiFileContextService
 import me.code4me.services.state.getAuthState
 import me.code4me.services.state.getPrefState
+import me.code4me.services.state.AuthSettings
+import me.code4me.services.state.LoginExpiredTexts
 import me.code4me.utils.api.activateOrCreateProject
 import me.code4me.utils.api.fromSerializableMap
 import me.code4me.utils.notification.showAuthNotification
 import me.code4me.utils.notification.showLoginRequiredNotification
 import me.code4me.utils.notification.showTokenInvalidationNotification
-import toApiModel
-import java.io.File
-import java.util.concurrent.TimeUnit
 
 /**
- * Project activity that initializes modules at startup.
- *
- * This activity is executed after the ConfigService has been initialized
- * by the ConfigInitializer, ensuring that configuration is loaded first
- * before modules are initialized.
+ * Project startup activity that warms stored credentials, starts ACP login
+ * reconciliation, validates the stored auth session, and registers cleanup on close.
  */
 class PluginStartupActivity : ProjectActivity {
     private val LOG = thisLogger()
 
-    /**
-     * Main startup execution that orchestrates plugin initialization for the project.
-     *
-     * Handles authentication flow, session management, and registers project close
-     * listeners for proper cleanup when projects are closed.
-     *
-     * @param project The IntelliJ project being initialized
-     */
     override suspend fun execute(project: Project) {
         // Warm the credential cache here, on a background thread: the first
         // getAuthState() reads the keychain, which must not happen on the EDT.
@@ -60,76 +35,35 @@ class PluginStartupActivity : ProjectActivity {
         // and a construction failure here must never abort the rest of startup.
         runCatching { getAcpLoginReconciliationService(project).start() }
             .onFailure { thisLogger().warn("ACP login reconciliation could not start", it) }
-        // Handle authentication and session acquisition
-        // (ProjectCloseListener is registered once at the end of
-        // handleAuthenticationAndSession for all auth paths.)
         handleAuthenticationAndSession(project)
     }
 
-    /**
-     * Manages authentication validation and complete plugin initialization flow.
-     *
-     * Validates stored auth tokens, synchronizes user preferences, initializes modules
-     * from server configuration, acquires sessions, and handles token invalidation
-     * scenarios with appropriate user notifications and cleanup.
-     *
-     * @param project The project context for initialization
-     */
     private fun handleAuthenticationAndSession(project: Project) {
         val authState = getAuthState()
-        val authToken = authState.getToken()
 
-        if (authToken != null) {
+        if (checksStoredLoginAtStartup(authState)) {
             thisLogger().info("Acquiring session with stored token")
             try {
                 val response = getAppService().getCurrentUser()
-
                 if (!response.user.preference.isNullOrEmpty()) {
                     LOG.info("User preferences found, updating preference state")
                     getPrefState().fromSerializableMap(response.user.preference!!)
-                } else {
-                    LOG.info("No user preferences found, using default preference state")
-                }
-
-                val configService = ConfigService.fromConfigString(response.config)
-                val instantiatedModules = configService.instantiateModules()
-                LOG.info("Modules instantiated successfully: ${instantiatedModules.size} modules")
-                val moduleManager = getModuleManager()
-                moduleManager.storeModules(instantiatedModules)
-
-                moduleManager.initializeModules()
-                thisLogger().info("Modules initialized successfully.")
-
-                if (!response.user.preference.isNullOrEmpty()) {
-                    LOG.info("User preferences found, updating preference state")
-                    getPrefState().fromSerializableMap(response.user.preference!!)
-                } else {
-                    LOG.info("No user preferences found, using default preference state")
                 }
 
                 // Acquire session using the stored auth token
                 getAppService().acquireSessionWithStoredToken()
                 thisLogger().info("Session acquired successfully.")
                 activateOrCreateProject(project, thisLogger())
-                startCacheValidation(project)
             } catch (e: ClientException) {
-                if (e.statusCode == 401) {
-                    // The backend explicitly rejected the stored token — it's genuinely invalid
-                    // (expired/revoked), so there's nothing to gain by keeping it around.
-                    thisLogger().error("Stored token rejected (401) — signing out", e)
-                    project.showTokenInvalidationNotification()
-                    ApplicationManager.getApplication().executeOnPooledThread {
-                        try {
-                            authState.clearUserData()
-                            LOG.info("User data cleared successfully during sign out")
-                        } catch (clearError: Exception) {
-                            LOG.error("Failed to clear user data during sign out", clearError)
-                        }
-                    }
+                if (startupLoginExpired(e, authState)) {
+                    // Issue 25: the request marked the stored login expired; it is kept (no sign-out),
+                    // Settings offers the sign-in form with the e-mail, and the next sign-in restores.
+                    thisLogger().info("Stored login refused (HTTP 401): asking the participant to sign in again")
+                    project.showTokenInvalidationNotification(
+                        title = LoginExpiredTexts.NOTIFICATION_TITLE,
+                        message = LoginExpiredTexts.STATUS_HINT,
+                    )
                 } else {
-                    // Any other client error (e.g. a transient backend/proxy hiccup returning
-                    // 5xx-shaped content as a 4xx, or a temporary outage) says nothing about
-                    // whether the token itself is valid — keep it while the project reconciler retries.
                     thisLogger().warn(
                         "Could not verify stored session (HTTP ${e.statusCode}) — keeping credentials while agent setup retries",
                         e,
@@ -141,150 +75,47 @@ class PluginStartupActivity : ProjectActivity {
                     )
                 }
             } catch (e: Exception) {
-                // Network/server-side failures (ServerException, IOException, ...): the token
-                // itself was never actually checked, so signing the user out here would be
-                // punishing them for a backend outage rather than an invalid credential.
-                thisLogger().warn("Could not verify stored session (non-client error) — keeping credentials while agent setup retries", e)
+                thisLogger().warn(
+                    "Could not verify stored session (non-client error) — keeping credentials while agent setup retries",
+                    e,
+                )
                 project.showAuthNotification(
                     title = "Code4Me could not reach the server",
                     message = "Your login is kept. Agent setup will retry automatically.",
                     type = NotificationType.WARNING,
                 )
             }
+        } else if (authState.isLoginExpired()) {
+            // Issue 26: the refused login is not sent again; this window says what to do.
+            thisLogger().info("The stored login has expired: nothing is asked until a new sign-in")
+            project.showTokenInvalidationNotification(
+                title = LoginExpiredTexts.NOTIFICATION_TITLE,
+                message = LoginExpiredTexts.STATUS_HINT,
+            )
         } else {
             thisLogger().warn("No authentication token found. Skipping session acquisition.")
-            // Show notification prompting user to login
             project.showLoginRequiredNotification()
         }
 
-        // Register the ProjectCloseListener to save the last chat when a project is closed
         val connection: MessageBusConnection = project.messageBus.connect()
         connection.subscribe(ProjectManager.TOPIC, ProjectCloseListener(project))
         thisLogger().info("ProjectCloseListener registered successfully.")
     }
-
-    /**
-     * Starts background cache validation coroutine for multi-file context management.
-     *
-     * Launches a periodic validation process that checks cached files against the
-     * actual filesystem and sends deletion notifications to the server when files
-     * are no longer present locally.
-     *
-     * @param project The project whose file cache should be validated
-     */
-    private fun startCacheValidation(project: Project) {
-        val contextService = getProjectMultiFileContextService(project)
-        val appService = getAppService()
-        val basePath = project.basePath ?: return
-
-        CoroutineScope(Dispatchers.IO + SupervisorJob()).launch {
-            LOG.info("Cache validation coroutine started for project: $basePath")
-            while (isActive) {
-                delay(TimeUnit.MINUTES.toMillis(5))
-
-                try {
-                    validateCache(contextService, appService, basePath)
-                } catch (e: Exception) {
-                    LOG.warn("Error during cache validation", e)
-                }
-            }
-        }
-    }
-
-    /**
-     * Validates cached files against the filesystem and manages server synchronization.
-     *
-     * Checks each cached file to determine if the original file still exists,
-     * and sends deletion notifications to the server for files that have been
-     * removed locally. Cleans up local cache only after successful server updates.
-     *
-     * @param contextService Service for managing project file context cache
-     * @param appService Service for communicating with the Code4Me server
-     * @param basePath Base path of the project for resolving relative file paths
-     */
-    private suspend fun validateCache(
-        contextService: me.code4me.services.project.ProjectMultiFileContextService,
-        appService: me.code4me.services.app.AppService,
-        basePath: String,
-    ) {
-        val cacheDir = contextService.contextCacheDir
-        val cachedFiles = cacheDir.listFiles()?.filter { it.isFile && !it.name.endsWith(".xml") } ?: return
-
-        LOG.debug("Validating ${cachedFiles.size} cached files")
-
-        for (cacheFile in cachedFiles) {
-            try {
-                val sanitizedName = cacheFile.name
-                val originalPath = contextService.getMappedPath(sanitizedName)
-
-                if (originalPath == null) {
-                    LOG.debug("No mapping found for cached file: $sanitizedName")
-                    continue
-                }
-
-                // Construct proper absolute path
-                val absolutePath = File(basePath, originalPath).canonicalPath
-                val actualFile = File(absolutePath)
-
-                // Also check using IntelliJ's VFS for better accuracy
-                val virtualFile = LocalFileSystem.getInstance().findFileByPath(absolutePath)
-                val fileExists = actualFile.exists() && virtualFile?.isValid == true
-
-                LOG.debug("Checking file: $originalPath")
-                LOG.debug("  Absolute path: $absolutePath")
-                LOG.debug("  File exists: ${actualFile.exists()}")
-                LOG.debug("  Virtual file valid: ${virtualFile?.isValid}")
-                LOG.debug("  Overall exists: $fileExists")
-
-                if (!fileExists) {
-                    LOG.info("File no longer exists, sending delete notification: $originalPath")
-
-                    val lineCount =
-                        try {
-                            cacheFile.useLines { it.count() }
-                        } catch (e: Exception) {
-                            LOG.warn("Failed to count lines in cache file for deletion: ${cacheFile.name}", e)
-                            continue
-                        }
-
-                    val endLine = maxOf(0, lineCount - 1)
-
-                    val diff =
-                        listOf(
-                            MultiFileContextRetrievalModule.FileContextChangeData(
-                                changeType = "delete",
-                                startLine = 0,
-                                endLine = endLine,
-                                newLines = emptyList(),
-                            ).toApiModel(),
-                        )
-
-                    val update = UpdateMultiFileContext(contextUpdates = mapOf(originalPath to diff))
-
-                    try {
-                        val success = appService.sendMultiFileContextUpdate(update)
-                        if (success) {
-                            // Only cleanup local cache if server update was successful
-                            val deleted = cacheFile.delete()
-                            if (deleted) {
-                                contextService.removeMapping(sanitizedName)
-                                LOG.info("Successfully sent delete notification and cleaned up cache for: $originalPath")
-                            } else {
-                                LOG.warn("Server update successful but failed to delete local cache file: ${cacheFile.name}")
-                            }
-                        } else {
-                            LOG.warn("Failed to send delete notification for: $originalPath - will retry next cycle")
-                        }
-                    } catch (e: Exception) {
-                        LOG.warn("Exception while sending delete notification for: $originalPath - will retry next cycle", e)
-                    }
-                } else {
-                    LOG.debug("File still exists: $originalPath")
-                }
-            } catch (e: Exception) {
-                LOG.warn("Error validating cached file: ${cacheFile.name}", e)
-                continue
-            }
-        }
-    }
 }
+
+/**
+ * Whether the start-up chain's [failure] is the server refusing the stored login: an HTTP 401 that
+ * marked it expired ([AuthSettings.isLoginExpired]; only the login checks mark). A 401 of the
+ * project creation or activation in the same chain is not, and gets the generic notice (issue 26).
+ */
+internal fun startupLoginExpired(
+    failure: ClientException,
+    authState: AuthSettings,
+): Boolean = failure.statusCode == 401 && authState.isLoginExpired()
+
+/**
+ * Whether opening a project checks the stored login with the server: only a login that is held and
+ * not marked expired. A login the server refused is not sent again until a new sign-in (issue 26);
+ * the status bar and Settings already say to sign in again.
+ */
+internal fun checksStoredLoginAtStartup(authState: AuthSettings): Boolean = authState.getToken() != null && !authState.isLoginExpired()

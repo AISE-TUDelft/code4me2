@@ -585,6 +585,9 @@ def test_run_proxy_with_the_flag_answers_the_duplicate_and_logs_it(monkeypatch):
         def terminate(self):
             return None
 
+        def hand_tree_to_agent(self):
+            return None  # no process tree to hand over
+
         def wait(self, timeout=None):
             return self.returncode
 

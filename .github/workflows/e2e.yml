@@ -1,0 +1,70 @@
+name: E2E (server harness)
+
+# The server repository's end-to-end harness, run on this pull request's exact
+# head commit paired with the server's branch of the same name (the server's
+# default branch when none exists): the `pr` lane of code4me2-server's e2e.yml
+# (README "Lanes and readiness" there). Its lane.json is the artifact lane-pr.
+# The plugin is checked out through refs/pull/<number>/head (that ref also carries
+# a fork's commit) and the server's workflow fails unless it is the head commit.
+#
+# The reusable workflow is taken from the server's main branch: a workflow ref
+# cannot be computed, and the serverRef input chooses the server code under test.
+# Read access only, also for pull requests from forks (no pull_request_target, no
+# secret beyond the default token); nothing is published, tagged or deployed.
+
+on:
+  pull_request:
+    paths-ignore:
+      - docs/**
+      - "**/*.md"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plugin-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  server-ref:
+    runs-on: ubuntu-24.04
+    outputs:
+      server_ref: ${{ steps.server.outputs.ref }}
+    steps:
+      - name: Find the server branch named like this pull request's branch
+        id: server
+        env:
+          BRANCH: ${{ github.head_ref }}
+          PLUGIN_COMMIT: ${{ github.event.pull_request.head.sha }}
+          SERVER_REPOSITORY: AISE-TUDelft/code4me2-server
+        run: |
+          set -euo pipefail
+          remote="https://github.com/${SERVER_REPOSITORY}.git"
+          # --exit-code: 0 the branch exists, 2 it does not; anything else (network,
+          # rate limit) is an error, never a reason to test another branch.
+          status=0
+          git ls-remote --exit-code --heads "$remote" "refs/heads/${BRANCH}" >/dev/null 2>"$RUNNER_TEMP/ls-remote.err" || status=$?
+          case "$status" in
+            0) ref="$BRANCH" ;;
+            2) ref="$(git ls-remote --symref "$remote" HEAD | awk '$1 == "ref:" && $3 == "HEAD" { sub("^refs/heads/", "", $2); print $2 }')" ;;
+            *)
+              cat "$RUNNER_TEMP/ls-remote.err" >&2 || true
+              echo "::error::Could not check $SERVER_REPOSITORY for a branch named $BRANCH (git ls-remote exit code $status)"
+              exit 1
+              ;;
+          esac
+          if ! [[ "$ref" =~ ^[A-Za-z0-9][A-Za-z0-9._/+-]*$ ]]; then
+            echo "::error::not a usable server ref: '$ref'"
+            exit 1
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "Server ref: $ref; plugin commit: $PLUGIN_COMMIT"
+
+  e2e:
+    needs: server-ref
+    uses: AISE-TUDelft/code4me2-server/.github/workflows/e2e.yml@main
+    with:
+      serverRef: ${{ needs.server-ref.outputs.server_ref }}
+      pluginRef: refs/pull/${{ github.event.pull_request.number }}/head
+      pluginCommit: ${{ github.event.pull_request.head.sha }}
+      lane: pr

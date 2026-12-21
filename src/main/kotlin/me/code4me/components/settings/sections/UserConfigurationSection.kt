@@ -27,8 +27,11 @@ import me.code4me.services.app.DataErasureException
 import me.code4me.services.app.ErasedDataCounts
 import me.code4me.services.app.accountDeletionRefusal
 import me.code4me.services.app.getAppService
+import me.code4me.services.state.AuthSettings
+import me.code4me.services.state.CredentialStoreBusyException
 import me.code4me.services.state.AuthState
-import me.code4me.settings.ConfigurationConfigurable
+import me.code4me.services.state.LoginExpiredTexts
+import me.code4me.settings.Code4MeConfigurable
 import java.awt.BorderLayout
 import java.awt.Component
 import java.awt.Component.LEFT_ALIGNMENT
@@ -50,6 +53,59 @@ import javax.swing.JLabel
 import javax.swing.JPanel
 import javax.swing.Timer
 import javax.swing.border.AbstractBorder
+
+/** The profile the server returned for the signed-in user. */
+internal data class FetchedProfile(
+    val name: String,
+    val email: String,
+    val verified: Boolean?,
+)
+
+/**
+ * Opening the user page fetches the profile and stores it. A failure never removes the sign-in
+ * (issue 25): an HTTP 401 marks the stored login expired ([AuthSettings.withStoredLogin]), and the
+ * Code4Me page then offers the sign-in form; a network error, a timeout or a 5xx leaves the sign-in
+ * and the stored profile as they were. A credential store that is busy on the UI thread
+ * ([CredentialStoreBusyException]) is not a failure of the sign-in either (issue 24).
+ */
+internal fun refreshProfileOnOpen(
+    authState: AuthSettings,
+    fetchProfile: () -> FetchedProfile,
+) {
+    try {
+        val profile = authState.withStoredLogin { fetchProfile() }
+        authState.setUserName(profile.name)
+        authState.setUserEmail(profile.email)
+        authState.setVerified(profile.verified)
+    } catch (_: CredentialStoreBusyException) {
+        // Logged (as a warning) by the setter; the next opening stores the profile.
+    } catch (e: Exception) {
+        PROFILE_LOG.warn("The Code4Me profile could not be refreshed; the sign-in is kept: ${e.message}")
+    }
+}
+
+private val PROFILE_LOG = com.intellij.openapi.diagnostic.Logger.getInstance(UserSection::class.java)
+
+/**
+ * The profile dialog's save: [update] (`AppService.updateUser`) sends [updateUser] and stores the
+ * new name and e-mail once the server accepted them; they are not stored a second time here, which
+ * kept the UI thread waiting up to three times the busy-store bound (issue 26, Gemini L4).
+ */
+internal fun saveProfileEdit(
+    updateUser: UpdateUser,
+    update: (UpdateUser) -> Unit,
+) {
+    update(updateUser)
+}
+
+/** Runs a store call from a UI action; a busy credential store (issue 24) skips it, the action goes on. */
+internal fun storeIfNotBusy(store: () -> Unit) {
+    try {
+        store()
+    } catch (_: CredentialStoreBusyException) {
+        // Logged (as a warning) where it was thrown; nothing was stored, nothing else changes.
+    }
+}
 
 /**
  * Settings section for user profile management.
@@ -125,14 +181,9 @@ class UserSection(
             LOG.warn("UserSection initialized without authentication")
             authState.clearUserData()
         } else {
-            try {
-                val currentUser = getAppService().getCurrentUser()
-                authState.setUserName(currentUser.user.name)
-                authState.setUserEmail(currentUser.user.email)
-                authState.setVerified(currentUser.user.verified)
-            } catch (e: Exception) {
-                // remove user data if fetching fails
-                authState.clearUserData()
+            refreshProfileOnOpen(authState) {
+                val user = getAppService().getCurrentUser().user
+                FetchedProfile(user.name, user.email, user.verified)
             }
             LOG.debug("UserSection initialized")
         }
@@ -253,63 +304,22 @@ class UserSection(
     }
 
     /**
-     * Navigates to the Configuration page instead of the parent landing page.
+     * Navigates back to the main Code4Me settings landing page.
      */
     private fun navigateToConfiguration() {
         ApplicationManager.getApplication().invokeLater {
             try {
                 val dataContext = DataManager.getInstance().dataContextFromFocusAsync.blockingGet(100)
-                if (dataContext != null) {
-                    val settingsDialog = Settings.KEY.getData(dataContext)
-
-                    if (settingsDialog != null) {
-                        val configurable = settingsDialog.find(ConfigurationConfigurable::class.java)
-                        if (configurable != null) {
-                            settingsDialog.select(configurable)
-                            LOG.debug("Successfully navigated to Configuration page")
-                        } else {
-                            LOG.warn("Could not find Configuration configurable in current settings dialog")
-                            // Fallback: use the callback if available
-                            onBackToConfiguration?.invoke()
-                        }
-                    } else {
-                        LOG.warn("Could not find current settings dialog context")
-                        // Fallback: use the callback if available
-                        onBackToConfiguration?.invoke()
-                    }
+                val settingsDialog = dataContext?.let { Settings.KEY.getData(it) }
+                val configurable = settingsDialog?.find(Code4MeConfigurable::class.java)
+                if (configurable != null) {
+                    settingsDialog.select(configurable)
                 } else {
-                    LOG.warn("Could not get data context")
-                    // Fallback: use the callback if available
                     onBackToConfiguration?.invoke()
                 }
             } catch (e: Exception) {
-                LOG.error("Failed to navigate to Configuration page", e)
-                // Fallback: use the callback if available
+                LOG.error("Failed to navigate to Code4Me settings page", e)
                 onBackToConfiguration?.invoke()
-            }
-        }
-    }
-
-    /**
-     * Updates ChatPanel overlay visibility across all open projects
-     */
-    private fun updateChatPanelOverlays() {
-        ApplicationManager.getApplication().invokeLater {
-            ProjectManager.getInstance().openProjects.forEach { project ->
-                val toolWindow =
-                    com.intellij.openapi.wm.ToolWindowManager.getInstance(project)
-                        .getToolWindow("Code4Me")
-
-                toolWindow?.contentManager?.contents?.forEach { content ->
-                    val component = content.component
-                    if (component is me.code4me.chatWindow.components.ChatPanel) {
-                        if (authState.isAuthenticated()) {
-                            component.onUserAuthenticated()
-                        } else {
-                            component.onUserLoggedOut()
-                        }
-                    }
-                }
             }
         }
     }
@@ -460,8 +470,20 @@ class UserSection(
                         val recheckButton = createStyledButton("Recheck Status", ButtonType.SECONDARY)
                         recheckButton.toolTipText = "Check if your account has been verified"
                         recheckButton.addActionListener {
-                            val verified = appService.isUserVerified()
-                            authState.setVerified(verified)
+                            // No answer (offline, or a login the server refused) is no "not verified".
+                            val verified = appService.checkUserVerified()
+                            if (verified == null) {
+                                Messages.showInfoMessage(
+                                    if (authState.isLoginExpired()) {
+                                        LoginExpiredTexts.STATUS_HINT
+                                    } else {
+                                        "The verification status could not be checked. Try again later."
+                                    },
+                                    "Verification Status",
+                                )
+                                return@addActionListener
+                            }
+                            storeIfNotBusy { authState.setVerified(verified) }
                             if (verified) {
                                 // Update the UI to show verified status
                                 updateVerificationContent(verificationCard)
@@ -724,10 +746,7 @@ class UserSection(
                 return
             }
 
-            appService.updateUser(updateUser)
-
-            updateUser.name?.let { authState.setUserName(it) }
-            updateUser.email?.let { authState.setUserEmail(it) }
+            saveProfileEdit(updateUser, appService::updateUser)
 
             refreshUserInfoUI()
             refreshVerificationUI()
@@ -812,9 +831,6 @@ class UserSection(
                         "Your account and all data Code4Me has collected about you have been deleted.",
                         "Account Deleted",
                     )
-
-                    // Update chat panel overlays immediately after account deletion
-                    updateChatPanelOverlays()
                 } catch (e: Exception) {
                     val errorMessage =
                         when (e) {
@@ -928,6 +944,9 @@ class UserSection(
      */
     private fun handleSignOut() {
         try {
+            // A deliberate sign-out from here on: a background call that gets a 401 because
+            // the deactivation below ended the login does not count as a refused login.
+            authState.beginSignOut()
             // Deactivate server-side first while cookies/token are still present,
             // then stop local grants and clear user data.
             runCatching { appService.deactivateSession() }
@@ -937,9 +956,6 @@ class UserSection(
             }.onFailure { LOG.warn("Failed to stop managed grants on sign out", it) }
             authState.clearUserData()
             LOG.info("User data cleared successfully during sign out")
-
-            // Update chat panel overlays immediately after sign out
-            updateChatPanelOverlays()
 
             Messages.showInfoMessage(
                 "You have been signed out successfully.",

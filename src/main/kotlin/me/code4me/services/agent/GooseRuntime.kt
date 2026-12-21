@@ -185,6 +185,7 @@ object GooseRuntime {
      *   `/v1` because the SDK appends `/chat/completions`
      * - `OPENAI_API_KEY` — required by the OpenAI SDK to send an Authorization header at all.
      *   The proxy ignores the value; the real credential never leaves the server.
+     * - [KEYRING_OPT_OUT_ENV] — see [KEYRING_OPT_OUT].
      */
     fun buildEnvBundle(localProxyBaseUrl: String, assignedModel: String?): Map<String, String> {
         val origin = localProxyBaseUrl.trimEnd('/')
@@ -202,8 +203,22 @@ object GooseRuntime {
             "OPENAI_BASE_PATH" to "v1/chat/completions",
             "OPENAI_BASE_URL" to "$origin/v1",
             "OPENAI_API_KEY" to PROXY_API_KEY_PLACEHOLDER,
-        )
+        ) + KEYRING_OPT_OUT
     }
+
+    /** Goose's switch from the OS keyring to its file store (`secrets.yaml`); any value counts. */
+    const val KEYRING_OPT_OUT_ENV = "GOOSE_DISABLE_KEYRING"
+
+    /**
+     * Added to every Goose the plugin launches with provider settings it controls (this
+     * bundle, and a study's gateway-bound Goose). Goose otherwise reads and writes its secrets
+     * in the OS keyring (one `goose` item in the macOS login keychain); that item trusts only
+     * the Goose binary that created it, so a newer or another Goose made macOS ask for the
+     * login password. Every secret such a Goose needs arrives in its environment; any other
+     * secret lookup goes to the file store in Goose's own configuration directory, which never
+     * asks. A participant's own Goose setup is not launched this way and is left alone.
+     */
+    val KEYRING_OPT_OUT: Map<String, String> = mapOf(KEYRING_OPT_OUT_ENV to "1")
 
     /**
      * Placeholder credential handed to agent runtimes. OpenAI-compatible SDKs refuse to send a

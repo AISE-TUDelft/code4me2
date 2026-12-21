@@ -1236,6 +1236,11 @@ class BootstrapRejectionTest {
         }
         // Distinct reasons never collapse to the same sentence.
         assertEquals(messages.toSet().size, messages.size)
+        // R1: no message sends a participant to the deleted join dialog or research settings page.
+        messages.forEach { message ->
+            assertFalse(message.contains("join code from your invitation") || message.contains("research settings"), message)
+        }
+        assertTrue(BootstrapRejection.ENROLLMENT_NOT_FOUND.participantMessage.contains("on the Code4Me website"))
     }
 
     @Test
@@ -1439,6 +1444,27 @@ class ResearchJoinCodeResolverTest {
             assertEquals(EnrollmentDiscovery.Terminal("REVOKED"), resolver(backend).discover())
         }
     }
+
+    @Test
+    fun `discovery returns the ended enrollments alongside the active one`() {
+        val stopped =
+            """{"enrollment_id":"enr-old","study_id":"study-1","status":"STUDY_STOPPED","study":{"study_id":"study-1","name":"Study One"}}"""
+        val revoked = """{"enrollment_id":"enr-revoked","study_id":"study-0","status":"revoked","study":{"name":42}}"""
+        withBackend(
+            { _ -> Reply(200, enrollmentsBody(stopped, enrollment("ACTIVE", enrollmentId = "enr-new"), revoked, enrollment("PENDING_CONSENT", "enr-p"))) },
+        ) { backend ->
+            val discovery = resolver(backend).discover()
+
+            assertEquals(EnrollmentDiscovery.Active("enr-new"), discovery)
+            assertEquals(listOf(EndedEnrollment("enr-old", "Study One"), EndedEnrollment("enr-revoked", null)), discovery.ended)
+        }
+        withBackend({ _ -> Reply(200, enrollmentsBody(stopped, enrollment("COMPLETED", enrollmentId = "enr-done"))) }) { backend ->
+            val discovery = resolver(backend).discover()
+
+            assertEquals(EnrollmentDiscovery.Terminal("STUDY_STOPPED"), discovery)
+            assertEquals(listOf("enr-old", "enr-done"), discovery.ended.map { it.enrollmentId })
+        }
+    }
 }
 
 // --------------------------------------------------------------------------
@@ -1467,6 +1493,25 @@ class ResearchEnrollmentClassificationTest {
 
             assertEquals(EnrollmentDiscovery.Terminal(status), discovery)
         }
+    }
+
+    @Test
+    fun `only terminal enrollments are listed as ended, never the active one`() {
+        val discovery =
+            classifyEnrollmentDiscovery(
+                listOf(
+                    ResolvedEnrollment("enr-1", "study-1", "WITHDRAWN", studyName = "Study One"),
+                    ResolvedEnrollment("enr-2", "study-2", "ACTIVE"),
+                    ResolvedEnrollment("enr-2", "study-2", "COMPLETED"),
+                    ResolvedEnrollment("", "study-3", "REVOKED"),
+                    ResolvedEnrollment("enr-4", "study-4", "PENDING_CONSENT"),
+                ),
+            )
+
+        assertEquals(EnrollmentDiscovery.Active("enr-2"), discovery)
+        assertEquals(listOf(EndedEnrollment("enr-1", "Study One")), discovery.ended)
+        assertEquals(emptyList<EndedEnrollment>(), EnrollmentDiscovery.None.ended)
+        assertEquals(emptyList<EndedEnrollment>(), EnrollmentDiscovery.Unavailable("down").ended)
     }
 
     @Test
