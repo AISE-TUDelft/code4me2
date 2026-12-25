@@ -141,23 +141,30 @@ class Code4MeUiNavigationTest {
         assertTrue(loaded, "the Code4Me plugin ($PLUGIN_ID) is not loaded in the sandbox IDE")
 
         // A stable UI element that only exists while the plugin is loaded and a
-        // project is open: the research participant status-bar widget.
-        val widgetPresent =
-            robot.callJs<Boolean>(
-                """
-                (function() {
-                    const project = ${testProjectJs()};
-                    if (project === null) return false;
-                    const bar = com.intellij.openapi.wm.WindowManager.getInstance().getStatusBar(project);
-                    return bar !== null && bar.getWidget("me.code4me.research.status") !== null;
-                })()
-                """.trimIndent(),
-                true,
-            )
-        assertTrue(
-            widgetPresent,
-            "the Code4Me plugin reports loaded but its status-bar widget (me.code4me.research.status) is absent",
-        )
+        // project is open: the research participant status-bar widget. robot-server
+        // answers before the IDE has opened the project and filled its status bar,
+        // so wait for the widget instead of looking once.
+        var missing = "not looked yet"
+        try {
+            waitFor(120_000, "the Code4Me plugin reports loaded but its status-bar widget (me.code4me.research.status) is absent") {
+                missing =
+                    robot.callJs<String>(
+                        """
+                        (function() {
+                            const project = ${testProjectJs()};
+                            if (project === null) return "the test project is not open";
+                            const bar = com.intellij.openapi.wm.WindowManager.getInstance().getStatusBar(project);
+                            if (bar === null) return "the project has no status bar";
+                            return bar.getWidget("me.code4me.research.status") === null ? "the status bar has no such widget" : "";
+                        })()
+                        """.trimIndent(),
+                        true,
+                    )
+                missing.isEmpty()
+            }
+        } catch (error: AssertionError) {
+            throw AssertionError("${error.message}: $missing", error)
+        }
     }
 
     // ------------------------------------------------------------------
