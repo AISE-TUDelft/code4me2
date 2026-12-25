@@ -141,12 +141,13 @@ class Code4MeUiNavigationTest {
         assertTrue(loaded, "the Code4Me plugin ($PLUGIN_ID) is not loaded in the sandbox IDE")
 
         // A stable UI element that only exists while the plugin is loaded and a
-        // project is open: the research participant status-bar widget. robot-server
-        // answers before the IDE has opened the project and filled its status bar,
-        // so wait for the widget instead of looking once.
-        var missing = "not looked yet"
+        // project is open: the research participant status-bar widget. The IDE
+        // adds it some time after the project opened and finished indexing (what
+        // setUp waits for), so wait for the widget instead of looking once.
+        var missing = ""
         try {
             waitFor(120_000, "the Code4Me plugin reports loaded but its status-bar widget (me.code4me.research.status) is absent") {
+                missing = "the check itself failed"
                 missing =
                     robot.callJs<String>(
                         """
